@@ -25,8 +25,8 @@ using Forms = System.Windows.Forms;
 
 [assembly: AssemblyTitle("Codex Usage Meter")]
 [assembly: AssemblyProduct("Codex Usage Meter")]
-[assembly: AssemblyVersion("1.9.36.0")]
-[assembly: AssemblyFileVersion("1.9.36.0")]
+[assembly: AssemblyVersion("1.9.37.0")]
+[assembly: AssemblyFileVersion("1.9.37.0")]
 
 namespace CodexUsageMeter
 {
@@ -391,6 +391,7 @@ namespace CodexUsageMeter
         public IUsageAccount Client;
         public AccountSnapshot LastSnapshot;
         public int CalendarMonthOffset;
+        public int QuotaGroupIndex;
     }
 
     internal sealed class AccountView
@@ -575,6 +576,11 @@ namespace CodexUsageMeter
         private readonly TextBlock _modalTitle;
         private readonly TextBlock _modalMessage;
         private readonly Border _modalCodePanel;
+        private readonly Grid _modalInputPanel;
+        private readonly TextBox _modalInput;
+        private readonly ComboBox _modalChoice;
+        private readonly Button _modalInputLinkButton;
+        private Action _modalInputLinkAction;
         private readonly TextBlock _modalCode;
         private readonly Button _modalPrimaryButton;
         private readonly Button _modalSecondaryButton;
@@ -714,6 +720,11 @@ namespace CodexUsageMeter
             _modalBadgeText = Find<TextBlock>("ModalBadgeText");
             _modalMessage = Find<TextBlock>("ModalMessage");
             _modalCodePanel = Find<Border>("ModalCodePanel");
+            _modalInputPanel = Find<Grid>("ModalInputPanel");
+            _modalInput = Find<TextBox>("ModalInput");
+            _modalChoice = Find<ComboBox>("ModalChoice");
+            _modalInputLinkButton = Find<Button>("ModalInputLinkButton");
+            _modalInputLinkButton.Click += delegate { if (_modalInputLinkAction != null) _modalInputLinkAction(); };
             _modalCode = Find<TextBlock>("ModalCode");
             _modalPrimaryButton = Find<Button>("ModalPrimaryButton");
             _modalSecondaryButton = Find<Button>("ModalSecondaryButton");
@@ -909,6 +920,11 @@ namespace CodexUsageMeter
             view.LogoutButton = Find<Button>(prefix + "LogoutButton");
             Find<Button>(prefix + "HistoryButton").Click += delegate { ShowUsageHistory(view, false); };
             Find<Button>("Compact" + prefix + "HistoryButton").Click += delegate { ShowUsageHistory(view, true); };
+            foreach (string bar in new[] { prefix, "Compact" + prefix })
+            {
+                Find<Button>(bar + "QuotaGroupPrevious").Click += delegate { ShiftQuotaGroup(view, -1); };
+                Find<Button>(bar + "QuotaGroupNext").Click += delegate { ShiftQuotaGroup(view, 1); };
+            }
             view.PrimaryName = Find<TextBlock>(prefix + "PrimaryName");
             view.PrimaryValue = Find<TextBlock>(prefix + "PrimaryValue");
             view.CompactLoginButton = Find<Button>("Compact" + prefix + "LoginButton");
@@ -1512,6 +1528,8 @@ namespace CodexUsageMeter
             {
                 ClaudeUsageAccount claude = state.Client as ClaudeUsageAccount;
                 if (claude != null) claude.ExpireCachedReading();
+                AntigravityUsageAccount antigravity = state.Client as AntigravityUsageAccount;
+                if (antigravity != null) antigravity.ExpireCachedReading();
             }
             await RefreshAccountsAsync();
         }
@@ -2339,15 +2357,19 @@ namespace CodexUsageMeter
                 .Select(state => new KeyValuePair<int, string>(state.Number, state.Client.ProfileRoot)).ToList();
         }
 
-        // Claude: the subscription date the person's Chrome delivered for this slot's verified owner (same bridge as ChatGPT)
-        // and statistics from this meter's own weekly-limit history. Neither sends an OAuth request.
+        // Claude: the subscription date the person's Chrome delivered for this slot's verified owner (same bridge as ChatGPT).
+        // Claude and Antigravity: statistics from this meter's own weekly-limit history. Neither sends an OAuth request.
         private void ApplyProviderExtras(AccountSnapshot snapshot, IUsageAccount client)
         {
-            if (snapshot == null || !(client is ClaudeUsageAccount)) return;
-            if (!snapshot.IsAuthenticated) { ChromeSubscriptionBridge.RegisterClaude(client.ProfileRoot, null, null, null); return; }
-            ChromeSubscriptionBridge.RegisterClaude(client.ProfileRoot, snapshot.RemoteAccountId, snapshot.RemoteOrganizationId, snapshot.Email);
-            snapshot.Subscription = ClaudeSubscriptionStore.Read(client.ProfileRoot, snapshot.RemoteAccountId, snapshot.RemoteOrganizationId, DateTime.UtcNow) ??
-                AccountSubscription.Unavailable("크롬에서 claude.ai를 열면 구독 날짜가 자동으로 반영됩니다.", DateTime.UtcNow);
+            if (snapshot == null || !(client is ClaudeUsageAccount || client is AntigravityUsageAccount)) return;
+            if (client is ClaudeUsageAccount)
+            {
+                if (!snapshot.IsAuthenticated) { ChromeSubscriptionBridge.RegisterClaude(client.ProfileRoot, null, null, null); return; }
+                ChromeSubscriptionBridge.RegisterClaude(client.ProfileRoot, snapshot.RemoteAccountId, snapshot.RemoteOrganizationId, snapshot.Email);
+                snapshot.Subscription = ClaudeSubscriptionStore.Read(client.ProfileRoot, snapshot.RemoteAccountId, snapshot.RemoteOrganizationId, DateTime.UtcNow) ??
+                    AccountSubscription.Unavailable("크롬에서 claude.ai를 열면 구독 날짜가 자동으로 반영됩니다.", DateTime.UtcNow);
+            }
+            else if (!snapshot.IsAuthenticated) return;
             snapshot.UsageUnit = UsageHistoryStats.WeeklyPercentUnit;
             snapshot.DailyUsage = new List<DailyUsageBucket>(); snapshot.Usage = null;
             string key = snapshot.HistoryKey ?? UsageHistoryStore.ProviderAccountKey(snapshot.ProviderId, snapshot.RemoteAccountId, snapshot.RemoteOrganizationId);
@@ -3024,13 +3046,31 @@ namespace CodexUsageMeter
             _modalSecondaryButton.Visibility = String.IsNullOrWhiteSpace(secondaryText) ? Visibility.Collapsed : Visibility.Visible;
             _modalPrimaryAction = primaryAction;
             _modalSecondaryAction = secondaryAction;
+            _modalInputPanel.Visibility = Visibility.Collapsed;
             _modalOverlay.Visibility = Visibility.Visible;
             _modalScrollViewer.ScrollToHome();
             _modalPrimaryButton.Focus();
         }
 
+        // A modal with one text field and a choice; ShowModal (and closing) hides them again.
+        private void ShowInputModal(string title, string message, string input, string[] choices, int choice, string linkText, Action link,
+            string primaryText, Action primaryAction, string badge)
+        {
+            ShowModal(title, message, null, primaryText, "취소", primaryAction, null, badge);
+            _modalInput.Text = input ?? String.Empty;
+            _modalChoice.ItemsSource = choices;
+            _modalChoice.SelectedIndex = choice;
+            _modalInputLinkButton.Content = linkText;
+            _modalInputLinkAction = link;
+            _modalInputPanel.Visibility = Visibility.Visible;
+            _modalInput.Focus();
+            _modalInput.SelectAll();
+        }
+
         private void HideModal()
         {
+            _modalInputPanel.Visibility = Visibility.Collapsed;
+            _modalInputLinkAction = null;
             _modalOverlay.Visibility = Visibility.Collapsed;
             _modalPrimaryAction = null;
             _modalSecondaryAction = null;
@@ -3060,7 +3100,9 @@ namespace CodexUsageMeter
         {
             if (view.HistoryAccountKey != null && view.HistoryAccountKey != snapshot.HistoryKey)
                 HideUsageHistory(view);
+            if (view.State != null) snapshot = SelectQuotaGroup(snapshot, view.State.QuotaGroupIndex);
             view.LastSnapshot = snapshot;
+            RenderQuotaGroupBar(_window, Object.ReferenceEquals(view, _account1) ? "Account1" : "Account2", snapshot);
             AccountProvider provider = AccountProviders.For(snapshot);
             view.TitleText.Text = provider.CardTitle(view.Label);
             view.CompactTitleText.Text = provider.CardTitle(view.Label);
@@ -3096,8 +3138,9 @@ namespace CodexUsageMeter
             view.CompactCodexLoginButton.Visibility = view.CodexLoginButton.Visibility;
             view.LogoutButton.Visibility = Visibility.Visible;
             UpdateCodexLoginButton(view);
-            UpdateWindow(view.PrimaryName, view.PrimaryValue, view.PrimaryBar, view.PrimaryPaceBar, view.PrimaryPace, view.PrimaryTimeBar, view.PrimaryReset, view.PrimaryRemaining, snapshot.Primary, "단기 한도", false);
-            UpdateWindow(view.SecondaryName, view.SecondaryValue, view.SecondaryBar, view.SecondaryPaceBar, view.SecondaryPace, view.SecondaryTimeBar, view.SecondaryReset, view.SecondaryRemaining, snapshot.Secondary, "장기 한도", true);
+            bool firstUse = StartsOnFirstUse(provider);
+            UpdateWindow(view.PrimaryName, view.PrimaryValue, view.PrimaryBar, view.PrimaryPaceBar, view.PrimaryPace, view.PrimaryTimeBar, view.PrimaryReset, view.PrimaryRemaining, snapshot.Primary, "단기 한도", false, firstUse);
+            UpdateWindow(view.SecondaryName, view.SecondaryValue, view.SecondaryBar, view.SecondaryPaceBar, view.SecondaryPace, view.SecondaryTimeBar, view.SecondaryReset, view.SecondaryRemaining, snapshot.Secondary, "장기 한도", true, firstUse);
             if (snapshot.Primary == null && snapshot.Secondary != null && String.IsNullOrEmpty(snapshot.Error))
             {
                 view.PrimaryName.Text = "5시간 한도";
@@ -3177,6 +3220,7 @@ namespace CodexUsageMeter
         {
             UpdateSubscription(view, snapshot);
             string prefix = "CompactAccount" + slot;
+            RenderQuotaGroupBar(window, prefix, snapshot);
             TextBlock identity = (TextBlock)window.FindName(prefix + "Identity");
             TextBlock primaryValue = (TextBlock)window.FindName(prefix + "PrimaryValue");
             TextBlock secondaryValue = (TextBlock)window.FindName(prefix + "SecondaryValue");
@@ -3225,10 +3269,10 @@ namespace CodexUsageMeter
                     : "요청 제한 대기 중";
             UpdateCompactWindow(primaryValue, view.CompactPrimaryRing, view.CompactPrimaryTimeBar,
                 view.CompactPrimaryTimeValue, view.CompactPrimaryRecommendationRing,
-                snapshot.Primary, 35.0, new Point(48.0, 48.0), false);
+                snapshot.Primary, 35.0, new Point(48.0, 48.0), false, StartsOnFirstUse(provider));
             UpdateCompactWindow(secondaryValue, view.CompactSecondaryRing, view.CompactSecondaryTimeBar,
                 view.CompactSecondaryTimeValue, view.CompactSecondaryRecommendationRing,
-                snapshot.Secondary, 46.0, new Point(60.0, 60.0), true);
+                snapshot.Secondary, 46.0, new Point(60.0, 60.0), true, StartsOnFirstUse(provider));
             if (snapshot.Primary == null && snapshot.Secondary != null && String.IsNullOrEmpty(snapshot.Error))
             {
                 primaryValue.Text = "없음";
@@ -3272,8 +3316,46 @@ namespace CodexUsageMeter
         private void ConnectWebSubscription(AccountView view)
         {
             if (_switchingAccount || view.Client == null || view.LastSnapshot == null || !view.LastSnapshot.IsAuthenticated) return;
+            if (view.Client.Provider.Supports(AccountCapabilities.ManualSubscription)) { ShowManualSubscriptionModal(view, view.Client, view.LastSnapshot.RemoteAccountId, null); return; }
             if (!view.Client.Provider.Supports(AccountCapabilities.ChromeSubscription)) return;
             ShowChromeSubscriptionModal(view, view.Client, view.LastSnapshot, null);
+        }
+
+        private static readonly string[] ManualCycles = { "monthly", "yearly" };
+
+        private void ShowManualSubscriptionModal(AccountView view, IUsageAccount client, string account, string warning)
+        {
+            AccountProvider provider = client.Provider;
+            string anchor, cycle;
+            if (!AntigravityUsageAccount.ReadManualInput(client.ProfileRoot, account, out anchor, out cycle)) { anchor = null; cycle = "monthly"; }
+            ShowInputModal("구독 갱신일 입력", (warning ?? String.Empty) +
+                provider.WebName + " 구독 갱신일은 앱에서 조회할 수 없어 직접 입력합니다. 결제한 날짜나 다음 결제일을 2026-08-15처럼 입력하고 반복 주기를 고르세요. " +
+                "이후 날짜는 미터기가 매월·매년 자동으로 넘깁니다.\n\n비우고 저장하면 입력한 갱신일을 지웁니다.",
+                warning == null ? anchor : _modalInput.Text, new[] { "매월", "매년" }, warning == null ? Math.Max(0, Array.IndexOf(ManualCycles, cycle)) : Math.Max(0, _modalChoice.SelectedIndex),
+                provider.WebName + " 결제일 확인 ↗", delegate {
+                    try { Process.Start(new ProcessStartInfo(provider.BillingUrl) { UseShellExecute = true }); }
+                    catch (Exception) { }
+                }, "저장", delegate { SaveManualSubscription(view, client, account); }, provider.Symbol);
+        }
+
+        private void SaveManualSubscription(AccountView view, IUsageAccount client, string account)
+        {
+            string text = (_modalInput.Text ?? String.Empty).Trim().Replace('.', '-').Replace('/', '-');
+            DateTime date;
+            if (text.Length > 0 && !DateTime.TryParseExact(text, "yyyy-M-d", CultureInfo.InvariantCulture, DateTimeStyles.None, out date))
+            { ShowManualSubscriptionModal(view, client, account, "⚠ 날짜를 2026-08-15 형식으로 입력해 주세요.\n\n"); return; }
+            try
+            {
+                AntigravityUsageAccount.SaveManualSubscription(client.ProfileRoot, account,
+                    text.Length == 0 ? null : DateTime.ParseExact(text, "yyyy-M-d", CultureInfo.InvariantCulture).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
+                    ManualCycles[Math.Max(0, _modalChoice.SelectedIndex)]);
+            }
+            catch (Exception error) { ShowModal("구독 갱신일", "갱신일을 저장하지 못했습니다. " + error.Message, null, "확인", null, null, null); return; }
+            AccountState state = _accounts.FirstOrDefault(item => Object.ReferenceEquals(item.Client, client));
+            if (state == null || state.LastSnapshot == null) return;
+            state.LastSnapshot.Subscription = AntigravityUsageAccount.ReadManualSubscription(client.ProfileRoot, account, DateTime.Now);
+            if (Object.ReferenceEquals(view.State, state)) UpdateAccount(view, state.LastSnapshot);
+            PublishWindowsWidget(true);
         }
 
         internal const string ChromeScriptOpenedNotice = "✓ 크롬에서 스크립트 설치 페이지를 열었습니다. 탬퍼몽키 창에서 ‘설치’를 누른 뒤, 이 창의 ‘크롬 열기’를 눌러 연결을 마치세요.\n\n";
@@ -3317,16 +3399,18 @@ namespace CodexUsageMeter
             AccountSubscriptionInfo subscription = snapshot == null ? null : snapshot.Subscription;
             bool authenticated = snapshot != null && snapshot.IsAuthenticated;
             // A connected account without a date invites the Chrome connection instead of reporting a dead end.
-            bool chip = authenticated && provider.Supports(AccountCapabilities.ChromeSubscription) && AccountSubscription.IsMissing(subscription, DateTime.Today);
-            string text = !authenticated ? "구독 날짜 --" : chip ? SubscriptionChipText : AccountSubscription.Format(subscription, DateTime.Today);
-            string detail = subscription == null ? "계정의 구독 정보를 확인한 뒤 표시합니다." : subscription.Error;
+            bool manual = provider.Supports(AccountCapabilities.ManualSubscription);
+            bool chip = authenticated && (manual || provider.Supports(AccountCapabilities.ChromeSubscription)) && AccountSubscription.IsMissing(subscription, DateTime.Today);
+            string text = !authenticated ? "구독 날짜 --" : chip ? (manual ? ManualSubscriptionChipText : SubscriptionChipText) : AccountSubscription.Format(subscription, DateTime.Today);
+            string detail = subscription == null ? (manual ? "구독 갱신일을 직접 입력하면 남은 날짜를 표시합니다." : "계정의 구독 정보를 확인한 뒤 표시합니다.") : subscription.Error;
             if (subscription != null && subscription.Date.HasValue)
-                detail = subscription.Date.Value.ToString("yyyy-MM-dd HH:mm") + " · " + (subscription.Kind == "period" ? "확인된 이용 기간이며 자동 갱신 여부는 미확인입니다." : "계정의 결제 정보에서 확인한 날짜입니다.") +
+                detail = subscription.Date.Value.ToString(manual ? "yyyy-MM-dd" : "yyyy-MM-dd HH:mm") + " · " + (manual ? "직접 입력한 갱신일입니다." :
+                    subscription.Kind == "period" ? "확인된 이용 기간이며 자동 갱신 여부는 미확인입니다." : "계정의 결제 정보에서 확인한 날짜입니다.") +
                     (String.IsNullOrWhiteSpace(subscription.Error) ? "" : "\n" + subscription.Error);
             foreach (TextBlock label in new[] { view.SubscriptionValue, view.CompactSubscriptionValue })
             {
                 label.Text = text;
-                label.ToolTip = (detail ?? "") + "\n클릭하여 크롬 열기 · 탬퍼몽키 연결 스크립트 최초 1회 설치";
+                label.ToolTip = (detail ?? "") + (manual ? "\n클릭하여 갱신일 입력·변경" : "\n클릭하여 크롬 열기 · 탬퍼몽키 연결 스크립트 최초 1회 설치");
                 // Runs every second with the countdown; the look changes only when the chip state does.
                 if (Object.ReferenceEquals(label.Tag, SubscriptionChipTag) == chip) continue;
                 label.Tag = chip ? SubscriptionChipTag : null;
@@ -3343,7 +3427,7 @@ namespace CodexUsageMeter
 
         private static void RepaintSubscriptionChip(object sender, SizeChangedEventArgs e) { PaintSubscriptionChip((TextBlock)sender); }
 
-        internal const string SubscriptionChipText = "구독 날짜 연결 ↗";
+        internal const string SubscriptionChipText = "구독 날짜 연결 ↗", ManualSubscriptionChipText = "갱신일 입력 ↗";
         private static readonly object SubscriptionChipTag = new object();
         private static readonly Brush SubscriptionChipForeground = BrushFromHex("#8DE0C4"), SubscriptionDateForeground = BrushFromHex("#B8C8D7");
 
@@ -3363,7 +3447,7 @@ namespace CodexUsageMeter
 
         private static void UpdateCompactWindow(TextBlock value, System.Windows.Shapes.Path usageRing,
             ProgressBar timeBar, TextBlock timeValue, System.Windows.Shapes.Path recommendationRing,
-            RateWindow window, double usageRadius, Point center, bool weekly)
+            RateWindow window, double usageRadius, Point center, bool weekly, bool startsOnFirstUse)
         {
             Brush brush = GetLimitBrush(weekly);
             value.Foreground = BrushFromHex("#F4F4F5");
@@ -3391,8 +3475,52 @@ namespace CodexUsageMeter
             else
             {
                 timeBar.Value = 0.0;
-                timeValue.Text = "정보 없음";
+                timeValue.Text = startsOnFirstUse && Unused(window) ? "사용 전" : "정보 없음";
             }
+        }
+
+        // Antigravity starts a limit's cycle at first use, so a full limit without a reset instant has not started yet.
+        // Other providers keep their missing-reset wording.
+        internal const string UnusedResetText = "사용 전 · 첫 사용 시 시작";
+        internal static bool StartsOnFirstUse(AccountProvider provider) { return provider.Id == AccountProviders.Antigravity.Id; }
+        internal static bool Unused(RateWindow window)
+        { return window != null && !window.ResetsAt.HasValue && window.RemainingPercent >= 100.0; }
+
+        // The card shows one model family at a time; history, tray and the Windows widget keep the default family.
+        internal static AccountSnapshot SelectQuotaGroup(AccountSnapshot snapshot, int index)
+        {
+            List<QuotaGroup> groups = snapshot == null ? null : snapshot.QuotaGroups;
+            if (groups == null || groups.Count < 2) return snapshot;
+            index = ((index % groups.Count) + groups.Count) % groups.Count;
+            if (index == snapshot.QuotaGroupIndex) return snapshot;
+            AccountSnapshot copy = snapshot.ShallowCopy();
+            copy.QuotaGroupIndex = index; copy.Primary = groups[index].Primary; copy.Secondary = groups[index].Secondary;
+            return copy;
+        }
+
+        // prefix "Account1" (full card) or "CompactAccount1" (widget card). Hidden unless there are families to page through.
+        internal static void RenderQuotaGroupBar(Window window, string prefix, AccountSnapshot snapshot)
+        {
+            FrameworkElement bar = window.FindName(prefix + "QuotaGroupBar") as FrameworkElement;
+            if (bar == null) return;
+            List<QuotaGroup> groups = snapshot == null || !snapshot.IsAuthenticated ? null : snapshot.QuotaGroups;
+            bar.Visibility = groups != null && groups.Count > 1 ? Visibility.Visible : Visibility.Collapsed;
+            // The arrows follow the bar themselves, so header layout and its checks never count hidden buttons.
+            foreach (UIElement child in ((Panel)bar).Children) child.Visibility = bar.Visibility;
+            if (bar.Visibility != Visibility.Visible) return;
+            int index = Math.Max(0, Math.Min(groups.Count - 1, snapshot.QuotaGroupIndex));
+            TextBlock name = (TextBlock)window.FindName(prefix + "QuotaGroupName");
+            name.Text = groups[index].Name + " " + (index + 1) + "/" + groups.Count;
+            bar.ToolTip = "모델군별 한도 · " + String.Join(", ", groups.Select(group => group.Name)) + "\n화살표로 넘겨 봅니다. 기본은 " + groups[0].Name + "입니다.";
+        }
+
+        private void ShiftQuotaGroup(AccountView view, int step)
+        {
+            AccountState state = view.State;
+            List<QuotaGroup> groups = state == null || state.LastSnapshot == null ? null : state.LastSnapshot.QuotaGroups;
+            if (groups == null || groups.Count < 2) return;
+            state.QuotaGroupIndex = ((state.QuotaGroupIndex + step) % groups.Count + groups.Count) % groups.Count;
+            UpdateAccount(view, state.LastSnapshot);
         }
 
         private static void UpdateUsage(AccountView view, AccountSnapshot snapshot)
@@ -3412,7 +3540,7 @@ namespace CodexUsageMeter
                 List<ModelUsageShare> shares = snapshot.ModelShares ?? new List<ModelUsageShare>();
                 view.LongestTurnValue.Text = shares.Count == 0 ? "모델별 7일 --" :
                     "7일 " + String.Join(" · ", shares.Take(2).Select(share => share.Name + " " + FormatUsagePercent(share.Percent)));
-                view.LongestTurnValue.ToolTip = shares.Count == 0 ? "Claude가 모델별 7일 사용 비중을 제공하지 않았습니다." :
+                view.LongestTurnValue.ToolTip = shares.Count == 0 ? AccountProviders.For(snapshot).DisplayName + "가 모델별 7일 사용 비중을 제공하지 않았습니다." :
                     "최근 7일 모델별 사용 비중\n" + String.Join("\n", shares.Select(share => share.Name + " " + FormatUsagePercent(share.Percent)));
             }
             else
@@ -3685,7 +3813,7 @@ namespace CodexUsageMeter
         }
 
         private static void UpdateWindow(TextBlock name, TextBlock value, ProgressBar bar, ProgressBar paceBar, TextBlock pace,
-            ProgressBar timeBar, TextBlock reset, TextBlock remaining, RateWindow window, string fallbackName, bool weekly)
+            ProgressBar timeBar, TextBlock reset, TextBlock remaining, RateWindow window, string fallbackName, bool weekly, bool startsOnFirstUse)
         {
             if (window == null)
             {
@@ -3711,7 +3839,7 @@ namespace CodexUsageMeter
                 paceBar.Value = 0.0;
                 pace.Text = String.Empty;
                 pace.Visibility = Visibility.Collapsed;
-                reset.Text = "초기화 정보 없음";
+                reset.Text = startsOnFirstUse && Unused(window) ? UnusedResetText : "초기화 정보 없음";
                 remaining.Text = "--";
             }
         }

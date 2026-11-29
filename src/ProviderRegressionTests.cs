@@ -51,11 +51,286 @@ namespace CodexUsageMeter
             RefreshRetry(root); report("PASS providers: parsed quota recovery, five-second Codex-only delay, per-invocation cap, concurrent accounts and preserved credentials/exclusions");
             LoginAndEnvironment(root); report("PASS providers: browser PKCE login, forged callback rejection, code exchange, plan detection, logout and nonblocking login");
             SwitchFiltering(root); report("PASS providers: Codex detection, synchronization and switching exclude retained non-Codex slots");
+            AntigravityQuota(); report("PASS providers: Antigravity model-family groups, default Gemini first, unused/exhausted/disabled buckets and card group paging");
+            AntigravityAccount(root); report("PASS providers: Antigravity Google renewal, 30-minute plan cache, 401 retry, 429 kept reading, revoked sign-in, empty quota and browser login");
+            AntigravityManualSubscription(root); report("PASS providers: Antigravity manual renewal date per account, month-end clamping and removal");
+        }
+
+        // Shape observed from the live retrieveUserQuotaSummary response (values replaced).
+        private const string AntigravitySummary = @"{""groups"":[{""displayName"":""Gemini Models"",""buckets"":[" +
+            @"{""bucketId"":""gemini-weekly"",""displayName"":""Weekly"",""window"":""weekly"",""resetTime"":""2030-01-05T00:00:00Z"",""description"":""x"",""remainingFraction"":0.75}," +
+            @"{""bucketId"":""gemini-5h"",""displayName"":""5 hour"",""window"":""5h"",""resetTime"":""2030-01-02T15:00:00Z"",""remainingFraction"":0.4}]}," +
+            @"{""displayName"":""Claude and GPT models"",""buckets"":[{""bucketId"":""3p-weekly"",""window"":""weekly"",""remainingFraction"":1}," +
+            @"{""bucketId"":""3p-5h"",""window"":""5h"",""remainingFraction"":1}]}]}";
+
+        private static void AntigravityQuota()
+        {
+            List<QuotaGroup> groups = AntigravityUsageAccount.ParseQuotaGroups(Object(AntigravitySummary));
+            Require(groups.Count == 2 && groups[0].Name == "Gemini" && groups[0].Primary.RemainingPercent == 40 && groups[0].Primary.UsedPercent == 60 &&
+                groups[0].Primary.DurationMinutes == 300 && groups[0].Secondary.RemainingPercent == 75 && groups[0].Secondary.DurationMinutes == 10080 &&
+                groups[0].Primary.ResetsAt == new DateTime(2030, 1, 2, 15, 0, 0, DateTimeKind.Utc).ToLocalTime() &&
+                groups[1].Name == "Claude·GPT" && groups[1].Primary.RemainingPercent == 100 && !groups[1].Primary.ResetsAt.HasValue &&
+                DashboardController.Unused(groups[1].Primary) && !DashboardController.Unused(groups[0].Primary), "The live quota summary shape was not read per model family.");
+            groups = AntigravityUsageAccount.ParseQuotaGroups(Object(@"{""groups"":[" +
+                @"{""displayName"":""Claude and GPT models"",""buckets"":[{""bucketId"":""3p-5h"",""remainingFraction"":0.5,""resetTime"":""2030-01-02T15:00:00+09:00""}," +
+                @"{""bucketId"":""3p-weekly"",""remainingFraction"":0.9,""disabled"":true}]}," +
+                @"{""displayName"":""Gemini 4 Argon"",""buckets"":[{""bucketId"":""argon-weekly"",""resetTime"":""2030-01-05T00:00:00Z""}]}," +
+                @"{""displayName"":""Broken"",""buckets"":[{""bucketId"":""b-5h""},{""window"":""weekly"",""remainingFraction"":1.5},{""window"":""daily"",""remainingFraction"":0.2}]}," +
+                @"{""displayName"":""Gemini Models"",""buckets"":[{""window"":""5h"",""remaining"":{""remainingFraction"":0.25},""resetTime"":""2030-01-02T15:00:00""}]}]}"));
+            Require(groups.Select(g => g.Name).SequenceEqual(new[] { "Gemini", "Claude·GPT", "Gemini 4 Argon" }) &&
+                groups[0].Primary.RemainingPercent == 25 && !groups[0].Primary.ResetsAt.HasValue && groups[0].Secondary == null &&
+                groups[1].Primary.RemainingPercent == 50 && groups[1].Secondary.RemainingPercent == 0 &&
+                groups[2].Primary == null && groups[2].Secondary.RemainingPercent == 0 && groups[2].Secondary.ResetsAt.HasValue,
+                "Ordering, bucket-id windows, disabled/exhausted buckets, unreadable buckets or timezone-less resets changed.");
+            Require(AntigravityUsageAccount.ParseQuotaGroups(Object(@"{""groups"":[]}")).Count == 0 &&
+                AntigravityUsageAccount.ParseQuotaGroups(Object(@"{}")).Count == 0, "An empty summary produced a placeholder limit.");
+
+            AccountSnapshot raw = new AccountSnapshot { ProviderId = "antigravity", QuotaGroups = AntigravityUsageAccount.ParseQuotaGroups(Object(AntigravitySummary)) };
+            raw.Primary = raw.QuotaGroups[0].Primary; raw.Secondary = raw.QuotaGroups[0].Secondary;
+            AccountSnapshot second = DashboardController.SelectQuotaGroup(raw, 1), wrapped = DashboardController.SelectQuotaGroup(raw, 3);
+            Require(DashboardController.SelectQuotaGroup(raw, 0) == raw && second != raw && second.QuotaGroupIndex == 1 &&
+                second.Primary == raw.QuotaGroups[1].Primary && raw.Primary == raw.QuotaGroups[0].Primary && raw.QuotaGroupIndex == 0 &&
+                wrapped.QuotaGroupIndex == 1 && DashboardController.SelectQuotaGroup(raw, -1).QuotaGroupIndex == 1,
+                "Paging a card changed the default-family reading used by history, tray and widget, or did not wrap.");
+        }
+
+        // Built at run time so the source never holds a string shaped like a real Google client or secret.
+        private static readonly string FixtureClientId = AntigravityUsageAccount.ClientProject + "-fixture" + ".apps.googleusercontent" + ".com";
+        private static string FixtureSecret(char fill) { return "GOCSPX" + "-" + new string(fill, 28); }
+
+        private sealed class GoogleFixture
+        {
+            internal AntigravityClientCandidates Installed;
+            internal readonly string Profile;
+            internal DateTime Now = Initial;
+            internal readonly List<ClaudeRequest> Requests = new List<ClaudeRequest>();
+            internal Func<ClaudeRequest, ClaudeResponse> Respond;
+            internal int TokenCalls, LoadCalls, QuotaCalls;
+            internal GoogleFixture(string profile) { Profile = profile; Directory.CreateDirectory(profile); }
+            internal AntigravityUsageAccount Create()
+            {
+                return new AntigravityUsageAccount(Profile, (request, token) => {
+                    lock (Requests) Requests.Add(request);
+                    if (request.Url == AntigravityUsageAccount.TokenEndpoint) TokenCalls++;
+                    if (request.Url == AntigravityUsageAccount.LoadEndpoint) LoadCalls++;
+                    if (request.Url == AntigravityUsageAccount.QuotaEndpoint) QuotaCalls++;
+                    return Task.FromResult(Respond(request));
+                }, () => Now, () => Installed);
+            }
+            internal void Sign(string access, DateTime expires, string refresh = "refresh-fixture")
+            {
+                File.WriteAllText(Path.Combine(Profile, AntigravityUsageAccount.CredentialFileName), new JavaScriptSerializer().Serialize(new Dictionary<string, object> {
+                    { "refreshToken", refresh }, { "accessToken", access }, { "account", "123456789012345678901" }, { "email", "person@example.test" },
+                    { "clientId", FixtureClientId }, { "clientSecret", FixtureSecret('s') },
+                    { "expiresAt", (long)(expires - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalMilliseconds } }));
+            }
+            internal Dictionary<string, object> Saved()
+            { return Object(File.ReadAllText(Path.Combine(Profile, AntigravityUsageAccount.CredentialFileName))); }
+        }
+
+        private static ClaudeResponse Ok(string body) { return new ClaudeResponse { Status = 200, Body = body }; }
+        private const string GoogleToken = @"{""access_token"":""access-new"",""expires_in"":3599,""token_type"":""Bearer"",""scope"":""x""}";
+        private const string CodeAssist = @"{""currentTier"":{""id"":""free-tier"",""name"":""Antigravity""},""paidTier"":{""id"":""g1-pro-tier"",""name"":""Google AI Pro""},""cloudaicompanionProject"":""project-fixture""}";
+
+        private static void AntigravityAccount(string root)
+        {
+            GoogleFixture google = new GoogleFixture(Path.Combine(root, "antigravity-" + Guid.NewGuid().ToString("N")));
+            google.Sign("access-old", Initial.AddMinutes(-1));
+            google.Respond = request => request.Url == AntigravityUsageAccount.TokenEndpoint ? Ok(GoogleToken) :
+                request.Url == AntigravityUsageAccount.LoadEndpoint ? Ok(CodeAssist) : Ok(AntigravitySummary);
+            using (AntigravityUsageAccount account = google.Create())
+            {
+                AccountSnapshot snapshot = account.RefreshAsync().GetAwaiter().GetResult();
+                ClaudeRequest token = google.Requests[0], quota = google.Requests[2];
+                Require(google.Requests.Select(r => r.Url).SequenceEqual(new[] { AntigravityUsageAccount.TokenEndpoint, AntigravityUsageAccount.LoadEndpoint, AntigravityUsageAccount.QuotaEndpoint }) &&
+                    token.Body.Contains("grant_type=refresh_token") && token.Body.Contains("refresh_token=refresh-fixture") &&
+                    token.Body.Contains("client_id=" + Uri.EscapeDataString(FixtureClientId)) && token.Body.Contains("client_secret=" + Uri.EscapeDataString(FixtureSecret('s'))) && token.AccessToken == null &&
+                    quota.AccessToken == "access-new" && quota.UserAgent == AntigravityUsageAccount.ClientUserAgent && !quota.Anthropic &&
+                    Object(quota.Body)["project"] as string == "project-fixture" && Object(google.Requests[1].Body).ContainsKey("metadata"),
+                    "An expired Google sign-in was not renewed before the plan and quota requests, or the requests changed shape.");
+                Require(snapshot.ErrorKind == AccountErrorKind.None && snapshot.IsAuthenticated && snapshot.PlanType == "Google AI Pro" &&
+                    snapshot.QuotaGroups.Count == 2 && snapshot.Primary.RemainingPercent == 40 && snapshot.IdentityVerified &&
+                    snapshot.HistoryKey != null && snapshot.HistoryKey == UsageHistoryStore.ProviderAccountKey("antigravity", "123456789012345678901", "google") &&
+                    snapshot.Email == "person@example.test" && snapshot.ResetCreditCount == 0 && snapshot.Subscription == null,
+                    "A successful Antigravity reading lost its plan, groups or verified history identity.");
+                Dictionary<string, object> saved = google.Saved();
+                Require(saved["accessToken"] as string == "access-new" && saved["refreshToken"] as string == "refresh-fixture" &&
+                    saved["project"] as string == "project-fixture" && saved["plan"] as string == "Google AI Pro" &&
+                    saved["clientId"] as string == FixtureClientId && saved["clientSecret"] as string == FixtureSecret('s'),
+                    "Renewal or plan was not kept with the sign-in, or the sign-in lost its OAuth client.");
+
+                google.Requests.Clear(); google.Now = Initial.AddSeconds(30);
+                account.RefreshAsync().GetAwaiter().GetResult();
+                Require(google.Requests.Count == 0, "A poll inside the interval sent requests.");
+                google.Now = Initial.AddMinutes(2);
+                account.RefreshAsync().GetAwaiter().GetResult();
+                Require(google.Requests.Select(r => r.Url).SequenceEqual(new[] { AntigravityUsageAccount.QuotaEndpoint }), "A regular poll renewed or reloaded the plan.");
+                google.Requests.Clear(); google.Now = Initial.AddMinutes(31);
+                account.RefreshAsync().GetAwaiter().GetResult();
+                Require(google.Requests.Select(r => r.Url).SequenceEqual(new[] { AntigravityUsageAccount.LoadEndpoint, AntigravityUsageAccount.QuotaEndpoint }),
+                    "The plan was not read again after 30 minutes.");
+
+                google.Requests.Clear(); google.Now = Initial.AddMinutes(33);
+                bool rejected = false;
+                google.Respond = request => {
+                    if (request.Url == AntigravityUsageAccount.TokenEndpoint) return Ok(GoogleToken.Replace("access-new", "access-third"));
+                    if (request.Url == AntigravityUsageAccount.QuotaEndpoint && !rejected) { rejected = true; return new ClaudeResponse { Status = 401 }; }
+                    return Ok(AntigravitySummary);
+                };
+                snapshot = account.RefreshAsync().GetAwaiter().GetResult();
+                Require(snapshot.ErrorKind == AccountErrorKind.None && google.Requests.Select(r => r.Url).SequenceEqual(new[] {
+                    AntigravityUsageAccount.QuotaEndpoint, AntigravityUsageAccount.TokenEndpoint, AntigravityUsageAccount.QuotaEndpoint }) &&
+                    google.Requests[2].AccessToken == "access-third", "A revoked access token was not renewed once and retried.");
+
+                google.Requests.Clear(); google.Now = Initial.AddMinutes(35);
+                google.Respond = request => new ClaudeResponse { Status = 429 };
+                snapshot = account.RefreshAsync().GetAwaiter().GetResult();
+                Require(snapshot.ErrorKind == AccountErrorKind.RateLimited && snapshot.IsAuthenticated && snapshot.QuotaGroups.Count == 2 &&
+                    snapshot.Primary.RemainingPercent == 40 && snapshot.HistoryKey == null && snapshot.RetryAfterUtc == Initial.AddMinutes(37) &&
+                    snapshot.Error.Contains("요청 제한"), "Throttling hid the last reading, wrote history or ignored the backoff.");
+                google.Requests.Clear(); google.Now = Initial.AddMinutes(36);
+                account.RefreshAsync().GetAwaiter().GetResult();
+                Require(google.Requests.Count == 0, "A request was sent during the backoff.");
+
+                // The 30-minute plan reload rewrites the sign-in file in the same poll that is throttled.
+                google.Requests.Clear(); google.Now = Initial.AddMinutes(62);
+                google.Respond = request => request.Url == AntigravityUsageAccount.LoadEndpoint ? Ok(CodeAssist) : new ClaudeResponse { Status = 429 };
+                snapshot = account.RefreshAsync().GetAwaiter().GetResult();
+                Require(google.Requests.Select(r => r.Url).SequenceEqual(new[] { AntigravityUsageAccount.LoadEndpoint, AntigravityUsageAccount.QuotaEndpoint }) &&
+                    snapshot.ErrorKind == AccountErrorKind.RateLimited && snapshot.IsAuthenticated && snapshot.QuotaGroups != null &&
+                    snapshot.QuotaGroups.Count == 2 && snapshot.Primary.RemainingPercent == 40 && snapshot.HistoryKey == null,
+                    "Throttling right after a plan reload rewrote the sign-in dropped the same account's last reading.");
+
+                AntigravityUsageAccount.SaveManualSubscription(google.Profile, "123456789012345678901", "2030-01-20", "monthly");
+                google.Now = Initial.AddMinutes(70);
+                google.Respond = request => Ok(@"{""groups"":[]}");
+                snapshot = account.RefreshAsync().GetAwaiter().GetResult();
+                Require(snapshot.ErrorKind == AccountErrorKind.QuotaUnavailable && snapshot.Primary == null && snapshot.HistoryKey == null,
+                    "An empty quota summary was shown as a limit.");
+                Require(snapshot.IsAuthenticated && snapshot.RemoteAccountId == "123456789012345678901" && snapshot.Subscription != null &&
+                    snapshot.Subscription.Date == new DateTime(2030, 1, 20), "A failed poll hid the entered renewal date or the slot's account.");
+            }
+
+            GoogleFixture revoked = new GoogleFixture(Path.Combine(root, "antigravity-revoked-" + Guid.NewGuid().ToString("N")));
+            revoked.Sign(null, Initial.AddMinutes(-1));
+            revoked.Respond = request => new ClaudeResponse { Status = 400, Body = @"{""error"":""invalid_grant""}" };
+            using (AntigravityUsageAccount account = revoked.Create())
+            {
+                AccountSnapshot snapshot = account.RefreshAsync().GetAwaiter().GetResult();
+                revoked.Now = Initial.AddMinutes(5);
+                account.RefreshAsync().GetAwaiter().GetResult();
+                Require(snapshot.ErrorKind == AccountErrorKind.LoginRequired && !snapshot.IsAuthenticated && revoked.TokenCalls == 1 &&
+                    revoked.QuotaCalls == 0, "A revoked Google sign-in kept retrying or did not ask for a new login.");
+            }
+
+            GoogleFixture login = new GoogleFixture(Path.Combine(root, "antigravity-login-" + Guid.NewGuid().ToString("N")));
+            login.Installed = new AntigravityClientCandidates { Id = FixtureClientId };
+            login.Installed.Secrets.AddRange(new[] { FixtureSecret('a'), FixtureSecret('b'), FixtureSecret('c') });
+            // Google authenticates the client first: only the client's own secret ('b') reaches invalid_grant for the dummy grant.
+            Func<ClaudeRequest, bool> clientCheck = request => request.Url == AntigravityUsageAccount.TokenEndpoint && request.Body.Contains("refresh_token=meter-client-check");
+            login.Respond = request => clientCheck(request)
+                ? (request.Body.Contains(Uri.EscapeDataString(FixtureSecret('b'))) ? new ClaudeResponse { Status = 400, Body = @"{""error"":""invalid_grant""}" }
+                    : new ClaudeResponse { Status = 401, Body = @"{""error"":""invalid_client""}" })
+                : request.Url == AntigravityUsageAccount.TokenEndpoint
+                ? Ok(@"{""access_token"":""access-login"",""refresh_token"":""refresh-login"",""expires_in"":3599,""token_type"":""Bearer""}")
+                : Ok(@"{""id"":""123456789012345678901"",""email"":""person@example.test"",""verified_email"":true}");
+            using (AntigravityUsageAccount account = login.Create())
+            {
+                AccountLoginPrompt prompt = account.StartLoginAsync().GetAwaiter().GetResult();
+                Dictionary<string, string> query = new Uri(prompt.VerificationUrl).Query.TrimStart('?').Split('&')
+                    .Select(pair => pair.Split(new[] { '=' }, 2)).ToDictionary(pair => pair[0], pair => Uri.UnescapeDataString(pair[1]));
+                string redirect = query["redirect_uri"];
+                Require(prompt.VerificationUrl.StartsWith(AntigravityUsageAccount.AuthorizeEndpoint + "?") && query["client_id"] == FixtureClientId &&
+                    query["response_type"] == "code" && query["access_type"] == "offline" && query["prompt"] == "consent" && query["code_challenge_method"] == "S256" &&
+                    query["scope"].Split(' ').Contains("https://www.googleapis.com/auth/cloud-platform") && redirect.StartsWith("http://localhost:") &&
+                    redirect.EndsWith(AntigravityUsageAccount.CallbackPath) && !prompt.Completion.IsCompleted, "The Google login request changed.");
+                Require(login.Requests.Count(clientCheck) == 2 && login.Requests.All(clientCheck), "The installed app's secrets were not checked in order before the browser opened.");
+                Require(Callback(redirect + "?code=fixture&state=forged") == 400 && login.Requests.All(clientCheck), "A forged Google callback was accepted.");
+                Require(Callback(redirect + "?code=fixture-code&state=" + Uri.EscapeDataString(query["state"])) == 200, "A valid Google callback failed.");
+                prompt.Completion.GetAwaiter().GetResult();
+                string exchange = login.Requests.First(r => r.Url == AntigravityUsageAccount.TokenEndpoint && !clientCheck(r)).Body;
+                Dictionary<string, object> saved = login.Saved();
+                Require(exchange.Contains("grant_type=authorization_code") && exchange.Contains("code=fixture-code") && exchange.Contains("code_verifier=") &&
+                    exchange.Contains("redirect_uri=" + Uri.EscapeDataString(redirect)) && saved["refreshToken"] as string == "refresh-login" &&
+                    exchange.Contains("client_secret=" + Uri.EscapeDataString(FixtureSecret('b'))) && saved["clientSecret"] as string == FixtureSecret('b') &&
+                    saved["clientId"] as string == FixtureClientId &&
+                    saved["account"] as string == "123456789012345678901" && login.Requests.Single(r => r.Url == AntigravityUsageAccount.UserInfoEndpoint).AccessToken == "access-login",
+                    "The Google code exchange or the saved sign-in changed.");
+                account.LogoutAsync().GetAwaiter().GetResult();
+                Require(!File.Exists(Path.Combine(login.Profile, AntigravityUsageAccount.CredentialFileName)), "Logout kept the slot's Google sign-in.");
+            }
+
+            foreach (AntigravityClientCandidates installed in new[] { null, new AntigravityClientCandidates { Id = FixtureClientId } })
+            {
+                GoogleFixture missing = new GoogleFixture(Path.Combine(root, "antigravity-missing-" + Guid.NewGuid().ToString("N")));
+                missing.Installed = installed;
+                missing.Respond = request => { throw new InvalidOperationException("no request without the app"); };
+                using (AntigravityUsageAccount account = missing.Create())
+                {
+                    AccountProviderException failure = null;
+                    try { account.StartLoginAsync().GetAwaiter().GetResult(); }
+                    catch (AccountProviderException error) { failure = error; }
+                    Require(failure != null && failure.Kind == AccountErrorKind.InstallNeeded && failure.Message.Contains("Antigravity") && missing.Requests.Count == 0,
+                        "A PC without the Antigravity app started a login or did not say the app is needed.");
+                }
+            }
+            GoogleFixture changed = new GoogleFixture(Path.Combine(root, "antigravity-changed-" + Guid.NewGuid().ToString("N")));
+            changed.Installed = new AntigravityClientCandidates { Id = FixtureClientId };
+            changed.Installed.Secrets.Add(FixtureSecret('a'));
+            changed.Respond = request => new ClaudeResponse { Status = 401, Body = @"{""error"":""invalid_client""}" };
+            using (AntigravityUsageAccount account = changed.Create())
+            {
+                AccountProviderException failure = null;
+                try { account.StartLoginAsync().GetAwaiter().GetResult(); }
+                catch (AccountProviderException error) { failure = error; }
+                Require(failure != null && failure.Kind == AccountErrorKind.InstallNeeded && failure.Message.Contains("업데이트"),
+                    "An app without a working secret opened a login that cannot finish.");
+            }
+
+            // Values packed without separators, a decoy client, a secret split across reads and a repeated secret.
+            string packed = "xx" + AntigravityUsageAccount.ClientProject.Substring(1) + "-decoy.apps.googleusercontent.com" + "!" +
+                FixtureSecret('a') + FixtureSecret('b') + "9998887776-other.apps.googleusercontent.com" + FixtureClientId + "tail" +
+                new string('.', 37) + FixtureSecret('c') + "." + FixtureSecret('a');
+            AntigravityClientCandidates scanned = new AntigravityClientCandidates();
+            using (MemoryStream stream = new MemoryStream(Encoding.ASCII.GetBytes(packed)))
+                AntigravityUsageAccount.ScanClient(stream, scanned, 64);
+            Require(scanned.Id == FixtureClientId && scanned.Secrets.SequenceEqual(new[] { FixtureSecret('a'), FixtureSecret('b'), FixtureSecret('c') }),
+                "Reading the installed app's OAuth client changed: " + scanned.Id + " / " + scanned.Secrets.Count);
+        }
+
+        private static void AntigravityManualSubscription(string root)
+        {
+            string profile = Path.Combine(root, "antigravity-manual-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(profile);
+            const string account = "123456789012345678901";
+            Require(AntigravityUsageAccount.ReadManualSubscription(profile, account, new DateTime(2026, 2, 10)) == null, "A date was invented before entry.");
+            AntigravityUsageAccount.SaveManualSubscription(profile, account, "2026-01-31", "monthly");
+            AccountSubscriptionInfo info = AntigravityUsageAccount.ReadManualSubscription(profile, account, new DateTime(2026, 2, 10, 9, 0, 0));
+            Require(info.Date == new DateTime(2026, 2, 28) && info.Kind == "renewal" &&
+                AccountSubscription.Format(info, new DateTime(2026, 2, 10)) == "구독 갱신 2/28 · 18일 남음" &&
+                AntigravityUsageAccount.ReadManualSubscription(profile, account, new DateTime(2026, 3, 1)).Date == new DateTime(2026, 3, 31) &&
+                AntigravityUsageAccount.ReadManualSubscription(profile, "999", new DateTime(2026, 2, 10)) == null,
+                "The entered monthly date did not roll forward from its anchor, or showed for another Google account.");
+            AntigravityUsageAccount.SaveManualSubscription(profile, account, "2025-08-15", "yearly");
+            Require(AntigravityUsageAccount.ReadManualSubscription(profile, account, new DateTime(2026, 2, 10)).Date == new DateTime(2026, 8, 15), "Yearly renewal changed.");
+            bool refused = false;
+            try { AntigravityUsageAccount.SaveManualSubscription(profile, null, "", "monthly"); }
+            catch (ArgumentException) { refused = true; }
+            Require(refused && AntigravityUsageAccount.ReadManualSubscription(profile, account, new DateTime(2026, 2, 10)) != null,
+                "Clearing without a known account deleted the entered date.");
+            AntigravityUsageAccount.SaveManualSubscription(profile, account, "", "monthly");
+            Require(AntigravityUsageAccount.ReadManualSubscription(profile, account, new DateTime(2026, 2, 10)) == null &&
+                !File.Exists(Path.Combine(profile, AntigravityUsageAccount.ManualSubscriptionFile)), "Clearing the entered date kept it.");
         }
 
         private static void Migration(string root)
         {
-            Require(AccountProviders.Registered.Select(p => p.Id).SequenceEqual(new[] { "codex", "claude" }), "Only Codex and Claude are registered.");
+            Require(AccountProviders.Registered.Select(p => p.Id).SequenceEqual(new[] { "codex", "claude", "antigravity" }), "Only Codex, Claude and Antigravity are registered.");
+            Require(AccountProviders.Antigravity.ProfilePath(root, 3) == Path.Combine(root, "antigravity", "account-3") &&
+                !AccountProviders.Antigravity.Supports(AccountCapabilities.AppSwitch) && !AccountProviders.Antigravity.Supports(AccountCapabilities.ChromeSubscription) &&
+                AccountProviders.Antigravity.Supports(AccountCapabilities.ManualSubscription) &&
+                AccountProviders.Registered.Select(p => p.CredentialFile).Distinct().Count() == AccountProviders.Registered.Length,
+                "Antigravity must have its own profile and credential file, no app switch or Chrome bridge, and a manual renewal date.");
             Require(AccountProviders.Resolve(null) == AccountProviders.Codex &&
                 AccountProviders.Resolve("gemini").Create == null && AccountProviders.Resolve("").Id == "", "Unknown IDs must not silently migrate.");
             Require(AccountProviders.Codex.ProfilePath(root, 3) == Path.Combine(root, "account-3") &&
@@ -508,6 +783,7 @@ namespace CodexUsageMeter
                 viewType.GetField("State").SetValue(card.Item1, state); viewType.GetField("Client").SetValue(card.Item1, card.Item2);
             }
             ProviderParity(window, dashboard, controller, first, second);
+            AntigravityCard(window, dashboard, controller, second);
             dashboard.GetMethod("UpdateAccount", Private).Invoke(controller, new[] { second, snapshot });
             AccountSnapshot claudeSnapshot = snapshot;
             snapshot = new AccountSnapshot { IsAuthenticated = false, ProviderId = "codex" };
@@ -601,6 +877,55 @@ namespace CodexUsageMeter
             Require(((TextBlock)window.FindName("CompactAccount2ResetValue")).Visibility == Visibility.Collapsed &&
                 ((TextBlock)window.FindName("CompactAccount1ResetValue")).Visibility == Visibility.Visible, "Compact Claude credits toggle failed.");
             window.Close();
+        }
+
+        // The card pages through model families with its own arrows (default Gemini); the stored reading keeps the default family.
+        private static void AntigravityCard(Window window, Type dashboard, object controller, object view)
+        {
+            MethodInfo update = dashboard.GetMethod("UpdateAccount", Private);
+            object state = view.GetType().GetField("State").GetValue(view);
+            Type stateType = state.GetType();
+            List<QuotaGroup> groups = new List<QuotaGroup> {
+                new QuotaGroup { Name = "Gemini", Primary = new RateWindow { Name = "5시간 한도", DurationMinutes = 300, RemainingPercent = 40, ResetsAt = DateTime.Now.AddHours(2) },
+                    Secondary = new RateWindow { Name = "주간 한도", DurationMinutes = 10080, RemainingPercent = 75, ResetsAt = DateTime.Now.AddDays(3) } },
+                new QuotaGroup { Name = "Claude·GPT", Primary = new RateWindow { Name = "5시간 한도", DurationMinutes = 300, RemainingPercent = 100 },
+                    Secondary = new RateWindow { Name = "주간 한도", DurationMinutes = 10080, RemainingPercent = 100 } } };
+            AccountSnapshot reading = new AccountSnapshot { ProviderId = "antigravity", IsAuthenticated = true, Email = "person@example.test", PlanType = "Google AI Pro",
+                UpdatedAt = Initial, QuotaGroups = groups, Primary = groups[0].Primary, Secondary = groups[0].Secondary, ResetCreditCount = 0,
+                ResetCreditsNote = "Antigravity는 한도 초기화권을 제공하지 않습니다.", UsageUnit = UsageHistoryStats.WeeklyPercentUnit };
+            stateType.GetField("LastSnapshot").SetValue(state, reading);
+            update.Invoke(controller, new[] { view, reading });
+            Func<string, string> text = name => ((TextBlock)window.FindName(name)).Text;
+            Func<string, bool> shown = name => ((FrameworkElement)window.FindName(name)).Visibility == Visibility.Visible;
+            Require(shown("Account2QuotaGroupBar") && shown("CompactAccount2QuotaGroupBar") && text("Account2QuotaGroupName") == "Gemini 1/2" &&
+                text("CompactAccount2QuotaGroupName") == "Gemini 1/2" && text("Account2PrimaryValue") == "40%" && text("Account2Identity").Contains("Google AI Pro") &&
+                text("Account2TitleText").StartsWith("▲ Antigravity") && !shown("Account2CodexLoginButton") && !shown("CompactAccount2CodexLoginButton") &&
+                text("Account2SubscriptionValue") == DashboardController.ManualSubscriptionChipText &&
+                text("CompactAccount2SubscriptionValue") == DashboardController.ManualSubscriptionChipText,
+                "The Antigravity card does not open on the default family with paging, or offers switching / the Chrome bridge.");
+            ((Button)window.FindName("Account2QuotaGroupNext")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Require(text("Account2QuotaGroupName") == "Claude·GPT 2/2" && text("CompactAccount2QuotaGroupName") == "Claude·GPT 2/2" &&
+                text("Account2PrimaryValue") == "100%" && text("Account2PrimaryReset") == DashboardController.UnusedResetText &&
+                text("CompactAccount2PrimaryTimeValue") == "사용 전" && ((AccountSnapshot)stateType.GetField("LastSnapshot").GetValue(state)).Primary.RemainingPercent == 40,
+                "The next arrow did not show the other family's limits, or changed the stored default reading.");
+            ((Button)window.FindName("CompactAccount2QuotaGroupNext")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Require(text("Account2QuotaGroupName") == "Gemini 1/2" && text("Account2PrimaryValue") == "40%", "Paging did not wrap around.");
+            ((Button)window.FindName("Account2QuotaGroupPrevious")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            update.Invoke(controller, new[] { view, reading });
+            Require(text("Account2QuotaGroupName") == "Claude·GPT 2/2", "A refresh reset the family the person chose.");
+            AccountSnapshot single = reading.ShallowCopy();
+            single.QuotaGroups = groups.Take(1).ToList();
+            update.Invoke(controller, new[] { view, single });
+            Require(!shown("Account2QuotaGroupBar") && !shown("CompactAccount2QuotaGroupBar") && text("Account2PrimaryValue") == "40%",
+                "A single family still shows paging arrows.");
+            AccountSnapshot claude = new AccountSnapshot { ProviderId = "claude", IsAuthenticated = true, Email = "person@example.test", UpdatedAt = Initial,
+                Primary = new RateWindow { Name = "5시간 한도", DurationMinutes = 300, RemainingPercent = 100 },
+                Secondary = new RateWindow { Name = "주간 한도", DurationMinutes = 10080, RemainingPercent = 100 } };
+            update.Invoke(controller, new[] { view, claude });
+            Require(text("Account2PrimaryReset") == "초기화 정보 없음" && text("CompactAccount2PrimaryTimeValue") == "정보 없음" &&
+                !shown("Account2QuotaGroupBar"), "Another provider's limit without a reset instant took Antigravity's first-use wording.");
+            stateType.GetField("LastSnapshot").SetValue(state, null);
+            stateType.GetField("QuotaGroupIndex").SetValue(state, 0);
         }
 
         // Codex and Claude cards with the same (missing) data show the same elements, states and texts;

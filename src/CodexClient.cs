@@ -47,6 +47,18 @@ namespace CodexUsageMeter
         public string UsageUnit { get; set; }
         public string ResetCreditsNote { get; set; }
         public List<ModelUsageShare> ModelShares { get; set; }
+        // Model families with their own limits (Antigravity); Primary/Secondary stay the default family's.
+        public List<QuotaGroup> QuotaGroups { get; set; }
+        // Which family Primary/Secondary show; only a card's display copy differs from 0.
+        public int QuotaGroupIndex { get; set; }
+        internal AccountSnapshot ShallowCopy() { return (AccountSnapshot)MemberwiseClone(); }
+    }
+
+    internal sealed class QuotaGroup
+    {
+        public string Name { get; set; }
+        public RateWindow Primary { get; set; }
+        public RateWindow Secondary { get; set; }
     }
 
     internal sealed class ModelUsageShare

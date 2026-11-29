@@ -37,6 +37,8 @@
 - 화면 끄기·절전 버튼은 폰 원격 접속에서도 누를 수 있게 큽니다(전체 모드 오른쪽 기둥 약 250px, 위젯 모드 아래쪽 띠 약 124px). 확인창 없이 꾹 눌러 게이지가 다 차면 확정되고, 손을 떼는 순간 실행합니다. 누른 채로 끄면 손 떼는 입력에 화면이 다시 켜지기 때문입니다.
 - 폰 리모컨은 원격 접속 없이 같은 와이파이에서 쓰는 Android 앱(`android/`, 규격 `docs/PHONE_APP.md`)입니다. 최신 Android Chrome은 '근처 기기' 권한 없이 같은 와이파이 주소를 막아(`ERR_TOO_MANY_RETRIES`) 사용자가 Chrome 페이지 대신 앱을 골랐습니다. PC 여러 대 등록, 'PC를 고른 뒤 큰 버튼' 화면, 화면 끄기·절전과 연결 상태만 넣고 사용량 표시는 빼기로 했습니다. APK는 같은 GitHub Release에 올리고 앱이 업데이트를 알립니다. 서명 키는 GitHub 비밀값과 Git 제외 폴더에 있으며, 잃으면 앱을 지우고 다시 설치해야 합니다. 미터기 쪽은 기본 꺼짐, 포트 43130, 비밀 경로 `/r/<토큰>/`(레지스트리 `PhoneRemoteToken`·`PhoneRemoteId`·`PhoneRemoteName`). 외부 접속과 절전된 PC 깨우기(Wake-on-LAN)는 사용자가 빼기로 했습니다. 이 PC는 방화벽 '수신 대기 알림'이 꺼져 있어 허용 창이 뜨지 않으므로, 앱이 규칙을 직접 확인하고 관리자 승인으로 규칙을 추가합니다. 숨김 검사는 루프백에만 바인딩해 방화벽 창을 띄우지 않습니다.
 
+- Antigravity 공급자(`src/AntigravityClient.cs`)는 소비자용 OAuth 클라이언트(프로젝트 `1071006060591`)를 씁니다. GitHub 푸시 보호가 클라이언트 ID·secret을 막아 사용자가 'Codex처럼 설치된 앱에서 읽기'를 골랐습니다. 로그인할 때 설치된 Antigravity 앱 파일(`resources\bin\language_server.exe`, `app.asar`)에서 읽고, 후보 secret은 가짜 갱신 토큰 요청이 `invalid_grant`(클라이언트 인증 통과)가 되는 것으로 고르며, 고른 값은 칸별 `credentials.json`에 보관합니다. 저장소에 실제 값이나 그 형태의 문자열을 넣지 않습니다. 호스트는 `daily-cloudcode-pa` 호스트, UA `antigravity/hub/2.19.1 windows/amd64`를 씁니다. `884354919052` 클라이언트는 가짜 100% 응답을 주므로 쓰지 않습니다. 사용자가 계정 전환은 빼고, 한도 칸 기본값은 Gemini, 카드 안 화살표로 모델군을 넘기기로 했습니다. 구독 갱신일은 Google이 주지 않아 직접 입력(`subscription-manual.json`, 계정별)합니다. Mixdog 캐시 연동은 하지 않았습니다.
+
 ### 반복된 함정과 해결
 
 - `AccountSwitcher.cs`의 `IncludeDescendantsExceptMeter`는 미터와 그 전용 클라이언트만 보호해야 합니다. 미터가 띄운 Codex 데스크톱·백엔드까지 보호하면 계정 전환 때 종료 대상에서 빠집니다. 고칠 때는 `AccountSwitchRegressionTests`의 프로세스 범위 검사를 함께 유지합니다.

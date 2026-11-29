@@ -110,6 +110,7 @@ $arguments += @(
     (Join-Path $sourceRoot 'Program.cs'),
     (Join-Path $sourceRoot 'AccountProviders.cs'),
     (Join-Path $sourceRoot 'ClaudeClient.cs'),
+    (Join-Path $sourceRoot 'AntigravityClient.cs'),
     (Join-Path $sourceRoot 'ClaudeCodeSwitch.cs'),
     (Join-Path $sourceRoot 'ClaudeCodeSwitchTests.cs'),
     (Join-Path $sourceRoot 'ProviderRegressionTests.cs'),

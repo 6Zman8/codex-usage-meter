@@ -10,9 +10,10 @@ namespace CodexUsageMeter
     // UsageExtras: reset credits, statistics and calendar sections. SubscriptionDate: the subscription line.
     // ChromeSubscription: the subscription date read from the person's own Chrome through the Tampermonkey bridge.
     // AppSwitch: the card's 전환/다시 연결 makes the provider's own app (Codex / Claude Code) use this slot's account.
-    // Every registered provider has the same capabilities; only an unknown stored provider has none.
+    // ManualSubscription: the person enters the renewal date (the provider does not report it).
+    // Codex and Claude have every capability except ManualSubscription; Antigravity has no app switch or Chrome bridge.
     [Flags]
-    internal enum AccountCapabilities { None = 0, AppSwitch = 1, ChromeSubscription = 2, UsageExtras = 4, SubscriptionDate = 8 }
+    internal enum AccountCapabilities { None = 0, AppSwitch = 1, ChromeSubscription = 2, UsageExtras = 4, SubscriptionDate = 8, ManualSubscription = 16 }
 
     internal sealed class AccountProvider
     {
@@ -78,7 +79,12 @@ namespace CodexUsageMeter
             AllCapabilities, (root, number) => Path.Combine(root, "claude", "account-" + number),
             path => new ClaudeUsageAccount(path), ".credentials.json",
             "Claude Code", "claude.ai", "https://claude.ai/settings/billing");
-        internal static readonly AccountProvider[] Registered = { Codex, Claude };
+        internal static readonly AccountProvider Antigravity = new AccountProvider("antigravity", "Antigravity", "▲",
+            AccountCapabilities.UsageExtras | AccountCapabilities.SubscriptionDate | AccountCapabilities.ManualSubscription,
+            (root, number) => Path.Combine(root, "antigravity", "account-" + number),
+            path => new AntigravityUsageAccount(path), AntigravityUsageAccount.CredentialFileName,
+            "Antigravity", "Google One", "https://one.google.com/settings");
+        internal static readonly AccountProvider[] Registered = { Codex, Claude, Antigravity };
 
         internal static AccountProvider Resolve(string id)
         {

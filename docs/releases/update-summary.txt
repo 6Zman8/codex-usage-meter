@@ -1,1 +1,1 @@
-Pace-layered limit bars, widget account connect button, redesigned PC history chart, safer layout editor and dark menus.
+Antigravity accounts with per-model-family limits (card arrows) and a manual renewal date.

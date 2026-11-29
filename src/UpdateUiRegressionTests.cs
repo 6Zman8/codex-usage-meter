@@ -59,7 +59,7 @@ namespace CodexUsageMeter
             ScrollViewer scroll = window.FindName("ModalScrollViewer") as ScrollViewer;
             DashboardController controller = (DashboardController)FormatterServices.GetUninitializedObject(typeof(DashboardController));
             string[] modalFields = { "ModalOverlay", "ModalScrollViewer", "ModalTitle", "ModalMessage",
-                "ModalCodePanel", "ModalCode", "ModalPrimaryButton", "ModalSecondaryButton", "ModalBadgeText" };
+                "ModalCodePanel", "ModalCode", "ModalPrimaryButton", "ModalSecondaryButton", "ModalBadgeText", "ModalInputPanel" };
             foreach (string name in modalFields)
                 typeof(DashboardController).GetField("_" + Char.ToLowerInvariant(name[0]) + name.Substring(1),
                     BindingFlags.NonPublic | BindingFlags.Instance).SetValue(controller, window.FindName(name));

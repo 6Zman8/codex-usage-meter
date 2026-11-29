@@ -17,6 +17,9 @@ namespace CodexUsageMeter
     internal sealed class ClaudeRequest
     {
         internal string Url, Method = "GET", AccessToken, Body, ContentType = "application/x-www-form-urlencoded";
+        // Other providers reuse the transport with their own client identification and without Anthropic headers.
+        internal string UserAgent;
+        internal bool Anthropic = true;
     }
 
     internal sealed class ClaudeResponse
@@ -31,24 +34,29 @@ namespace CodexUsageMeter
     {
         internal const string AuthorizeEndpoint = "https://claude.com/cai/oauth/authorize";
         internal const string Scope = "org:create_api_key user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload";
-        private const string CallbackPath = "/callback";
+        private readonly string _callbackPath, _product;
         private readonly List<TcpListener> _listeners = new List<TcpListener>();
         internal readonly string State = RandomText(), Verifier = RandomText(), RedirectUri, AuthorizeUrl;
 
-        internal ClaudeLoopbackLogin(string clientId)
+        internal ClaudeLoopbackLogin(string clientId) : this("Claude", "/callback", (redirect, challenge, state) =>
+            AuthorizeEndpoint + "?code=true&client_id=" + Uri.EscapeDataString(clientId) + "&response_type=code&redirect_uri=" +
+            Uri.EscapeDataString(redirect) + "&scope=" + Uri.EscapeDataString(Scope) + "&code_challenge=" + challenge +
+            "&code_challenge_method=S256&state=" + state) { }
+
+        // authorizeUrl(redirectUri, S256 challenge, state) builds the product's own authorize request.
+        internal ClaudeLoopbackLogin(string product, string callbackPath, Func<string, string, string, string> authorizeUrl)
         {
+            _product = product; _callbackPath = callbackPath;
             TcpListener first = new TcpListener(IPAddress.Loopback, 0);
             first.Start(); _listeners.Add(first);
             int port = ((IPEndPoint)first.LocalEndpoint).Port;
             // Browsers may try IPv6 localhost first; IPv4 alone stays a working fallback.
             try { TcpListener v6 = new TcpListener(IPAddress.IPv6Loopback, port); v6.Start(); _listeners.Add(v6); }
             catch (SocketException) { }
-            RedirectUri = "http://localhost:" + port.ToString(CultureInfo.InvariantCulture) + CallbackPath;
+            RedirectUri = "http://localhost:" + port.ToString(CultureInfo.InvariantCulture) + callbackPath;
             string challenge;
             using (SHA256 hash = SHA256.Create()) challenge = Base64Url(hash.ComputeHash(Encoding.ASCII.GetBytes(Verifier)));
-            AuthorizeUrl = AuthorizeEndpoint + "?code=true&client_id=" + Uri.EscapeDataString(clientId) + "&response_type=code&redirect_uri=" +
-                Uri.EscapeDataString(RedirectUri) + "&scope=" + Uri.EscapeDataString(Scope) + "&code_challenge=" + challenge +
-                "&code_challenge_method=S256&state=" + State;
+            AuthorizeUrl = authorizeUrl(RedirectUri, challenge, State);
         }
 
         // Waits for the matching browser callback. The page answers after the exchange so it shows the true outcome.
@@ -66,7 +74,7 @@ namespace CodexUsageMeter
                     pending[index] = _listeners[index].AcceptTcpClientAsync();
                     using (client)
                     {
-                        Dictionary<string, string> query = await ReadQueryAsync(client, cancellation).ConfigureAwait(false);
+                        Dictionary<string, string> query = await ReadQueryAsync(client, _callbackPath, cancellation).ConfigureAwait(false);
                         if (query == null) { await RespondAsync(client, 404, "찾을 수 없는 주소입니다.").ConfigureAwait(false); continue; }
                         string state, code;
                         query.TryGetValue("state", out state); query.TryGetValue("code", out code);
@@ -77,15 +85,15 @@ namespace CodexUsageMeter
                         }
                         Exception failure = null;
                         if (String.IsNullOrEmpty(code))
-                            failure = new AccountProviderException(AccountErrorKind.LoginRequired, "브라우저에서 Claude 로그인을 승인하지 않았습니다. 다시 연결해 주세요.");
+                            failure = new AccountProviderException(AccountErrorKind.LoginRequired, "브라우저에서 " + _product + " 로그인을 승인하지 않았습니다. 다시 연결해 주세요.");
                         else
                         {
                             try { await exchange(code).ConfigureAwait(false); }
                             catch (Exception error) { failure = error; }
                         }
                         await RespondAsync(client, failure == null ? 200 : 500, failure == null
-                            ? "Claude 연결을 마쳤습니다. 이 창을 닫고 미터기로 돌아가세요."
-                            : "Claude 연결을 마치지 못했습니다. 미터기의 안내를 확인해 주세요.").ConfigureAwait(false);
+                            ? _product + " 연결을 마쳤습니다. 이 창을 닫고 미터기로 돌아가세요."
+                            : _product + " 연결을 마치지 못했습니다. 미터기의 안내를 확인해 주세요.").ConfigureAwait(false);
                         if (failure != null) throw failure;
                         return;
                     }
@@ -93,7 +101,7 @@ namespace CodexUsageMeter
             }
         }
 
-        private static async Task<Dictionary<string, string>> ReadQueryAsync(TcpClient client, CancellationToken cancellation)
+        private static async Task<Dictionary<string, string>> ReadQueryAsync(TcpClient client, string callbackPath, CancellationToken cancellation)
         {
             byte[] buffer = new byte[8192];
             int length = 0;
@@ -120,7 +128,7 @@ namespace CodexUsageMeter
             if (parts.Length != 3 || parts[0] != "GET") return null;
             string target = parts[1];
             int mark = target.IndexOf('?');
-            if ((mark < 0 ? target : target.Substring(0, mark)) != CallbackPath) return null;
+            if ((mark < 0 ? target : target.Substring(0, mark)) != callbackPath) return null;
             Dictionary<string, string> query = new Dictionary<string, string>(StringComparer.Ordinal);
             if (mark >= 0)
                 foreach (string pair in target.Substring(mark + 1).Split('&'))
@@ -759,8 +767,9 @@ namespace CodexUsageMeter
             if (input.AccessToken != null)
             {
                 request.Headers["Authorization"] = "Bearer " + input.AccessToken;
-                request.Headers["anthropic-beta"] = "oauth-2025-04-20";
+                if (input.Anthropic) request.Headers["anthropic-beta"] = "oauth-2025-04-20";
             }
+            if (input.UserAgent != null) request.UserAgent = input.UserAgent;
             if (input.Body != null) request.ContentType = input.ContentType;
             return request;
         }
@@ -795,7 +804,7 @@ namespace CodexUsageMeter
                         byte[] bytes = new byte[4096]; int count;
                         while ((count = await stream.ReadAsync(bytes, 0, bytes.Length, timeout.Token).ConfigureAwait(false)) > 0)
                         {
-                            if (body.Length + count > MaximumBytes) throw Fault(AccountErrorKind.InvalidResponse, "Claude 응답 크기가 예상 범위를 벗어났습니다.");
+                            if (body.Length + count > MaximumBytes) throw Fault(AccountErrorKind.InvalidResponse, "서비스 응답 크기가 예상 범위를 벗어났습니다.");
                             body.Write(bytes, 0, count);
                         }
                         return new ClaudeResponse { Status = (int)response.StatusCode, RetryAfter = response.Headers["Retry-After"],
