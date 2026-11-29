@@ -49,6 +49,15 @@ namespace CodexUsageMeter
         private LayoutContentAdorner _contentAdorner;
         private LayoutTile _contentTile;
         private string _itemListSignature;
+        private Button _resetButton;
+        private System.Windows.Threading.DispatcherTimer _resetTimer;
+        private bool _resetArmed;
+        private Border _layoutBadge;
+        private TextBlock _layoutBadgeText;
+        // Presence of ItemLayouts is the only difference between an automatic and a manual card, so the badge reads it directly.
+        internal const string AutoBadgeText = "[자동 맞춤]", ManualBadgeText = "[직접 배치 중]";
+        internal const string ResetLabel = "기본 배치", ResetConfirmLabel = "한 번 더 누르면 초기화";
+        internal static readonly TimeSpan ResetConfirmWindow = TimeSpan.FromSeconds(3);
         internal bool Saved { get; private set; }
         internal LayoutSettings Draft { get { return _draft; } }
         internal bool Compact { get { return _compact; } }
@@ -96,7 +105,14 @@ namespace CodexUsageMeter
             Grid middle = new Grid(); Grid.SetRow(middle, 1); root.Children.Add(middle);
             middle.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(242) }); middle.ColumnDefinitions.Add(new ColumnDefinition());
             Border sidebar = new Border { Background = Brush("#1D1D20"), BorderBrush = Brush("#35353A"), BorderThickness = new Thickness(0, 0, 1, 0), Padding = new Thickness(16) };
-            sidebar.Child = new ScrollViewer { Content = _inspector, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled }; middle.Children.Add(sidebar);
+            DockPanel sidebarLayout = new DockPanel(); sidebar.Child = sidebarLayout; middle.Children.Add(sidebar);
+            // Wiping every card's arrangement lives apart from the per-card controls, behind a two-step confirmation.
+            StackPanel resetArea = new StackPanel { Name = "LayoutResetArea", Margin = new Thickness(0, 8, 0, 0) }; DockPanel.SetDock(resetArea, Dock.Bottom); sidebarLayout.Children.Add(resetArea);
+            resetArea.Children.Add(new Border { Height = 1, Background = Brush("#35353A"), Margin = new Thickness(0, 0, 0, 8) });
+            _resetButton = MakeButton(ResetLabel, RequestDefaultLayout); _resetButton.Name = "LayoutResetButton";
+            _resetButton.FontSize = 12; _resetButton.Padding = new Thickness(4, 7, 4, 7); _resetButton.ToolTip = "지금 편집 중인 화면(전체 또는 위젯)의 카드 배치를 모두 기본값으로 되돌립니다. 3초 안에 한 번 더 눌러야 적용됩니다.";
+            resetArea.Children.Add(_resetButton);
+            sidebarLayout.Children.Add(new ScrollViewer { Content = _inspector, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled });
             Grid stage = new Grid { Margin = new Thickness(18, 12, 18, 12) }; Grid.SetColumn(stage, 1); middle.Children.Add(stage);
             stage.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); stage.RowDefinitions.Add(new RowDefinition()); stage.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             StackPanel toolRows = new StackPanel { Margin = new Thickness(0, 0, 0, 10) }; stage.Children.Add(toolRows);
@@ -140,7 +156,7 @@ namespace CodexUsageMeter
                 _dashboardRoot.SetValue(TextOptions.TextFormattingModeProperty, _previewTextFormatting);
                 _previewDecorator.Child = _dashboardRoot;
                 _layoutView.SetEditing(true);
-                Closed += delegate { RestoreDashboard(); if (!Saved) _preview(_original.Copy(), _originalCompact, null); };
+                Closed += delegate { if (_resetTimer != null) _resetTimer.Stop(); RestoreDashboard(); if (!Saved) _preview(_original.Copy(), _originalCompact, null); };
                 _dashboardRoot.LayoutUpdated += DashboardLayoutUpdated;
                 _selected = Choices().First().Id; SetViewport(0); RefreshInspector(); Preview();
             }
@@ -287,7 +303,39 @@ namespace CodexUsageMeter
             _preview(_draft.Copy(), _compact, _selected);
             _expandedTab.Background = Brush(_compact ? "#292929" : "#255B4C"); _widgetTab.Background = Brush(_compact ? "#255B4C" : "#292929");
             _status.Text = Choices().Any(card => card.Visible) ? "전체와 위젯의 배치는 따로 저장됩니다. 취소하면 이전 배치로 돌아갑니다." : "표시할 카드가 없습니다. 왼쪽에서 카드를 켜 주세요.";
-            _dashboardRoot.UpdateLayout(); RefreshAdorners();
+            UpdateLayoutBadge(); _dashboardRoot.UpdateLayout(); RefreshAdorners();
+        }
+        private void UpdateLayoutBadge()
+        {
+            if (_layoutBadge == null) return;
+            bool manual = Mode.Card(_selected).ItemLayouts.Count > 0;
+            _layoutBadgeText.Text = manual ? ManualBadgeText : AutoBadgeText;
+            _layoutBadgeText.Foreground = Brush(manual ? "#FCD34D" : "#8DE0C4");
+            _layoutBadge.Background = Brush(manual ? "#342B18" : "#203B33");
+        }
+        private void RequestDefaultLayout()
+        {
+            if (!_resetArmed)
+            {
+                _resetArmed = true; _resetButton.Content = ResetConfirmLabel; _resetButton.Background = Brush("#7F1D1D");
+                if (_resetTimer == null)
+                {
+                    // Background-priority timers starve while the live preview keeps the dispatcher busy, so the revert would never come.
+                    _resetTimer = new System.Windows.Threading.DispatcherTimer(System.Windows.Threading.DispatcherPriority.Normal) { Interval = ResetConfirmWindow };
+                    _resetTimer.Tick += delegate { DisarmReset(); };
+                }
+                _resetTimer.Stop(); _resetTimer.Start();
+                return;
+            }
+            DisarmReset();
+            if (_compact) _draft.Widget = LayoutSettings.DefaultMode(true); else _draft.Expanded = LayoutSettings.DefaultMode(false);
+            RefreshInspector(); Preview();
+        }
+        private void DisarmReset()
+        {
+            _resetArmed = false;
+            if (_resetTimer != null) _resetTimer.Stop();
+            _resetButton.Content = ResetLabel; _resetButton.ClearValue(Control.BackgroundProperty);
         }
         private void FocusSelectedCard()
         {
@@ -298,6 +346,8 @@ namespace CodexUsageMeter
         {
             _inspector.Children.Clear();
             _itemListSignature = null;
+            // A rebuilt sidebar means the context changed since the first press, so the confirmation starts over.
+            DisarmReset();
             Label("카드 표시", 15);
             UniformGrid cards = new UniformGrid { Columns = 2 }; _inspector.Children.Add(cards);
             foreach (LayoutCardSettings card in Choices())
@@ -313,7 +363,14 @@ namespace CodexUsageMeter
             Label("열 수", 13);
             Segments(new[] { "1열", "2열", "3열" }, Mode.Columns - 1, n => { Mode.Columns = n + 1; if (n > 0) SetViewport(2); RefreshInspector(); Preview(); });
             LayoutCardSettings selected = Mode.Card(_selected);
-            Label(CardName(_selected) + " 조절", 15);
+            DockPanel nameRow = new DockPanel { Margin = new Thickness(0, 6, 0, 4) };
+            _layoutBadgeText = new TextBlock { FontSize = 11, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center };
+            _layoutBadge = new Border { Name = "LayoutModeBadge", Child = _layoutBadgeText, CornerRadius = new CornerRadius(4), Padding = new Thickness(6, 1, 6, 1),
+                Margin = new Thickness(6, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
+            DockPanel.SetDock(_layoutBadge, Dock.Right); nameRow.Children.Add(_layoutBadge);
+            nameRow.Children.Add(new TextBlock { Text = CardName(_selected) + " 조절", FontSize = 15, FontWeight = FontWeights.SemiBold, Foreground = Brush("#DADAE0"),
+                TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center });
+            _inspector.Children.Add(nameRow); UpdateLayoutBadge();
             Label("폭", 12); Segments(new[] { "1칸", "2칸", "3칸" }, selected.Span - 1, n => ResizeCard(selected.Id, n + 1, selected.Size));
             Label("높이", 12); Segments(new[] { "짧게", "보통", "길게" }, selected.Size, n => ResizeCard(selected.Id, selected.Span, n));
             Button editItems = MakeButton(_editingItems ? "카드 편집으로" : "항목 편집", delegate { SetItemEditing(!_editingItems); });
@@ -345,20 +402,22 @@ namespace CodexUsageMeter
             }
             string[] keys = selected.Id == "pc" ? new[] { "cpu", "gpu", "ram", "disk", "network" } : (_compact ? new[] { "short", "weekly", "credits" } : new[] { "short", "weekly", "credits", "stats", "calendar" });
             string[] names = selected.Id == "pc" ? new[] { "CPU", "GPU", "RAM", "디스크", "네트워크" } : new[] { "5시간 한도", "주간 한도", "초기화권", "사용 통계", "달력·7일" };
-            UniformGrid sections = new UniformGrid { Columns = 2, Margin = new Thickness(0, 4, 0, 0) }; _inspector.Children.Add(sections);
+            // While individual items are edited their own checkboxes decide visibility, so the section toggles would only duplicate them.
+            StackPanel sectionGroup = new StackPanel { Name = "LayoutSectionGroup", Visibility = _editingItems ? Visibility.Collapsed : Visibility.Visible };
+            _inspector.Children.Add(sectionGroup);
+            Label("표시 섹션", 13, sectionGroup);
+            UniformGrid sections = new UniformGrid { Columns = 2, Margin = new Thickness(0, 4, 0, 0) }; sectionGroup.Children.Add(sections);
             for (int n = 0; n < keys.Length; n++)
             {
                 string key = keys[n]; CheckBox section = new CheckBox { Content = names[n], IsChecked = selected.Shows(key), Margin = new Thickness(0, 6, 0, 0) };
                 section.Click += delegate { selected.SetSection(key, section.IsChecked == true); Preview(); }; sections.Children.Add(section);
             }
             Label("빠른 배치", 13);
-            UniformGrid presets = new UniformGrid { Columns = 2 }; _inspector.Children.Add(presets);
-            presets.Children.Add(MakeButton("선택 계정 중심", delegate { int number = _selected.StartsWith("account") ? Int32.Parse(_selected.Substring(7)) : 1; Mode.UseSingleAccount(number, _compact); RefreshInspector(); Preview(); }));
-            presets.Children.Add(MakeButton("기본 배치", delegate { if (_compact) _draft.Widget = LayoutSettings.DefaultMode(true); else _draft.Expanded = LayoutSettings.DefaultMode(false); RefreshInspector(); Preview(); }));
-            foreach (Button button in presets.Children) { button.FontSize = 12; button.Padding = new Thickness(4, 7, 4, 7); }
+            Button single = MakeButton("선택 계정 중심", delegate { int number = _selected.StartsWith("account") ? Int32.Parse(_selected.Substring(7)) : 1; Mode.UseSingleAccount(number, _compact); RefreshInspector(); Preview(); });
+            single.FontSize = 12; single.Padding = new Thickness(4, 7, 4, 7); _inspector.Children.Add(single);
         }
-        private void Label(string text, double size)
-        { _inspector.Children.Add(new TextBlock { Text = text, FontSize = size, FontWeight = FontWeights.SemiBold, Foreground = Brush("#DADAE0"), Margin = new Thickness(0, 6, 0, 4) }); }
+        private void Label(string text, double size, Panel host = null)
+        { (host ?? _inspector).Children.Add(new TextBlock { Text = text, FontSize = size, FontWeight = FontWeights.SemiBold, Foreground = Brush("#DADAE0"), Margin = new Thickness(0, 6, 0, 4) }); }
         private void Segments(string[] names, int selected, Action<int> action)
         {
             UniformGrid group = new UniformGrid { Rows = 1 };

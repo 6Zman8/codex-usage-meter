@@ -1,1 +1,1 @@
-Screen off and sleep now run after a 0.6 s hold instead of 1.2 s, on the PC and in the phone app 1.0.2.
+Pace-layered limit bars, widget account connect button, redesigned PC history chart, safer layout editor and dark menus.

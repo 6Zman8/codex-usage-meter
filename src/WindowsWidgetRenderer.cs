@@ -62,6 +62,7 @@ namespace CodexUsageMeter
                 // These are not interactive inside a Windows-hosted image. The card opens the meter.
                 Find<Button>(prefix + "HistoryButton").Visibility = Visibility.Collapsed;
                 Find<Button>(prefix + "CodexLoginButton").Visibility = Visibility.Collapsed;
+                Find<Button>(prefix + "LoginButton").Visibility = Visibility.Collapsed;
             }
             Find<Button>("CompactPcHistoryButton").Visibility = Visibility.Collapsed;
             DashboardController.CollectFontTargets(_root, Window, _fonts, new HashSet<DependencyObject>());
@@ -159,6 +160,7 @@ namespace CodexUsageMeter
             string prefix = "CompactAccount" + slot;
             Find<TextBlock>(prefix + "TitleText").Text = AccountProviders.For(display).CardTitle("계정 " + WindowsWidgetBridge.Shown(state));
             Find<Button>(prefix + "CodexLoginButton").Visibility = Visibility.Collapsed;
+            Find<Button>(prefix + "LoginButton").Visibility = Visibility.Collapsed;
             Find<TextBlock>(prefix + "BadgeText").Text = WindowsWidgetBridge.Shown(state).ToString();
             string plan = original == null ? "" : (original.PlanType ?? "").ToLowerInvariant();
             string[] known = { "free", "plus", "pro", "prolite", "business", "team", "enterprise", "edu", "max" };

@@ -3,6 +3,7 @@ package io.github.sixzman8.codexremote.ui
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -217,7 +218,7 @@ private fun MainScreen(
     onScan: () -> Unit,
     onAllow: () -> Unit,
     onOpenSettings: () -> Unit,
-    onSend: suspend (Pc, RemoteAction) -> Unit,
+    onSend: suspend (Pc, RemoteAction) -> Boolean,
 ) {
     val link = if (localNetworkAllowed) links[selected.id] ?: Link.Checking else Link.Offline
     val reachable = link == Link.Online || link == Link.Checking
@@ -382,7 +383,7 @@ private fun ManageScreen(
         PlainButton("QR 찍어서 PC 추가", onScan, Modifier.fillMaxWidth(), primary = true)
         if (message != null) StatusLine(message.text, message.tone)
         Text(
-            "PC를 길게 누르면 순서 바꾸기·삭제가 나옵니다. 같은 PC의 QR을 다시 찍으면 새로 추가되지 않고 주소만 고쳐집니다.",
+            "PC 오른쪽 ⋮ 버튼(또는 길게 누르기)에서 순서 바꾸기·삭제를 할 수 있습니다. 같은 PC의 QR을 다시 찍으면 새로 추가되지 않고 주소만 고쳐집니다.",
             color = Palette.Muted,
             fontSize = 13.sp,
             lineHeight = 1.5.em,
@@ -439,25 +440,36 @@ private fun PcItem(
     onDelete: () -> Unit,
 ) {
     var menu by remember { mutableStateOf(false) }
-    Box {
-        Item(
-            title = pc.name,
-            detail = detail,
-            modifier = Modifier
-                .pointerInput(Unit) { detectTapGestures(onLongPress = { menu = true }) }
-                .semantics { onLongClick(label = "순서 바꾸기·삭제") { menu = true; true } },
-        ) {
+    Item(
+        title = pc.name,
+        detail = detail,
+        modifier = Modifier
+            .pointerInput(Unit) { detectTapGestures(onLongPress = { menu = true }) }
+            .semantics { onLongClick(label = "순서 바꾸기·삭제") { menu = true; true } },
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             PlainButton("이름 바꾸기", onRename)
-        }
-        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }, containerColor = Palette.Button) {
-            if (canMoveUp) DropdownMenuItem(text = { Text("위로 옮기기", color = Palette.Text) }, onClick = { menu = false; onMove(-1) })
-            if (canMoveDown) DropdownMenuItem(text = { Text("아래로 옮기기", color = Palette.Text) }, onClick = { menu = false; onMove(1) })
-            DropdownMenuItem(text = { Text("삭제", color = Palette.Bad) }, onClick = { menu = false; onDelete() })
+            Box {
+                Box(
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(CircleShape)
+                        .clickable(role = Role.Button, onClickLabel = "더보기") { menu = true },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text("⋮", color = Palette.Muted, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+                }
+                DropdownMenu(expanded = menu, onDismissRequest = { menu = false }, containerColor = Palette.Button) {
+                    if (canMoveUp) DropdownMenuItem(text = { Text("위로 옮기기", color = Palette.Text) }, onClick = { menu = false; onMove(-1) })
+                    if (canMoveDown) DropdownMenuItem(text = { Text("아래로 옮기기", color = Palette.Text) }, onClick = { menu = false; onMove(1) })
+                    DropdownMenuItem(text = { Text("삭제", color = Palette.Bad) }, onClick = { menu = false; onDelete() })
+                }
+            }
         }
     }
 }
 
-/** The mockup's `.item` card: a title, a small detail line and one button on the right. */
+/** The mockup's `.item` card: a title, a small detail line and the trailing controls on the right. */
 @Composable
 private fun Item(title: String, detail: String, modifier: Modifier = Modifier, button: @Composable () -> Unit) {
     val shape = RoundedCornerShape(18.dp)

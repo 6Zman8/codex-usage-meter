@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Codex 미터기 · ChatGPT 구독 연결
 // @namespace    https://github.com/6Zman8/codex-usage-meter
-// @version      1.4.0
+// @version      1.4.1
 // @description  평소 쓰는 Chrome에서 ChatGPT 구독 페이지나 claude.ai를 열면 Codex 미터기에 구독 날짜를 전달합니다.
 // @match        https://chatgpt.com/*
 // @match        https://claude.ai/*
@@ -21,7 +21,7 @@
     const bridge = 'http://127.0.0.1:43129/subscription';
     const page = unsafeWindow;
     const claude = location.hostname === 'claude.ai';
-    let latest = null, sending = false, sent = '', retryAt = 0, notice = null;
+    let latest = null, sending = false, sent = '', retryAt = 0, notice = null, message = null, closeMark = null, fadeTimer = 0;
     let key = GM_getValue('meterConnectionKey', '');
     const hash = new URLSearchParams(location.hash.slice(1));
     const incomingKey = hash.get('codex-meter-connect');
@@ -36,19 +36,43 @@
         if (claude) return /^\/settings\/(billing|usage)(\/|$)/.test(location.pathname);
         return location.pathname === '/settings/billing' || location.pathname.startsWith('/settings/billing/');
     }
-    function show(text) {
+    function dismiss() {
+        clearTimeout(fadeTimer);
+        if (notice) notice.remove();
+        notice = message = closeMark = null;
+    }
+    // success: the meter accepted the data (200 OK); the notice turns green, shows × and fades out after 4 seconds.
+    function show(text, success = false) {
         if (!billingPage() || !document.body) return;
         if (!notice) {
             notice = document.createElement('div');
             notice.setAttribute('role', 'status');
             Object.assign(notice.style, { position: 'fixed', right: '20px', bottom: '20px', zIndex: '2147483647',
                 padding: '12px 16px', maxWidth: '360px', borderRadius: '12px', background: '#202026', color: '#f4f4f5',
-                border: '1px solid #57515f', font: '13px/1.6 system-ui', boxShadow: '0 4px 20px #0005' });
+                border: '1px solid #57515f', font: '13px/1.6 system-ui', boxShadow: '0 4px 20px #0005',
+                opacity: '1', transition: 'opacity 400ms ease' });
             notice.title = '클릭하면 안내를 닫습니다.';
-            notice.addEventListener('click', () => { notice.remove(); notice = null; });
+            notice.addEventListener('click', dismiss);
+            message = document.createElement('span');
+            closeMark = document.createElement('span');
+            closeMark.setAttribute('aria-hidden', 'true');
+            closeMark.textContent = '×';
+            Object.assign(closeMark.style, { position: 'absolute', top: '4px', right: '9px', font: '15px/1 system-ui', color: '#a1a1aa', display: 'none' });
+            notice.appendChild(message);
+            notice.appendChild(closeMark);
             document.body.appendChild(notice);
         }
-        notice.textContent = text;
+        clearTimeout(fadeTimer);
+        message.textContent = text;
+        notice.style.opacity = '1';
+        notice.style.border = success ? '1px solid #2F9E7E' : '1px solid #57515f';
+        notice.style.paddingRight = success ? '30px' : '16px';
+        closeMark.style.display = success ? 'block' : 'none';
+        if (success) fadeTimer = setTimeout(() => {
+            if (!notice) return;
+            notice.style.opacity = '0';
+            fadeTimer = setTimeout(dismiss, 400);
+        }, 4000);
     }
     function accountResponse(url) {
         try { const parsed = new URL(String(url), location.origin); return parsed.origin === 'https://chatgpt.com' && parsed.pathname === endpoint; }
@@ -95,7 +119,7 @@
             onload: response => {
                 done(response.status !== 200);
                 if (response.status === 200) {
-                    sent = payload; show('Codex 미터기: 구독 정보를 반영했습니다.');
+                    sent = payload; show('Codex 미터기: 구독 정보를 반영했습니다.', true);
                     if (claude) GM_setValue('claudeDeliveredAt', Date.now());
                 }
                 else if (response.status === 403) show('Codex 미터기: 미터기의 구독 날짜를 눌러 크롬을 다시 연결해 주세요.');
@@ -152,7 +176,7 @@
     }
     if (claude) {
         setInterval(() => {
-            if (!billingPage() && notice) { notice.remove(); notice = null; }
+            if (!billingPage() && notice) dismiss();
             if (!key) { show('Codex 미터기에서 구독 날짜 → 크롬 열기를 한 번 눌러 연결해 주세요.'); return; }
             claudeTick(); flush();
         }, 1500);
@@ -186,8 +210,8 @@
         return originalOpen.call(this, method, url, ...rest);
     };
     setInterval(() => {
-        if (!billingPage()) { if (notice) { notice.remove(); notice = null; } return; }
-        if (!key) show('Codex 미터기에서 구독 날짜 → 크롬에서 확인을 한 번 눌러 연결해 주세요.');
+        if (!billingPage()) { if (notice) dismiss(); return; }
+        if (!key) show('Codex 미터기에서 구독 날짜 → 크롬 열기를 한 번 눌러 연결해 주세요.');
         else if (!latest) show('Codex 미터기: 구독 정보를 기다리고 있습니다. 계속 표시되면 이 페이지를 새로고침해 주세요.');
         flush();
     }, 1500);

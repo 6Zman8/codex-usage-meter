@@ -509,6 +509,7 @@ namespace CodexUsageMeter
             }
             ProviderParity(window, dashboard, controller, first, second);
             dashboard.GetMethod("UpdateAccount", Private).Invoke(controller, new[] { second, snapshot });
+            AccountSnapshot claudeSnapshot = snapshot;
             snapshot = new AccountSnapshot { IsAuthenticated = false, ProviderId = "codex" };
             dashboard.GetMethod("UpdateAccount", Private).Invoke(controller, new[] { first, snapshot });
             foreach (string prefix in new[] { "", "Compact" })
@@ -527,8 +528,33 @@ namespace CodexUsageMeter
                 if (prefix.Length == 0)
                     Require(((Button)window.FindName("Account2LoginButton")).Visibility == Visibility.Visible, "Provider selection/reconnect inaccessible.");
                 else
-                    Require(window.FindName("CompactAccount2LoginButton") == null, "Compact mode exposes generic provider login.");
+                {
+                    // The widget (first-run default) offers '연결 ▾' only to an unconnected account; a connected header stays compact.
+                    Button connected = (Button)window.FindName("CompactAccount2LoginButton"), unconnected = (Button)window.FindName("CompactAccount1LoginButton");
+                    Require(connected.Visibility == Visibility.Collapsed && unconnected.Visibility == Visibility.Visible &&
+                        (string)unconnected.Content == "연결 ▾" && ((TextBlock)window.FindName("CompactAccount1Identity")).Text == "오른쪽 위 '연결 ▾'을 눌러 계정을 등록하세요.",
+                        "Widget mode hides the connection entry of an unconnected account or shows it on a connected one.");
+                }
             }
+            TextBlock pace = new TextBlock();
+            DashboardController.SetPaceText(pace, 40.0, 62.4);
+            Require(pace.Text == "권장 62% · -22%p 과속" && ((System.Windows.Media.SolidColorBrush)pace.Foreground).Color == System.Windows.Media.Color.FromRgb(0xFC, 0xD3, 0x4D) && pace.Visibility == Visibility.Visible,
+                "An overspent limit does not show the recommended pace warning.");
+            DashboardController.SetPaceText(pace, 62.4, 62.0);
+            Require(pace.Text == "권장 62% · 여유" && ((System.Windows.Media.SolidColorBrush)pace.Foreground).Color == System.Windows.Media.Color.FromRgb(0x8D, 0xE0, 0xC4), "A limit on pace is reported as overspent.");
+            dashboard.GetMethod("UpdateAccount", Private).Invoke(controller, new[] { second, new AccountSnapshot { ProviderId = "claude", IsAuthenticated = true, Email = "private@example.test",
+                Primary = new RateWindow { Name = "5시간 한도", DurationMinutes = 300, RemainingPercent = 20, ResetsAt = DateTime.Now.AddMinutes(150) },
+                Secondary = new RateWindow { Name = "주간 한도", DurationMinutes = 10080, RemainingPercent = 90, ResetsAt = DateTime.Now.AddMinutes(5040) }, UpdatedAt = Initial } });
+            ProgressBar primaryPace = (ProgressBar)window.FindName("Account2PrimaryPaceBar"), secondaryPace = (ProgressBar)window.FindName("Account2SecondaryPaceBar");
+            Require(Math.Abs(primaryPace.Value - 50.0) < 0.5 && Math.Abs(secondaryPace.Value - 50.0) < 0.5 &&
+                ((ProgressBar)window.FindName("Account2PrimaryBar")).Value == 20.0 &&
+                ((TextBlock)window.FindName("Account2PrimaryPace")).Text == "권장 50% · -30%p 과속" && ((TextBlock)window.FindName("Account2SecondaryPace")).Text == "권장 50% · 여유",
+                "Expanded limit bars do not layer the recommended remaining amount under the real remaining amount.");
+            primaryPace.Value = 0.0; ((TextBlock)window.FindName("Account2PrimaryPace")).Text = String.Empty;
+            dashboard.GetMethod("UpdateAccountCountdown", Private).Invoke(controller, new[] { second });
+            Require(Math.Abs(primaryPace.Value - 50.0) < 0.5 && ((TextBlock)window.FindName("Account2PrimaryPace")).Text == "권장 50% · -30%p 과속",
+                "The recommended layer and its text stop following the cycle clock between account refreshes.");
+            dashboard.GetMethod("UpdateAccount", Private).Invoke(controller, new[] { second, claudeSnapshot });
             Require(((TextBlock)window.FindName("CompactAccount2ResetValue")).Visibility == Visibility.Visible &&
                 ((TextBlock)window.FindName("CompactAccount2ResetValue")).Text.StartsWith("초기화권 2개"), "Claude hides reset credits.");
             Require(((TextBlock)window.FindName("Account2ResetCreditsValue")).Text == "초기화권 2개 보유" &&
@@ -618,7 +644,7 @@ namespace CodexUsageMeter
                 Require(text("Account1" + name) == text("Account2" + name), "Codex and Claude show different text in " + name + ": " + text("Account1" + name) + " / " + text("Account2" + name));
             foreach (string name in new[] { "ResetValue", "SubscriptionValue", "CodexLoginButton", "HistoryButton" })
                 Require(text("CompactAccount1" + name) == text("CompactAccount2" + name), "Compact Codex and Claude differ in " + name + ".");
-            Require(text("Account2ResetCreditsValue") == "초기화권 정보 없음" && text("Account2SubscriptionValue") == "구독 날짜 조회 불가" &&
+            Require(text("Account2ResetCreditsValue") == "초기화권 정보 없음" && text("Account2SubscriptionValue") == DashboardController.SubscriptionChipText &&
                 ((TextBlock)window.FindName("Account2SubscriptionValue")).ToolTip.ToString().EndsWith("클릭하여 크롬 열기 · 탬퍼몽키 연결 스크립트 최초 1회 설치") &&
                 ((TextBlock)window.FindName("Account1SubscriptionValue")).ToolTip.ToString() == ((TextBlock)window.FindName("Account2SubscriptionValue")).ToolTip.ToString(),
                 "Missing Claude data does not use the Codex missing-data texts and Chrome guidance.");

@@ -181,10 +181,22 @@ namespace CodexUsageMeter
         private readonly LayoutTile _tile;
         private readonly Visual _dragSurface;
         private readonly Canvas _canvas = new Canvas { Background = Brushes.Transparent, ClipToBounds = true };
-        private readonly Dictionary<string, Grid> _handles = new Dictionary<string, Grid>();
+        private readonly Dictionary<string, ItemHandles> _handles = new Dictionary<string, ItemHandles>();
         private readonly Action<string> _select;
         private readonly Action<string, double, double, double, double> _change;
-        private string _signature;
+        // Only the selected and the pointed item show a name tag and handles; every other item keeps a faint outline
+        // so the card content stays readable while its pieces remain grabbable.
+        private static readonly Brush QuietBorder = Frozen("#5571717A"), ActiveBorder = Frozen("#72D4B5");
+        private string _signature, _selectedId, _hoveredId;
+
+        private sealed class ItemHandles
+        {
+            internal Grid Group;
+            internal Thumb Move, Resize;
+            internal Border NameTag;
+        }
+
+        private static Brush Frozen(string hex) { Brush brush = LayoutEditor.Brush(hex); brush.Freeze(); return brush; }
         private Rect _lastBounds = Rect.Empty;
         private readonly Canvas _guides = new Canvas { IsHitTestVisible = false };
         internal Func<ModifierKeys> ReadModifiers = () => Keyboard.Modifiers;
@@ -207,22 +219,26 @@ namespace CodexUsageMeter
                 _signature = signature; _canvas.Children.Clear(); _handles.Clear();
                 foreach (LayoutContentItem item in items)
                 {
-                    Grid group = new Grid { Tag = item.Id };
-                    Thumb move = Handle(item, false), resize = Handle(item, true);
-                    group.Children.Add(move); group.Children.Add(resize); _canvas.Children.Add(group); _handles.Add(item.Id, group);
+                    string id = item.Id;
+                    var parts = new ItemHandles { Group = new Grid { Tag = id }, Move = Handle(item, false), Resize = Handle(item, true) };
+                    parts.NameTag = new Border { Tag = "name-tag:" + id, Background = LayoutEditor.Brush("#315D4E"), Padding = new Thickness(4, 1, 4, 1), IsHitTestVisible = false,
+                        HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top,
+                        Child = new TextBlock { Text = item.Label, FontSize = 10, Foreground = Brushes.White, TextTrimming = TextTrimming.CharacterEllipsis } };
+                    parts.Group.MouseEnter += delegate { _hoveredId = id; ApplyStates(); };
+                    parts.Group.MouseLeave += delegate { if (_hoveredId == id) { _hoveredId = null; ApplyStates(); } };
+                    parts.Group.Children.Add(parts.Move); parts.Group.Children.Add(parts.NameTag); parts.Group.Children.Add(parts.Resize);
+                    _canvas.Children.Add(parts.Group); _handles.Add(id, parts);
                 }
                 _canvas.Children.Add(_guides);
                 ClearGuides();
             }
             foreach (LayoutContentItem item in items)
             {
-                Grid group = _handles[item.Id];
+                Grid group = _handles[item.Id].Group;
                 Rect bounds = item.Element.TransformToAncestor(_tile.Card).TransformBounds(new Rect(item.Element.RenderSize));
                 Canvas.SetLeft(group, bounds.X); Canvas.SetTop(group, bounds.Y); group.Width = bounds.Width; group.Height = bounds.Height;
-                bool active = item.Id == selected; Panel.SetZIndex(group, active ? 10 : 0);
-                ((Thumb)group.Children[0]).BorderBrush = LayoutEditor.Brush(active ? "#72D4B5" : "#717A88");
-                group.Children[1].Visibility = active ? Visibility.Visible : Visibility.Collapsed;
             }
+            _selectedId = selected; ApplyStates();
             AdornerLayer layer = VisualTreeHelper.GetParent(this) as AdornerLayer;
             Visual parent = layer == null ? null : VisualTreeHelper.GetParent(layer) as Visual;
             if (parent != null)
@@ -232,21 +248,43 @@ namespace CodexUsageMeter
             }
         }
 
+        private void ApplyStates()
+        {
+            foreach (KeyValuePair<string, ItemHandles> entry in _handles)
+            {
+                bool selected = entry.Key == _selectedId, hovered = entry.Key == _hoveredId, active = selected || hovered;
+                ItemHandles parts = entry.Value;
+                Panel.SetZIndex(parts.Group, selected ? 10 : hovered ? 5 : 0);
+                parts.Move.BorderBrush = active ? ActiveBorder : QuietBorder;
+                parts.Move.BorderThickness = new Thickness(active ? 2 : 1);
+                parts.NameTag.Visibility = parts.Resize.Visibility = active ? Visibility.Visible : Visibility.Collapsed;
+            }
+        }
+
         private Thumb Handle(LayoutContentItem item, bool resize)
         {
             Thumb thumb = new Thumb { Tag = (resize ? "resize:" : "move:") + item.Id, Cursor = resize ? Cursors.SizeNWSE : Cursors.SizeAll,
-                ToolTip = item.Label + (resize ? " · 끌어서 크기 조절" : " · 끌어서 위치 이동"), BorderBrush = LayoutEditor.Brush("#717A88") };
+                ToolTip = item.Label + (resize ? " · 끌어서 크기 조절" : " · 끌어서 위치 이동"), BorderBrush = QuietBorder, BorderThickness = new Thickness(1) };
             FrameworkElementFactory border = new FrameworkElementFactory(typeof(Border));
             border.SetValue(Border.BackgroundProperty, resize ? LayoutEditor.Brush("#315D4E") : Brushes.Transparent);
-            border.SetValue(Border.BorderThicknessProperty, new Thickness(resize ? 0 : 1));
-            border.SetBinding(Border.BorderBrushProperty, new System.Windows.Data.Binding("BorderBrush") { RelativeSource = new System.Windows.Data.RelativeSource(System.Windows.Data.RelativeSourceMode.TemplatedParent) });
-            FrameworkElementFactory label = new FrameworkElementFactory(typeof(TextBlock));
-            label.SetValue(TextBlock.TextProperty, resize ? "◢" : item.Label); label.SetValue(TextBlock.FontSizeProperty, resize ? 16.0 : 10.0);
-            label.SetValue(TextBlock.ForegroundProperty, Brushes.White); label.SetValue(TextBlock.TextTrimmingProperty, TextTrimming.CharacterEllipsis);
-            label.SetValue(TextBlock.BackgroundProperty, LayoutEditor.Brush("#315D4E"));
-            label.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Top);
-            label.SetValue(FrameworkElement.HorizontalAlignmentProperty, resize ? HorizontalAlignment.Center : HorizontalAlignment.Left);
-            border.AppendChild(label); thumb.Template = new ControlTemplate(typeof(Thumb)) { VisualTree = border };
+            if (resize) border.SetValue(Border.BorderThicknessProperty, new Thickness(0));
+            else
+            {
+                var parent = new System.Windows.Data.RelativeSource(System.Windows.Data.RelativeSourceMode.TemplatedParent);
+                border.SetBinding(Border.BorderThicknessProperty, new System.Windows.Data.Binding("BorderThickness") { RelativeSource = parent });
+                border.SetBinding(Border.BorderBrushProperty, new System.Windows.Data.Binding("BorderBrush") { RelativeSource = parent });
+            }
+            if (resize)
+            {
+                FrameworkElementFactory label = new FrameworkElementFactory(typeof(TextBlock));
+                label.SetValue(TextBlock.TextProperty, "◢"); label.SetValue(TextBlock.FontSizeProperty, 16.0);
+                label.SetValue(TextBlock.ForegroundProperty, Brushes.White); label.SetValue(TextBlock.TextTrimmingProperty, TextTrimming.CharacterEllipsis);
+                label.SetValue(TextBlock.BackgroundProperty, LayoutEditor.Brush("#315D4E"));
+                label.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Top);
+                label.SetValue(FrameworkElement.HorizontalAlignmentProperty, HorizontalAlignment.Center);
+                border.AppendChild(label);
+            }
+            thumb.Template = new ControlTemplate(typeof(Thumb)) { VisualTree = border };
             if (resize) { thumb.Width = 22; thumb.Height = 22; thumb.HorizontalAlignment = HorizontalAlignment.Right; thumb.VerticalAlignment = VerticalAlignment.Bottom; }
             LayoutItemSettings initial = null; Point anchor = new Point(), start = new Point(); double scaleX = 1, scaleY = 1; Rect inner = Rect.Empty;
             thumb.PreviewMouseLeftButtonDown += delegate { _select(item.Id); };

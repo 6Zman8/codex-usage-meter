@@ -27,11 +27,15 @@ namespace CodexUsageMeter
     {
         internal const int MaximumJsonLength = 524288;
 
+        internal const string UnavailableText = "구독 날짜 조회 불가";
+
+        public static bool IsMissing(AccountSubscriptionInfo value, DateTime today) { return Format(value, today) == UnavailableText; }
+
         public static string Format(AccountSubscriptionInfo value, DateTime today)
         {
-            if (value == null || !value.Date.HasValue || (!value.IsStale && value.Date.Value.Date < today.Date)) return "구독 날짜 조회 불가";
+            if (value == null || !value.Date.HasValue || (!value.IsStale && value.Date.Value.Date < today.Date)) return UnavailableText;
             string label = value.Kind == "renewal" ? "구독 갱신 " : value.Kind == "end" ? "구독 종료 " : value.Kind == "period" ? "이용기간 " : value.Kind == "change" ? "플랜 변경 " : null;
-            if (label == null) return "구독 날짜 조회 불가";
+            if (label == null) return UnavailableText;
             int days = (value.Date.Value.Date - today.Date).Days;
             return label + value.Date.Value.ToString("M/d", CultureInfo.InvariantCulture) + (value.Kind == "period" ? "까지" : value.Kind == "change" ? " → " + PlanName(value.NextPlan) : "") +
                 " · " + (value.IsStale ? "재확인 필요" : days == 0 ? "오늘" : days.ToString(CultureInfo.InvariantCulture) + "일 남음");

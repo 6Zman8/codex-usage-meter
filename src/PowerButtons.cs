@@ -78,6 +78,7 @@ namespace CodexUsageMeter
     internal sealed class PowerHoldButton
     {
         internal const double HoldMilliseconds = 600.0;
+        internal const string FiredHint = "잠시 후 실행됩니다";
         private const int VkLeftButton = 0x01, VkRightButton = 0x02, VkSpace = 0x20;
         private static readonly Brush IdleBorder = Solid(0xFF, 0x34, 0x34, 0x34), HoverBorder = Solid(0xFF, 0x5A, 0x5A, 0x5A),
             IdleBackground = Solid(0xFF, 0x1B, 0x1B, 0x1B), HoverBackground = Solid(0xFF, 0x22, 0x22, 0x24),
@@ -192,7 +193,8 @@ namespace CodexUsageMeter
             if (_vertical) _fill.Height = _hold.Progress * _surface.ActualHeight;
             else _fill.Width = _hold.Progress * _surface.ActualWidth;
             _label.Text = phase == HoldPhase.Fired ? _firedLabel : _idleLabel;
-            _hint.Text = committed ? _armedHint : phase == HoldPhase.Holding ? "계속 누르세요" : "꾹 누르기";
+            // After the release the action is already queued, so "release to run" would contradict what happens next.
+            _hint.Text = phase == HoldPhase.Fired ? FiredHint : committed ? _armedHint : phase == HoldPhase.Holding ? "계속 누르세요" : "꾹 누르기";
             _hint.Foreground = committed ? TextBrush : MutedBrush;
         }
 

@@ -199,8 +199,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     // ---- Screen off / sleep ----
 
-    /** Sends the action and reports the result line; returns once the meter answered or the request failed. */
-    suspend fun send(pc: Pc, action: RemoteAction) {
+    /** Sends the action and reports the result line; returns true only when the meter accepted it, once it answered or the request failed. */
+    suspend fun send(pc: Pc, action: RemoteAction): Boolean =
         viewModelScope.async {
             val result = RemoteClient.send(pc, action)
             val name = _pcs.value.firstOrNull { it.id == pc.id }?.name ?: pc.name
@@ -229,8 +229,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     say("${name}에 연결하지 못했습니다. 폰이 집 와이파이에 연결돼 있는지, PC와 미터기가 켜져 있는지 확인하세요.", Tone.Bad)
                 }
             }
+            result is RemoteResult.Ok
         }.await()
-    }
 
     // ---- App update ----
 

@@ -244,6 +244,21 @@ namespace CodexUsageMeter
                                 throw new InvalidOperationException("Claude widget lost the reset credits shown on Codex cards");
                     }
                 }
+                // A connected account without a subscription date shows the chip; its pill must match the laid-out text.
+                TextBlock[] chips = new[] { "CompactAccount1SubscriptionValue", "CompactAccount2SubscriptionValue" }
+                    .Select(name => (TextBlock)renderer.Window.FindName(name))
+                    .Where(label => label.Visibility == Visibility.Visible && label.ActualWidth > 0 && label.Text == DashboardController.SubscriptionChipText).ToArray();
+                if (chips.Length == 0 || chips.Any(label => {
+                        DrawingBrush pill = label.Background as DrawingBrush;
+                        return pill == null || Math.Abs(pill.Viewport.Width - label.ActualWidth) > 0.5 || Math.Abs(pill.Viewport.Height - label.ActualHeight) > 0.5;
+                    }))
+                    throw new InvalidOperationException("The subscription chip pill in the widget image does not match its text size");
+                // The meter widget offers '연결 ▾' to unconnected accounts, but a Win+W image cannot be clicked.
+                var unconnected = Enumerable.Range(1, 4).Select(number => new AccountState { Number = number, LastSnapshot = new AccountSnapshot() }).ToArray();
+                renderer.Render(unconnected, settings, system, 1.5, now);
+                foreach (string name in new[] { "CompactAccount1LoginButton", "CompactAccount2LoginButton" })
+                    if (((Button)renderer.Window.FindName(name)).Visibility != Visibility.Collapsed)
+                        throw new InvalidOperationException("Static widget image of an unconnected account shows the connection button: " + name);
             }
             report("PASS rendered Windows widget: shared gauges/layout, 3 sizes, mixed providers at 150/200%, lossless pixels, complete payload budget, hidden controls and privacy");
         }
@@ -262,7 +277,7 @@ namespace CodexUsageMeter
                             throw new InvalidOperationException("A widget page changed its required pixel dimensions");
                     }
             foreach (string name in new[] { "CompactPcHistoryButton", "CompactAccount1HistoryButton", "CompactAccount2HistoryButton",
-                "CompactAccount1CodexLoginButton", "CompactAccount2CodexLoginButton" })
+                "CompactAccount1CodexLoginButton", "CompactAccount2CodexLoginButton", "CompactAccount1LoginButton", "CompactAccount2LoginButton" })
                 if (((Button)window.FindName(name)).Visibility != Visibility.Collapsed)
                     throw new InvalidOperationException("Static widget images expose an inactive control: " + name);
             string json = WindowsWidgetBridge.BuildJson(accounts, true, now, pages);

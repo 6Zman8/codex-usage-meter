@@ -25,8 +25,8 @@ using Forms = System.Windows.Forms;
 
 [assembly: AssemblyTitle("Codex Usage Meter")]
 [assembly: AssemblyProduct("Codex Usage Meter")]
-[assembly: AssemblyVersion("1.9.35.0")]
-[assembly: AssemblyFileVersion("1.9.35.0")]
+[assembly: AssemblyVersion("1.9.36.0")]
+[assembly: AssemblyFileVersion("1.9.36.0")]
 
 namespace CodexUsageMeter
 {
@@ -415,13 +415,18 @@ namespace CodexUsageMeter
         public Button LogoutButton;
         public TextBlock PrimaryName;
         public TextBlock PrimaryValue;
+        public Button CompactLoginButton;
         public ProgressBar PrimaryBar;
+        public ProgressBar PrimaryPaceBar;
+        public TextBlock PrimaryPace;
         public ProgressBar PrimaryTimeBar;
         public TextBlock PrimaryReset;
         public TextBlock PrimaryRemaining;
         public TextBlock SecondaryName;
         public TextBlock SecondaryValue;
         public ProgressBar SecondaryBar;
+        public ProgressBar SecondaryPaceBar;
+        public TextBlock SecondaryPace;
         public ProgressBar SecondaryTimeBar;
         public TextBlock SecondaryReset;
         public TextBlock SecondaryRemaining;
@@ -590,6 +595,8 @@ namespace CodexUsageMeter
         private readonly Button _accountPageNextButton;
         private readonly TextBlock _accountPageText;
         private readonly Button _compactAccountPageButton;
+        private readonly TextBlock _modalBadgeText;
+        private readonly System.Windows.Shapes.Path _windowResizeGrip;
         private readonly Forms.NotifyIcon _trayIcon;
         private readonly Dictionary<string, PerformanceCardView> _performanceCards;
         private readonly Dictionary<string, Queue<double>> _performanceHistory;
@@ -704,6 +711,7 @@ namespace CodexUsageMeter
             _modalOverlay = Find<Grid>("ModalOverlay");
             _modalScrollViewer = Find<ScrollViewer>("ModalScrollViewer");
             _modalTitle = Find<TextBlock>("ModalTitle");
+            _modalBadgeText = Find<TextBlock>("ModalBadgeText");
             _modalMessage = Find<TextBlock>("ModalMessage");
             _modalCodePanel = Find<Border>("ModalCodePanel");
             _modalCode = Find<TextBlock>("ModalCode");
@@ -729,6 +737,7 @@ namespace CodexUsageMeter
             _accountPageNextButton = Find<Button>("AccountPageNextButton");
             _accountPageText = Find<TextBlock>("AccountPageText");
             _compactAccountPageButton = Find<Button>("CompactAccountPageButton");
+            _windowResizeGrip = Find<System.Windows.Shapes.Path>("WindowResizeGrip");
 
             _performanceCards = new Dictionary<string, PerformanceCardView>(StringComparer.OrdinalIgnoreCase);
             _performanceHistory = new Dictionary<string, Queue<double>>(StringComparer.OrdinalIgnoreCase);
@@ -771,6 +780,13 @@ namespace CodexUsageMeter
             _trayLimitComboBox.SelectionChanged += TrayUsageChanged;
             _settingsCloseButton.Click += SettingsCloseButtonClick;
             _settingsDoneButton.Click += SettingsCloseButtonClick;
+            // Only the dimmed backdrop itself closes the settings; clicks inside the panel carry another source.
+            _settingsOverlay.MouseLeftButtonDown += delegate(object sender, MouseButtonEventArgs e)
+            {
+                if (!Object.ReferenceEquals(e.OriginalSource, _settingsOverlay)) return;
+                _settingsOverlay.Visibility = Visibility.Collapsed;
+                e.Handled = true;
+            };
             _fontDecreaseButton.Click += FontDecreaseButtonClick;
             _fontResetButton.Click += FontResetButtonClick;
             _fontIncreaseButton.Click += FontIncreaseButtonClick;
@@ -785,6 +801,8 @@ namespace CodexUsageMeter
             _compactAccountPageButton.Click += CompactAccountPageButtonClick;
             _account1.LoginButton.Click += Account1LoginClick;
             _account2.LoginButton.Click += Account2LoginClick;
+            _account1.CompactLoginButton.Click += Account1LoginClick;
+            _account2.CompactLoginButton.Click += Account2LoginClick;
             _account1.CodexLoginButton.Click += Account1CodexLoginClick;
             _account2.CodexLoginButton.Click += Account2CodexLoginClick;
             _account1.CompactCodexLoginButton.Click += Account1CodexLoginClick;
@@ -893,13 +911,18 @@ namespace CodexUsageMeter
             Find<Button>("Compact" + prefix + "HistoryButton").Click += delegate { ShowUsageHistory(view, true); };
             view.PrimaryName = Find<TextBlock>(prefix + "PrimaryName");
             view.PrimaryValue = Find<TextBlock>(prefix + "PrimaryValue");
+            view.CompactLoginButton = Find<Button>("Compact" + prefix + "LoginButton");
             view.PrimaryBar = Find<ProgressBar>(prefix + "PrimaryBar");
+            view.PrimaryPaceBar = Find<ProgressBar>(prefix + "PrimaryPaceBar");
+            view.PrimaryPace = Find<TextBlock>(prefix + "PrimaryPace");
             view.PrimaryTimeBar = Find<ProgressBar>(prefix + "PrimaryTimeBar");
             view.PrimaryReset = Find<TextBlock>(prefix + "PrimaryReset");
             view.PrimaryRemaining = Find<TextBlock>(prefix + "PrimaryRemaining");
             view.SecondaryName = Find<TextBlock>(prefix + "SecondaryName");
             view.SecondaryValue = Find<TextBlock>(prefix + "SecondaryValue");
             view.SecondaryBar = Find<ProgressBar>(prefix + "SecondaryBar");
+            view.SecondaryPaceBar = Find<ProgressBar>(prefix + "SecondaryPaceBar");
+            view.SecondaryPace = Find<TextBlock>(prefix + "SecondaryPace");
             view.SecondaryTimeBar = Find<ProgressBar>(prefix + "SecondaryTimeBar");
             view.SecondaryReset = Find<TextBlock>(prefix + "SecondaryReset");
             view.SecondaryRemaining = Find<TextBlock>(prefix + "SecondaryRemaining");
@@ -1299,7 +1322,7 @@ namespace CodexUsageMeter
             _updateStatusText.Text = "새 버전 v1.0.2 사용 가능";
             ShowModal("새 버전 사용 가능",
                 "현재 v1.0.1 → 최신 v1.0.2\n\n다운로드 후 프로그램을 종료하고 새 버전으로 다시 시작합니다.",
-                null, "다운로드 및 재시작", "나중에", null, null);
+                null, "다운로드 및 재시작", "나중에", null, null, ModalBadgeUpdate);
             _window.UpdateLayout();
         }
 
@@ -1437,6 +1460,7 @@ namespace CodexUsageMeter
             _compactShell.Margin = new Thickness(0.0);
             _expandedShell.CornerRadius = new CornerRadius(0.0);
             _compactShell.CornerRadius = new CornerRadius(0.0);
+            _windowResizeGrip.Visibility = maximized ? Visibility.Collapsed : Visibility.Visible;
         }
 
         private bool IsInsideCurrentWorkArea()
@@ -1823,7 +1847,7 @@ namespace CodexUsageMeter
                 {
                     _updateIdleStatus = _updateStatusText.Text = "최신 버전 v" + result.CurrentVersionText;
                     ShowModal("업데이트 확인", "현재 v" + result.CurrentVersionText + "이 최신 버전입니다.",
-                        null, "확인", null, null, null);
+                        null, "확인", null, null, null, ModalBadgeUpdate);
                     return;
                 }
 
@@ -1833,7 +1857,7 @@ namespace CodexUsageMeter
                     "\n\n다운로드 후 프로그램을 종료하고 새 버전으로 다시 시작합니다." +
                     (String.IsNullOrWhiteSpace(notes) ? String.Empty : "\n\n" + notes);
                 ShowModal("새 버전 사용 가능", message, null, "다운로드 및 재시작", "나중에",
-                    delegate { DownloadAndInstallUpdateAsync(result.Release); }, null);
+                    delegate { DownloadAndInstallUpdateAsync(result.Release); }, null, ModalBadgeUpdate);
             }
             catch (Exception ex)
             {
@@ -2517,27 +2541,41 @@ namespace CodexUsageMeter
             namePanel.Children.Add(accentLine);
             namePanel.Children.Add(name);
             TextBlock value = new TextBlock { Text = item.Value, FontWeight = FontWeights.Bold, Margin = new Thickness(8.0, 0.0, 0.0, 0.0) };
+            System.Windows.Documents.Typography.SetNumeralAlignment(value, FontNumeralAlignment.Tabular);
             Grid.SetColumn(value, 1);
             heading.Children.Add(namePanel);
             heading.Children.Add(value);
             TextBlock detail = new TextBlock { Text = item.Detail, Foreground = BrushFromHex("#A1A1AA"), FontSize = 9.0, Margin = new Thickness(11.0, 3.0, 0.0, 0.0), TextTrimming = TextTrimming.CharacterEllipsis };
-            Canvas graphCanvas = new Canvas { Height = 16.0, Margin = new Thickness(0.0, 4.0, 0.0, 0.0), Background = BrushFromHex("#1D2524") };
+            Canvas graphCanvas = new Canvas { Height = 16.0, ClipToBounds = true };
+            Border graphFrame = new Border { Margin = new Thickness(0.0, 4.0, 0.0, 0.0), Background = BrushFromHex("#161619"), CornerRadius = new CornerRadius(4.0), ClipToBounds = true, Child = graphCanvas };
             System.Windows.Shapes.Polyline graph = new System.Windows.Shapes.Polyline { Stroke = accent, StrokeThickness = 1.5 };
             graphCanvas.Children.Add(graph);
             ProgressBar bar = new ProgressBar { Style = _window.Resources["QuotaBar"] as Style, Foreground = accent, Height = 5.0, Margin = new Thickness(0.0, 5.0, 0.0, 0.0), Value = item.Percent };
             body.Children.Add(heading);
             body.Children.Add(detail);
-            body.Children.Add(graphCanvas);
+            body.Children.Add(graphFrame);
             body.Children.Add(bar);
             card.Child = body;
-            view = new PerformanceCardView { Name = name, Value = value, Detail = detail, Bar = bar, GraphCanvas = graphCanvas, Graph = graph };
+            PerformanceCardView created = new PerformanceCardView { Name = name, Value = value, Detail = detail, Bar = bar, GraphCanvas = graphCanvas, Graph = graph };
+            string key = item.Key;
+            graphCanvas.SizeChanged += delegate
+            {
+                // The frame clips to its rectangle; the line must also stay inside its rounded corners.
+                RectangleGeometry corners = new RectangleGeometry(new Rect(graphCanvas.RenderSize), 4.0, 4.0);
+                corners.Freeze();
+                graphCanvas.Clip = corners;
+                Queue<double> history;
+                if (_performanceHistory.TryGetValue(key, out history)) RenderPerformanceGraph(created, history);
+            };
+            view = created;
             return card;
         }
 
         private void RenderPerformanceGraph(PerformanceCardView view, Queue<double> history)
         {
             view.Graph.Points.Clear();
-            double panelWidth = Math.Max(90.0, _performanceItemsPanel.ActualWidth / Math.Max(1, _performanceItemsPanel.Columns) - 24.0);
+            double panelWidth = view.GraphCanvas.ActualWidth;
+            if (panelWidth <= 0.0) return;
             double height = Math.Max(10.0, view.GraphCanvas.Height);
             double step = history.Count <= 1 ? 0.0 : panelWidth / (history.Count - 1.0);
             int index = 0;
@@ -2564,16 +2602,30 @@ namespace CodexUsageMeter
 
         private async Task BeginLoginAsync(AccountView view)
         {
-            if (view == null || view.Client == null || _switchingAccount) return;
+            ContextMenu menu = CreateLoginMenu(view);
+            if (menu == null) return;
+            menu.PlacementTarget = _compactMode ? view.CompactLoginButton : view.LoginButton;
+            menu.IsOpen = true;
+            await Task.FromResult(0);
+        }
+
+        // Null when no connection choice applies. The widget offers only the first connection;
+        // reconnecting a working account stays in the full dashboard.
+        private ContextMenu CreateLoginMenu(AccountView view)
+        {
+            if (view == null || view.Client == null || _switchingAccount) return null;
             AccountState state = view.State;
-            if (state == null) return;
-            if (_compactMode) return;
+            if (state == null) return null;
+            bool connected = view.LastSnapshot != null && view.LastSnapshot.IsAuthenticated;
+            if (_compactMode && connected) return null;
             ContextMenu menu = new ContextMenu();
-            if (view.Client.Provider.Create != null)
+            // An account that was never connected has nothing to sign in "again"; its own provider entry does the same.
+            if (connected && view.Client.Provider.Create != null)
             {
                 MenuItem reconnect = new MenuItem { Header = view.Client.Provider.DisplayName + " 다시 로그인" };
                 reconnect.Click += async delegate { await StartAccountLoginAsync(view, state.Client, state.Label); };
                 menu.Items.Add(reconnect);
+                menu.Items.Add(new Separator());
             }
             foreach (AccountProvider provider in AccountProviders.Registered)
             {
@@ -2583,13 +2635,11 @@ namespace CodexUsageMeter
                     if (state.Client.Provider.Id == selected.Id) await StartAccountLoginAsync(view, state.Client, state.Label);
                     else ShowModal(state.Label + " 공급자 변경",
                         selected.DisplayName + "에 연결하시겠습니까? 다른 공급자의 기존 인증과 이력은 삭제하거나 덮어쓰지 않습니다.",
-                        null, "변경", "취소", async delegate { await ChangeAccountProviderAsync(state, selected, view); }, null);
+                        null, "변경", "취소", async delegate { await ChangeAccountProviderAsync(state, selected, view); }, null, selected.Symbol);
                 };
                 menu.Items.Add(item);
             }
-            menu.PlacementTarget = view.LoginButton;
-            menu.IsOpen = true;
-            await Task.FromResult(0);
+            return menu;
         }
 
         private async Task ChangeAccountProviderAsync(AccountState state, AccountProvider provider, AccountView origin)
@@ -2642,7 +2692,7 @@ namespace CodexUsageMeter
                         view.Status.Text = opened ? "브라우저에서 인증을 마치면 자동으로 갱신됩니다." : "아래 주소를 사용해 브라우저에서 인증해 주세요.";
                     ShowModal(targetLabel + " 연결", opened ? login.Message :
                         "브라우저를 자동으로 열지 못했습니다. 아래 주소를 브라우저에서 열어 로그인해 주세요.\n\n" + login.VerificationUrl,
-                        null, "확인", "로그인 취소", null, login.Cancel);
+                        null, "확인", "로그인 취소", null, login.Cancel, targetClient.Provider.Symbol);
                     ObserveExternalLoginAsync(view, targetClient, login.Completion);
                     return;
                 }
@@ -2675,7 +2725,7 @@ namespace CodexUsageMeter
                 ShowModal(targetLabel + " 연결",
                     loginMessage,
                     copiedCode, "확인", "코드 복사", null,
-                    delegate { CopyLoginCode(view, copiedCode); });
+                    delegate { CopyLoginCode(view, copiedCode); }, targetClient.Provider.Symbol);
             }
             catch (Exception ex)
             {
@@ -2931,7 +2981,8 @@ namespace CodexUsageMeter
         {
             ShowModal(view.Label + " 연결 해제",
                 "이 미터기 전용 프로필에서만 로그아웃합니다. 다른 앱과 다른 공급자의 로그인에는 영향을 주지 않습니다.",
-                null, "연결 해제", "취소", delegate { LogoutConfirmed(view); }, null);
+                null, "연결 해제", "취소", delegate { LogoutConfirmed(view); }, null,
+                view.Client == null ? ModalBadgeNotice : view.Client.Provider.Symbol);
         }
 
         private async void LogoutConfirmed(AccountView view)
@@ -2957,9 +3008,13 @@ namespace CodexUsageMeter
             await RefreshAccountsAsync();
         }
 
+        internal const string ModalBadgeUpdate = "⬆", ModalBadgeNotice = "!";
+
+        // badge: the provider symbol (Codex ◎, Claude ✳) for account flows, ModalBadgeUpdate for updates, otherwise a notice.
         private void ShowModal(string title, string message, string code, string primaryText,
-            string secondaryText, Action primaryAction, Action secondaryAction)
+            string secondaryText, Action primaryAction, Action secondaryAction, string badge = ModalBadgeNotice)
         {
+            _modalBadgeText.Text = badge;
             _modalTitle.Text = title;
             _modalMessage.Text = message;
             _modalCode.Text = code ?? String.Empty;
@@ -3020,8 +3075,8 @@ namespace CodexUsageMeter
                 view.CodexLoginButton.Visibility = Visibility.Collapsed;
                 view.CompactCodexLoginButton.Visibility = Visibility.Collapsed;
                 view.LogoutButton.Visibility = Visibility.Collapsed;
-                ClearWindow(view.PrimaryName, view.PrimaryValue, view.PrimaryBar, view.PrimaryTimeBar, view.PrimaryReset, view.PrimaryRemaining, "단기 한도", false);
-                ClearWindow(view.SecondaryName, view.SecondaryValue, view.SecondaryBar, view.SecondaryTimeBar, view.SecondaryReset, view.SecondaryRemaining, "장기 한도", true);
+                ClearWindow(view.PrimaryName, view.PrimaryValue, view.PrimaryBar, view.PrimaryPaceBar, view.PrimaryPace, view.PrimaryTimeBar, view.PrimaryReset, view.PrimaryRemaining, "단기 한도", false);
+                ClearWindow(view.SecondaryName, view.SecondaryValue, view.SecondaryBar, view.SecondaryPaceBar, view.SecondaryPace, view.SecondaryTimeBar, view.SecondaryReset, view.SecondaryRemaining, "장기 한도", true);
                 ClearAccountExtras(view, provider);
                 view.Status.Text = String.IsNullOrWhiteSpace(snapshot.Error)
                     ? "연결 버튼으로 이 칸 전용 계정을 등록하세요."
@@ -3041,8 +3096,8 @@ namespace CodexUsageMeter
             view.CompactCodexLoginButton.Visibility = view.CodexLoginButton.Visibility;
             view.LogoutButton.Visibility = Visibility.Visible;
             UpdateCodexLoginButton(view);
-            UpdateWindow(view.PrimaryName, view.PrimaryValue, view.PrimaryBar, view.PrimaryTimeBar, view.PrimaryReset, view.PrimaryRemaining, snapshot.Primary, "단기 한도", false);
-            UpdateWindow(view.SecondaryName, view.SecondaryValue, view.SecondaryBar, view.SecondaryTimeBar, view.SecondaryReset, view.SecondaryRemaining, snapshot.Secondary, "장기 한도", true);
+            UpdateWindow(view.PrimaryName, view.PrimaryValue, view.PrimaryBar, view.PrimaryPaceBar, view.PrimaryPace, view.PrimaryTimeBar, view.PrimaryReset, view.PrimaryRemaining, snapshot.Primary, "단기 한도", false);
+            UpdateWindow(view.SecondaryName, view.SecondaryValue, view.SecondaryBar, view.SecondaryPaceBar, view.SecondaryPace, view.SecondaryTimeBar, view.SecondaryReset, view.SecondaryRemaining, snapshot.Secondary, "장기 한도", true);
             if (snapshot.Primary == null && snapshot.Secondary != null && String.IsNullOrEmpty(snapshot.Error))
             {
                 view.PrimaryName.Text = "5시간 한도";
@@ -3131,6 +3186,8 @@ namespace CodexUsageMeter
             resetValue.Visibility = provider.Supports(AccountCapabilities.UsageExtras) ? Visibility.Visible : Visibility.Collapsed;
             ((Button)window.FindName(prefix + "CodexLoginButton")).Visibility =
                 snapshot != null && snapshot.IsAuthenticated && provider.Supports(AccountCapabilities.AppSwitch) ? Visibility.Visible : Visibility.Collapsed;
+            ((Button)window.FindName(prefix + "LoginButton")).Visibility =
+                snapshot != null && !snapshot.IsAuthenticated ? Visibility.Visible : Visibility.Collapsed;
             string primaryLabel = snapshot == null || snapshot.Primary == null ? "5시간" : snapshot.Primary.Name.Replace(" 한도", "");
             string secondaryLabel = snapshot == null || snapshot.Secondary == null ? "주간" : snapshot.Secondary.Name.Replace(" 한도", "");
             ((TextBlock)window.FindName(prefix + "PrimaryName")).Text = primaryLabel;
@@ -3140,7 +3197,7 @@ namespace CodexUsageMeter
 
             if (snapshot == null || !snapshot.IsAuthenticated)
             {
-                identity.Text = snapshot != null && !String.IsNullOrEmpty(snapshot.Error) ? snapshot.Error : "연결 버튼에서 계정을 선택해 주세요.";
+                identity.Text = snapshot != null && !String.IsNullOrEmpty(snapshot.Error) ? snapshot.Error : "오른쪽 위 '연결 ▾'을 눌러 계정을 등록하세요.";
                 primaryValue.Text = "--";
                 secondaryValue.Text = "--";
                 view.CompactPrimaryRing.Data = Geometry.Empty;
@@ -3216,12 +3273,17 @@ namespace CodexUsageMeter
         {
             if (_switchingAccount || view.Client == null || view.LastSnapshot == null || !view.LastSnapshot.IsAuthenticated) return;
             if (!view.Client.Provider.Supports(AccountCapabilities.ChromeSubscription)) return;
-            IUsageAccount client = view.Client;
+            ShowChromeSubscriptionModal(view, view.Client, view.LastSnapshot, null);
+        }
+
+        internal const string ChromeScriptOpenedNotice = "✓ 크롬에서 스크립트 설치 페이지를 열었습니다. 탬퍼몽키 창에서 ‘설치’를 누른 뒤, 이 창의 ‘크롬 열기’를 눌러 연결을 마치세요.\n\n";
+
+        private void ShowChromeSubscriptionModal(AccountView view, IUsageAccount client, AccountSnapshot snapshot, string notice)
+        {
             AccountProvider provider = client.Provider;
-            AccountSnapshot snapshot = view.LastSnapshot;
-            ShowModal("크롬 구독 연결",
-                "평소 쓰시는 크롬의 로그인과 저장된 비밀번호를 그대로 이용합니다.\n\n처음 한 번 ‘스크립트 설치’를 눌러 탬퍼몽키에 추가하세요. 설치 후 미터기의 구독 날짜를 다시 눌러 ‘크롬 열기’을 선택하면 연결됩니다. 이후에는 크롬의 " +
-                provider.WebName + " 구독 페이지를 열면 자동으로 반영됩니다.\n\n확인할 계정: " + view.LastSnapshot.Email,
+            ShowModal("크롬 구독 연결", (notice ?? String.Empty) +
+                "평소 쓰시는 크롬의 로그인과 저장된 비밀번호를 그대로 이용합니다.\n\n처음 한 번 ‘스크립트 설치’를 눌러 탬퍼몽키에 추가하세요. 설치 후 미터기의 구독 날짜를 다시 눌러 ‘크롬 열기’를 선택하면 연결됩니다. 이후에는 크롬의 " +
+                provider.WebName + " 구독 페이지를 열면 자동으로 반영됩니다.\n\n확인할 계정: " + snapshot.Email,
                 null, "크롬 열기", "스크립트 설치",
                 delegate {
                     try
@@ -3233,8 +3295,12 @@ namespace CodexUsageMeter
                         ChromeSubscriptionBridge.OpenConnection(provider.BillingUrl);
                     }
                     catch (Exception error) { ShowModal("크롬 연결", error.Message, null, "확인", null, null, null); } },
-                delegate { try { ChromeSubscriptionBridge.OpenChrome(ChromeSubscriptionBridge.ScriptUrl); }
-                    catch (Exception error) { ShowModal("스크립트 설치", error.Message, null, "확인", null, null, null); } });
+                delegate {
+                    try { ChromeSubscriptionBridge.OpenChrome(ChromeSubscriptionBridge.ScriptUrl); }
+                    catch (Exception error) { ShowModal("스크립트 설치", error.Message, null, "확인", null, null, null); return; }
+                    // Installing is only the first step, so the connection dialog comes straight back with its next step.
+                    ShowChromeSubscriptionModal(view, client, snapshot, ChromeScriptOpenedNotice);
+                }, provider.Symbol);
         }
 
         private static void UpdateSubscription(AccountView view, AccountSnapshot snapshot)
@@ -3249,7 +3315,10 @@ namespace CodexUsageMeter
             }
             if (!supported) return;
             AccountSubscriptionInfo subscription = snapshot == null ? null : snapshot.Subscription;
-            string text = snapshot == null || !snapshot.IsAuthenticated ? "구독 날짜 --" : AccountSubscription.Format(subscription, DateTime.Today);
+            bool authenticated = snapshot != null && snapshot.IsAuthenticated;
+            // A connected account without a date invites the Chrome connection instead of reporting a dead end.
+            bool chip = authenticated && provider.Supports(AccountCapabilities.ChromeSubscription) && AccountSubscription.IsMissing(subscription, DateTime.Today);
+            string text = !authenticated ? "구독 날짜 --" : chip ? SubscriptionChipText : AccountSubscription.Format(subscription, DateTime.Today);
             string detail = subscription == null ? "계정의 구독 정보를 확인한 뒤 표시합니다." : subscription.Error;
             if (subscription != null && subscription.Date.HasValue)
                 detail = subscription.Date.Value.ToString("yyyy-MM-dd HH:mm") + " · " + (subscription.Kind == "period" ? "확인된 이용 기간이며 자동 갱신 여부는 미확인입니다." : "계정의 결제 정보에서 확인한 날짜입니다.") +
@@ -3258,7 +3327,38 @@ namespace CodexUsageMeter
             {
                 label.Text = text;
                 label.ToolTip = (detail ?? "") + "\n클릭하여 크롬 열기 · 탬퍼몽키 연결 스크립트 최초 1회 설치";
+                // Runs every second with the countdown; the look changes only when the chip state does.
+                if (Object.ReferenceEquals(label.Tag, SubscriptionChipTag) == chip) continue;
+                label.Tag = chip ? SubscriptionChipTag : null;
+                label.TextDecorations = chip ? null : TextDecorations.Underline;
+                label.Foreground = chip ? SubscriptionChipForeground : SubscriptionDateForeground;
+                label.FontWeight = chip ? FontWeights.SemiBold : FontWeights.Normal;
+                label.Padding = chip ? new Thickness(7.0, 0.0, 7.0, 0.0) : new Thickness(0.0);
+                // The pill needs the laid-out size; hooked here so the Win+W renderer's own labels get it too.
+                label.SizeChanged -= RepaintSubscriptionChip;
+                label.SizeChanged += RepaintSubscriptionChip;
+                PaintSubscriptionChip(label);
             }
+        }
+
+        private static void RepaintSubscriptionChip(object sender, SizeChangedEventArgs e) { PaintSubscriptionChip((TextBlock)sender); }
+
+        internal const string SubscriptionChipText = "구독 날짜 연결 ↗";
+        private static readonly object SubscriptionChipTag = new object();
+        private static readonly Brush SubscriptionChipForeground = BrushFromHex("#8DE0C4"), SubscriptionDateForeground = BrushFromHex("#B8C8D7");
+
+        // A pill behind the text; TextBlock has no corner radius, so the brush is redrawn at the rendered size.
+        private static void PaintSubscriptionChip(TextBlock label)
+        {
+            double width = label.ActualWidth, height = label.ActualHeight;
+            if (!Object.ReferenceEquals(label.Tag, SubscriptionChipTag) || width <= 1.0 || height <= 1.0) { label.Background = null; return; }
+            Rect bounds = new Rect(0.0, 0.0, width, height);
+            double radius = (height - 1.0) / 2.0;
+            DrawingBrush brush = new DrawingBrush(new GeometryDrawing(BrushFromHex("#203B33"), new Pen(BrushFromHex("#2F9E7E"), 1.0),
+                new RectangleGeometry(new Rect(0.5, 0.5, width - 1.0, height - 1.0), radius, radius)))
+            { Stretch = Stretch.None, ViewboxUnits = BrushMappingMode.Absolute, Viewbox = bounds, ViewportUnits = BrushMappingMode.Absolute, Viewport = bounds };
+            brush.Freeze();
+            label.Background = brush;
         }
 
         private static void UpdateCompactWindow(TextBlock value, System.Windows.Shapes.Path usageRing,
@@ -3584,12 +3684,12 @@ namespace CodexUsageMeter
                 SetFooterText("절전 실패: " + task.Exception.GetBaseException().Message))), TaskContinuationOptions.OnlyOnFaulted);
         }
 
-        private static void UpdateWindow(TextBlock name, TextBlock value, ProgressBar bar, ProgressBar timeBar,
-            TextBlock reset, TextBlock remaining, RateWindow window, string fallbackName, bool weekly)
+        private static void UpdateWindow(TextBlock name, TextBlock value, ProgressBar bar, ProgressBar paceBar, TextBlock pace,
+            ProgressBar timeBar, TextBlock reset, TextBlock remaining, RateWindow window, string fallbackName, bool weekly)
         {
             if (window == null)
             {
-                ClearWindow(name, value, bar, timeBar, reset, remaining, fallbackName, weekly);
+                ClearWindow(name, value, bar, paceBar, pace, timeBar, reset, remaining, fallbackName, weekly);
                 return;
             }
             name.Text = window.Name;
@@ -3601,15 +3701,38 @@ namespace CodexUsageMeter
             if (window.ResetsAt.HasValue && window.DurationMinutes > 0)
             {
                 timeBar.Value = 100.0 - GetElapsedPercent(window);
+                UpdatePace(paceBar, pace, window);
                 reset.Text = "초기화 " + FormatReset(window.ResetsAt.Value);
                 remaining.Text = FormatRemaining(window.ResetsAt.Value);
             }
             else
             {
                 timeBar.Value = 0.0;
+                paceBar.Value = 0.0;
+                pace.Text = String.Empty;
+                pace.Visibility = Visibility.Collapsed;
                 reset.Text = "초기화 정보 없음";
                 remaining.Text = "--";
             }
+        }
+
+        // The recommended layer moves with the cycle clock every second, like the time bar under it.
+        private static void UpdatePace(ProgressBar paceBar, TextBlock pace, RateWindow window)
+        {
+            if (!window.ResetsAt.HasValue || window.DurationMinutes <= 0) return;
+            double recommended = 100.0 - GetElapsedPercent(window);
+            paceBar.Value = recommended;
+            SetPaceText(pace, window.RemainingPercent, recommended);
+        }
+
+        // Compared on the rounded values the card shows, so the text never contradicts the displayed percentages.
+        internal static void SetPaceText(TextBlock pace, double remainingPercent, double recommendedPercent)
+        {
+            int actual = (int)Math.Round(remainingPercent), recommended = (int)Math.Round(recommendedPercent);
+            bool over = actual < recommended;
+            pace.Text = "권장 " + recommended.ToString("0") + "% · " + (over ? "-" + (recommended - actual).ToString("0") + "%p 과속" : "여유");
+            pace.Foreground = BrushFromHex(over ? "#FCD34D" : "#8DE0C4");
+            pace.Visibility = Visibility.Visible;
         }
 
         private static Brush GetLimitBrush(bool weekly)
@@ -3617,12 +3740,15 @@ namespace CodexUsageMeter
             return weekly ? BrushFromHex("#A78BFA") : BrushFromHex("#72D4B5");
         }
 
-        private static void ClearWindow(TextBlock name, TextBlock value, ProgressBar bar, ProgressBar timeBar,
-            TextBlock reset, TextBlock remaining, string fallbackName, bool weekly)
+        private static void ClearWindow(TextBlock name, TextBlock value, ProgressBar bar, ProgressBar paceBar, TextBlock pace,
+            ProgressBar timeBar, TextBlock reset, TextBlock remaining, string fallbackName, bool weekly)
         {
             name.Text = fallbackName;
             value.Text = "--";
             bar.Value = 0;
+            paceBar.Value = 0;
+            pace.Text = String.Empty;
+            pace.Visibility = Visibility.Collapsed;
             Brush limitBrush = GetLimitBrush(weekly);
             value.Foreground = limitBrush;
             bar.Foreground = limitBrush;
@@ -3684,12 +3810,14 @@ namespace CodexUsageMeter
                 view.PrimaryTimeBar.Value = 100.0 - GetElapsedPercent(snapshot.Primary);
                 view.PrimaryReset.Text = "초기화 " + FormatReset(snapshot.Primary.ResetsAt.Value);
                 view.PrimaryRemaining.Text = FormatRemaining(snapshot.Primary.ResetsAt.Value);
+                UpdatePace(view.PrimaryPaceBar, view.PrimaryPace, snapshot.Primary);
             }
             if (snapshot.Secondary != null && snapshot.Secondary.ResetsAt.HasValue)
             {
                 view.SecondaryTimeBar.Value = 100.0 - GetElapsedPercent(snapshot.Secondary);
                 view.SecondaryReset.Text = "초기화 " + FormatReset(snapshot.Secondary.ResetsAt.Value);
                 view.SecondaryRemaining.Text = FormatRemaining(snapshot.Secondary.ResetsAt.Value);
+                UpdatePace(view.SecondaryPaceBar, view.SecondaryPace, snapshot.Secondary);
             }
             UpdateResetCredits(view, snapshot);
             UpdateCompactAccount(view, snapshot);

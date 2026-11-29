@@ -30,6 +30,12 @@ namespace CodexUsageMeter
             CheckTitleUpdateButton(false, 430);
             CheckTitleUpdateButton(true, 320);
             report("PASS title-bar update button appears only with a newer release and stays clickable in full and compact modes");
+            foreach (double scale in new[] { 1.0, 1.5, 2.0 })
+            {
+                CheckResizeGrip(false, 900, 640, scale);
+                CheckResizeGrip(true, 430, 780, scale);
+            }
+            report("PASS resize grip sits in the window corner without overlapping the footer page buttons, and hides while maximized");
             CheckUtf8Response();
             report("PASS Korean release notes decode correctly from a UTF-8 HTTP response without charset");
         }
@@ -53,7 +59,7 @@ namespace CodexUsageMeter
             ScrollViewer scroll = window.FindName("ModalScrollViewer") as ScrollViewer;
             DashboardController controller = (DashboardController)FormatterServices.GetUninitializedObject(typeof(DashboardController));
             string[] modalFields = { "ModalOverlay", "ModalScrollViewer", "ModalTitle", "ModalMessage",
-                "ModalCodePanel", "ModalCode", "ModalPrimaryButton", "ModalSecondaryButton" };
+                "ModalCodePanel", "ModalCode", "ModalPrimaryButton", "ModalSecondaryButton", "ModalBadgeText" };
             foreach (string name in modalFields)
                 typeof(DashboardController).GetField("_" + Char.ToLowerInvariant(name[0]) + name.Substring(1),
                     BindingFlags.NonPublic | BindingFlags.Instance).SetValue(controller, window.FindName(name));
@@ -107,8 +113,9 @@ namespace CodexUsageMeter
             }
             scroll.ScrollToEnd();
             root.UpdateLayout();
-            showModal.Invoke(controller, new object[] { "계정 연결", notes, "ABCD-EFGH", "코드 복사", null, null, null });
+            showModal.Invoke(controller, new object[] { "계정 연결", notes, "ABCD-EFGH", "코드 복사", null, null, null, AccountProviders.Codex.Symbol });
             root.UpdateLayout();
+            Require(((TextBlock)window.FindName("ModalBadgeText")).Text == "◎", "Codex login dialog does not show the Codex badge.");
             Require(scroll.VerticalOffset == 0 && secondary.Visibility == Visibility.Collapsed,
                 "A new modal must start at the top and support a single action.");
             scroll.ScrollToEnd();
@@ -124,6 +131,9 @@ namespace CodexUsageMeter
             typeof(DashboardController).GetMethod("ConnectWebSubscription", BindingFlags.NonPublic | BindingFlags.Instance).Invoke(controller, new object[] { chromeView });
             root.UpdateLayout();
             Require((string)primary.Content == "크롬 열기" && (string)secondary.Content == "스크립트 설치" && secondary.Visibility == Visibility.Visible, "Chrome connection actions missing.");
+            TextBlock badge = (TextBlock)window.FindName("ModalBadgeText"), message = (TextBlock)window.FindName("ModalMessage");
+            Require(badge.Text == AccountProviders.Codex.Symbol && message.Text.Contains("‘크롬 열기’를 선택") && !message.Text.Contains("‘크롬 열기’을"),
+                "Chrome connection dialog lost its Codex badge or the corrected particle.");
             foreach (Button button in new[] { primary, secondary })
             {
                 Rect bounds = button.TransformToAncestor(root).TransformBounds(new Rect(button.RenderSize));
@@ -186,6 +196,51 @@ namespace CodexUsageMeter
             }
             set.Invoke(controller, new object[] { null });
             Require(full.Visibility == Visibility.Collapsed && small.Visibility == Visibility.Collapsed, "Update button stayed after the update was gone.");
+        }
+
+        // The grip once covered the footer's ›/page buttons (15×15 at 15 px from the corner).
+        private static void CheckResizeGrip(bool compact, int width, int height, double scale)
+        {
+            Window window = DashboardController.LoadWindow();
+            Grid root = (Grid)window.Content;
+            System.Windows.Shapes.Path grip = (System.Windows.Shapes.Path)window.FindName("WindowResizeGrip");
+            Button page = (Button)window.FindName(compact ? "CompactAccountPageButton" : "AccountPageNextButton");
+            foreach (UIElement child in root.Children) child.Visibility = Visibility.Collapsed;
+            ((FrameworkElement)window.FindName(compact ? "CompactLayout" : "ExpandedLayout")).Visibility = Visibility.Visible;
+            grip.Visibility = Visibility.Visible;
+            ScaleFonts(root, scale);
+            DashboardController controller = (DashboardController)FormatterServices.GetUninitializedObject(typeof(DashboardController));
+            foreach (string name in new[] { "MaximizeButton", "CompactMaximizeButton", "ExpandedShell", "CompactShell", "WindowResizeGrip" })
+                typeof(DashboardController).GetField("_" + Char.ToLowerInvariant(name[0]) + name.Substring(1), BindingFlags.NonPublic | BindingFlags.Instance)
+                    .SetValue(controller, window.FindName(name));
+            FieldInfo maximized = typeof(DashboardController).GetField("_customMaximized", BindingFlags.NonPublic | BindingFlags.Instance);
+            MethodInfo chrome = typeof(DashboardController).GetMethod("UpdateMaximizedChrome", BindingFlags.NonPublic | BindingFlags.Instance);
+            window.Content = null;
+            root.Resources.MergedDictionaries.Add(window.Resources);
+            root.SetValue(Control.FontFamilyProperty, window.FontFamily);
+            root.SetValue(Control.FontSizeProperty, window.FontSize);
+            HwndSourceParameters parameters = new HwndSourceParameters("CodexUsageMeter.ResizeGripTest");
+            parameters.Width = width; parameters.Height = height;
+            parameters.WindowStyle = unchecked((int)0x80000000);
+            parameters.ExtendedWindowStyle = 0x08000080;
+            using (HwndSource surface = new HwndSource(parameters))
+            {
+                surface.RootVisual = root;
+                root.Measure(new Size(width, height)); root.Arrange(new Rect(0, 0, width, height)); root.UpdateLayout();
+                Rect gripBounds = grip.TransformToAncestor(root).TransformBounds(new Rect(grip.RenderSize));
+                Rect pageBounds = page.TransformToAncestor(root).TransformBounds(new Rect(page.RenderSize));
+                Require(Math.Abs(gripBounds.Right - (width - 3)) < 0.5 && Math.Abs(gripBounds.Bottom - (height - 3)) < 0.5 &&
+                    Math.Abs(gripBounds.Width - 10) < 0.5 && Math.Abs(gripBounds.Height - 10) < 0.5,
+                    "Resize grip is not the 10×10 corner mark at 3 px: " + gripBounds);
+                Require(pageBounds.Width > 0 && Rect.Intersect(gripBounds, pageBounds).IsEmpty,
+                    "Resize grip overlaps the footer page button at " + width + "x" + height + " scale=" + scale + ": grip=" + gripBounds + " button=" + pageBounds);
+                Require(pageBounds.Right <= width - 18 + 0.5, "Footer right padding no longer reserves 18 px: " + pageBounds);
+                maximized.SetValue(controller, true); chrome.Invoke(controller, null);
+                Require(grip.Visibility == Visibility.Collapsed, "Resize grip stays visible while maximized.");
+                maximized.SetValue(controller, false); chrome.Invoke(controller, null);
+                Require(grip.Visibility == Visibility.Visible, "Resize grip did not return after restoring.");
+                surface.RootVisual = null;
+            }
         }
 
         private static void ScaleFonts(DependencyObject element, double scale)

@@ -56,7 +56,11 @@ private const val HOLD_MS = 600
 private const val DRAIN_MS = HOLD_MS / 4
 private const val RESET_AFTER_SEND_MS = 1500L
 
-private enum class Phase { Idle, Holding, Draining, Sending }
+private val TOUCH_SLOP = 20.dp
+private const val TICK_MS = 12L
+private const val TICK_AMPLITUDE = 40
+
+private enum class Phase { Idle, Holding, Draining, Sending, Done }
 
 /** The 0.6 s hold is a safety delay, so it ignores "remove animations" / animator duration scale (0 would fire at once). */
 private object RealTime : MotionDurationScale {
@@ -74,7 +78,7 @@ fun HoldButton(
     tone: Color,
     soft: Color,
     enabled: Boolean,
-    onFire: suspend () -> Unit,
+    onFire: suspend () -> Boolean,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -86,6 +90,7 @@ fun HoldButton(
     val currentOnFire by rememberUpdatedState(onFire)
     val shape = RoundedCornerShape(24.dp)
     val hint = when {
+        phase == Phase.Done -> "전송 완료"
         !enabled && phase != Phase.Sending -> "연결되면 누를 수 있습니다"
         phase == Phase.Holding -> "계속 누르세요"
         phase == Phase.Sending -> "보내는 중…"
@@ -124,20 +129,24 @@ fun HoldButton(
             }
             .pointerInput(Unit) {
                 awaitEachGesture {
+                    val slop = TOUCH_SLOP.toPx()
                     val down = awaitFirstDown(requireUnconsumed = false)
                     if (!currentEnabled || (phase != Phase.Idle && phase != Phase.Draining)) return@awaitEachGesture
                     down.consume()
                     phase = Phase.Holding
                     active = true
+                    tick(context)
                     val holdJob = scope.launch(RealTime) {
                         val from = progress.value
                         progress.animateTo(1f, tween(((1f - from) * HOLD_MS).roundToInt(), easing = LinearEasing))
                         phase = Phase.Sending
                         vibrate(context)
                         try {
-                            currentOnFire()
+                            if (currentOnFire()) {
+                                phase = Phase.Done
+                                delay(RESET_AFTER_SEND_MS)
+                            }
                         } finally {
-                            delay(RESET_AFTER_SEND_MS)
                             progress.snapTo(0f)
                             phase = Phase.Idle
                             active = false
@@ -148,7 +157,7 @@ fun HoldButton(
                         val change = event.changes.firstOrNull { it.id == down.id } ?: break
                         if (!change.pressed) break
                         val p = change.position
-                        if (p.x < 0 || p.y < 0 || p.x > size.width || p.y > size.height) break
+                        if (p.x < -slop || p.y < -slop || p.x > size.width + slop || p.y > size.height + slop) break
                         change.consume()
                     }
                     if (phase == Phase.Holding) {
@@ -168,19 +177,22 @@ fun HoldButton(
         verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterVertically),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        val dim = if (enabled || phase == Phase.Sending) 1f else 0.35f
+        val dim = if (enabled || phase == Phase.Sending || phase == Phase.Done) 1f else 0.35f
         Icon(icon, contentDescription = null, tint = tone, modifier = Modifier.size(58.dp).alpha(dim))
         Text(title, color = Palette.Text, fontSize = 30.sp, fontWeight = FontWeight.Bold, modifier = Modifier.alpha(dim))
         Text(hint, color = if (active) Palette.Text else Palette.Muted, fontSize = 15.sp)
     }
 }
 
-private fun vibrate(context: Context) {
-    val vibrator = if (Build.VERSION.SDK_INT >= 31) {
+private fun vibrate(context: Context) = vibrator(context)?.vibrate(VibrationEffect.createOneShot(40, VibrationEffect.DEFAULT_AMPLITUDE))
+
+/** A weak 12 ms tick that tells the finger the hold has started. */
+private fun tick(context: Context) = vibrator(context)?.vibrate(VibrationEffect.createOneShot(TICK_MS, TICK_AMPLITUDE))
+
+private fun vibrator(context: Context): Vibrator? =
+    if (Build.VERSION.SDK_INT >= 31) {
         context.getSystemService(VibratorManager::class.java)?.defaultVibrator
     } else {
         @Suppress("DEPRECATION")
         context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
     }
-    vibrator?.vibrate(VibrationEffect.createOneShot(40, VibrationEffect.DEFAULT_AMPLITUDE))
-}

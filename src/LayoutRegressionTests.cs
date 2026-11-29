@@ -47,6 +47,7 @@ namespace CodexUsageMeter
             VerifyCardCorrections(report);
             VerifyContentLayout(report, previewDirectory);
             VerifyItemVisibility(report);
+            VerifyEditorAffordances(report, previewDirectory);
             VerifySnapping(report, previewDirectory);
             VerifyUpgradeLayout(report);
             VerifyDiskDriveLabels(report);
@@ -518,26 +519,41 @@ namespace CodexUsageMeter
                     .Select(line => actualGuides.TranslatePoint(new Point(line.X1, line.Y1), fixture.Root).Y).ToArray();
                 Rect[] actualLabels = actualGuides.Children.OfType<TextBlock>()
                     .Select(label => label.TransformToAncestor(fixture.Root).TransformBounds(new Rect(label.RenderSize))).ToArray();
+                // The menu is inspected, never opened: a real popup would appear on the desktop during the hidden test
+                // and keep capturing input for the tests that follow.
+                Func<AccountView, string[]> loginMenu = view => {
+                    ContextMenu menu = (ContextMenu)fixture.Call("CreateLoginMenu", view);
+                    return menu == null ? null : menu.Items.OfType<MenuItem>().Select(item => Convert.ToString(item.Header)).ToArray();
+                };
+                string[] providerChoices = AccountProviders.Registered.Select(provider => provider.Symbol + " " + provider.DisplayName + " 연결").ToArray();
+                Require(providerChoices.Contains("◎ GPT/Codex 연결") && providerChoices.Contains("✳ Claude 연결"), "provider choices changed");
                 foreach (AccountView view in new[] { fixture.First, fixture.Second })
                 {
                     StackPanel headerActions = (StackPanel)view.CompactCodexLoginButton.Parent;
-                    Require(headerActions.Children.OfType<Button>().Count() == 2 &&
-                        headerActions.Children.OfType<Button>().Last() == view.CompactCodexLoginButton,
-                        "compact header must contain only history and the original rightmost Codex action");
+                    Button[] headerButtons = headerActions.Children.OfType<Button>().ToArray();
+                    Require(headerButtons.Length == 3 && Convert.ToString(headerButtons[0].Content) == "이력" &&
+                        headerButtons[1] == view.CompactLoginButton && headerButtons[2] == view.CompactCodexLoginButton,
+                        "compact header must contain only history, the first-connection menu and the original rightmost Codex action");
+                    Require(view.CompactLoginButton.Visibility == Visibility.Collapsed && loginMenu(view) == null,
+                        "a connected widget account shows or opens the connection menu");
                     Require(view.CompactCodexLoginButton.Visibility == Visibility.Visible, "widget lost Codex switch");
                     AccountSnapshot snapshot = view.LastSnapshot;
                     fixture.Call("UpdateAccount", view, new AccountSnapshot());
-                    Require(view.LoginButton.Visibility == Visibility.Visible,
-                        "new connection is not full-mode only");
-                    ((System.Threading.Tasks.Task)fixture.Call("BeginLoginAsync", view)).GetAwaiter().GetResult();
+                    string[] choices = loginMenu(view);
+                    Require(view.LoginButton.Visibility == Visibility.Visible && view.CompactLoginButton.Visibility == Visibility.Visible &&
+                        Convert.ToString(view.CompactLoginButton.Content) == "연결 ▾" && choices != null && choices.SequenceEqual(providerChoices),
+                        "an unconnected widget account must choose exactly between GPT/Codex and Claude: " + (choices == null ? "no menu" : String.Join(", ", choices)));
                     fixture.Call("UpdateAccount", view, snapshot);
                 }
+                fixture.Set("_compactMode", false);
+                string[] fullChoices = loginMenu(fixture.First);
+                Require(fullChoices != null && fullChoices.Length == providerChoices.Length + 1 && fullChoices[0].EndsWith(" 다시 로그인") && fullChoices.Skip(1).SequenceEqual(providerChoices),
+                    "the full dashboard lost reconnecting a connected account");
+                fixture.Set("_compactMode", true);
                 string profile = Path.Combine(Path.GetDirectoryName(Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location)),
                     "work", "card-reconnect-" + Guid.NewGuid().ToString("N"));
                 Directory.CreateDirectory(profile);
-                using (System.Threading.SemaphoreSlim gate = new System.Threading.SemaphoreSlim(1, 1))
                 {
-                    fixture.Set("_accountOperationGate", gate);
                     AccountView view = fixture.First;
                     IUsageAccount original = view.Client;
                     AccountSnapshot originalSnapshot = view.LastSnapshot;
@@ -546,17 +562,12 @@ namespace CodexUsageMeter
                     try
                     {
                         fixture.Call("UpdateAccount", view, new AccountSnapshot());
-                        Require(view.LoginButton.Visibility == Visibility.Visible,
-                            "fresh fixture connection is not full-mode only");
-                        ((System.Threading.Tasks.Task)fixture.Call("BeginLoginAsync", view)).GetAwaiter().GetResult();
-                        Require(fake.LoginCalls == 0, "compact fresh connection routed to login");
+                        Require(loginMenu(view) != null && fake.LoginCalls == 0, "a fresh widget account must offer the provider menu without starting a login");
                         fixture.Call("UpdateAccount", view, new AccountSnapshot { IsAuthenticated = true });
-                        ((System.Threading.Tasks.Task)fixture.Call("BeginLoginAsync", view)).GetAwaiter().GetResult();
-                        Require(fake.LoginCalls == 0, "compact authenticated connection routed to provider login");
+                        Require(loginMenu(view) == null && fake.LoginCalls == 0, "an authenticated widget account offers provider login");
                         File.WriteAllText(Path.Combine(profile, fake.Provider.CredentialFile), "{}");
                         fixture.Call("UpdateAccount", view, new AccountSnapshot());
-                        ((System.Threading.Tasks.Task)fixture.Call("BeginLoginAsync", view)).GetAwaiter().GetResult();
-                        Require(fake.LoginCalls == 0, "compact retained connection routed to provider login");
+                        Require(loginMenu(view) != null && fake.LoginCalls == 0, "retained credentials must leave the choice to the user without starting a login");
                     }
                     finally
                     {
@@ -591,7 +602,7 @@ namespace CodexUsageMeter
                 }, null);
                 editor.RestoreDashboard(); editor.Close();
             }
-            report("PASS card header edge anchoring, history and original rightmost Codex action only, no compact provider login in fresh/authenticated/retained states, full-only connection, actual-size preview/presets/mode restore, editor PC guides");
+            report("PASS card header edge anchoring, history and original rightmost Codex action only, widget connection menu only for unconnected accounts (fresh/retained) with no automatic login, full-mode reconnect, actual-size preview/presets/mode restore, editor PC guides");
         }
 
         private sealed class CompactLoginGuardAccount : IUsageAccount
@@ -723,7 +734,8 @@ namespace CodexUsageMeter
                 Require(fixture.First.SubscriptionValue.Text.Contains("→ Plus") && fixture.Second.SubscriptionValue.Text.Contains("갱신") &&
                     fixture.First.SubscriptionValue.Text == fixture.First.CompactSubscriptionValue.Text, "Account subscription type/date does not follow the account across both views.");
                 fixture.Page(1);
-                Require(fixture.First.State.Number == 3 && fixture.First.SubscriptionValue.Text.Contains("조회 불가"), "Paging retained another account's subscription date.");
+                Require(fixture.First.State.Number == 3 && fixture.First.SubscriptionValue.Text == DashboardController.SubscriptionChipText &&
+                    !fixture.First.SubscriptionValue.Text.Contains("→ Plus"), "Paging retained another account's subscription date.");
                 fixture.Accounts[2].LastSnapshot.Subscription = new AccountSubscriptionInfo { Date = DateTime.Today.AddDays(2), Kind = "period", Error = "최근 24시간 이내 확인 · HTTP 403", CheckedAt = DateTime.Now };
                 fixture.Page(1);
                 Require(Convert.ToString(fixture.First.SubscriptionValue.ToolTip).Contains("HTTP 403") &&
@@ -1192,10 +1204,15 @@ namespace CodexUsageMeter
                 LayoutEditor pcEditor = fixture.Editor(devices, false, state => { }, state => { });
                 RenderEditor(pcEditor, root => {
                     pcEditor.SetItemEditing(true); root.UpdateLayout();
+                    Require(Descendants<StackPanel>(root).Single(panel => panel.Name == "LayoutSectionGroup").Visibility == Visibility.Collapsed,
+                        "item editing repeated the section toggles next to the item list");
                     foreach (bool visible in new[] { false, true })
                     {
+                        // The section toggles are only offered outside item editing; the item list must still track them.
+                        pcEditor.SetItemEditing(false); root.UpdateLayout();
                         CheckBox weekly = Descendants<CheckBox>(root).Single(box => Convert.ToString(box.Content) == "주간 한도");
-                        weekly.IsChecked = visible; weekly.RaiseEvent(new RoutedEventArgs(CheckBox.ClickEvent)); root.UpdateLayout();
+                        weekly.IsChecked = visible; weekly.RaiseEvent(new RoutedEventArgs(CheckBox.ClickEvent));
+                        pcEditor.SetItemEditing(true); root.UpdateLayout();
                         Require(Descendants<Button>(root).Any(button => Convert.ToString(button.Tag) == "item:weekly") &&
                             Descendants<CheckBox>(root).Single(box => Convert.ToString(box.Tag) == "item-visible:weekly").IsChecked == visible,
                             "hidden section must remain in the item list with its current visibility");
@@ -1206,8 +1223,10 @@ namespace CodexUsageMeter
                     fixture.UpdatePc(true); root.UpdateLayout();
                     DragItem(root, cpuHandle, 4, 8);
                     Require(pcEditor.Draft.Expanded.Card("pc").ItemLayouts.Any(item => item.Id == "cpu"), "recreated PC metric could not be dragged");
+                    pcEditor.SetItemEditing(false); root.UpdateLayout();
                     CheckBox gpu = Descendants<CheckBox>(root).Single(box => Convert.ToString(box.Content) == "GPU");
-                    gpu.IsChecked = true; gpu.RaiseEvent(new RoutedEventArgs(CheckBox.ClickEvent)); root.UpdateLayout();
+                    gpu.IsChecked = true; gpu.RaiseEvent(new RoutedEventArgs(CheckBox.ClickEvent));
+                    pcEditor.SetItemEditing(true); root.UpdateLayout();
                     Require(Descendants<Button>(root).Any(button => Convert.ToString(button.Tag) == "item:gpu:1"), "a new device is missing from the item selection list");
                 }, previewDirectory == null ? null : Path.Combine(previewDirectory, "content-editor-pc.png"));
                 pcEditor.Close();
@@ -1605,6 +1624,103 @@ namespace CodexUsageMeter
                 Require(!restored.Widget.Card("account1").ShowsItem("subscription"), "cancel did not restore hidden items");
             }
             report("PASS item visibility: header/gauge/subscription/PC hide and restore, saved draft isolation, cancel, per-account/mode independence");
+        }
+
+        private static void Wait(TimeSpan time)
+        {
+            var frame = new System.Windows.Threading.DispatcherFrame();
+            var timer = new System.Windows.Threading.DispatcherTimer(System.Windows.Threading.DispatcherPriority.Send) { Interval = time };
+            timer.Tick += delegate { timer.Stop(); frame.Continue = false; };
+            timer.Start(); System.Windows.Threading.Dispatcher.PushFrame(frame);
+        }
+
+        private static void RequireColor(Brush brush, string hex, string message)
+        {
+            SolidColorBrush solid = brush as SolidColorBrush;
+            Require(solid != null && solid.Color == (Color)ColorConverter.ConvertFromString(hex), message + " (expected " + hex + ")");
+        }
+
+        private static void VerifyEditorAffordances(Action<string> report, string previewDirectory)
+        {
+            Require(LayoutEditor.ResetConfirmWindow == TimeSpan.FromSeconds(3), "the reset confirmation must last three seconds");
+            using (Fixture fixture = new Fixture())
+            {
+                LayoutSettings original = LayoutSettings.Defaults();
+                LayoutEditor editor = fixture.Editor(original, true, state => { }, state => { });
+                RenderEditor(editor, root => {
+                    Func<FrameworkElement, Rect> bounds = element => element.TransformToAncestor(root).TransformBounds(new Rect(element.RenderSize));
+                    Func<Border> badge = () => Descendants<Border>(root).Single(item => item.Name == "LayoutModeBadge");
+                    Action<string, string, string, string> requireBadge = (text, background, foreground, message) => {
+                        TextBlock label = (TextBlock)badge().Child;
+                        Require(label.Text == text, message + ": " + label.Text);
+                        RequireColor(badge().Background, background, message + " background"); RequireColor(label.Foreground, foreground, message + " text");
+                    };
+                    requireBadge("[자동 맞춤]", "#203B33", "#8DE0C4", "an untouched card is marked automatic");
+                    Func<StackPanel> sections = () => Descendants<StackPanel>(root).Single(item => item.Name == "LayoutSectionGroup");
+                    Require(sections().Visibility == Visibility.Visible && Descendants<TextBlock>(sections()).Any(item => item.Text == "표시 섹션") &&
+                        Descendants<CheckBox>(sections()).Any(box => Convert.ToString(box.Content) == "주간 한도"), "section toggles are not offered under 표시 섹션");
+
+                    editor.SetItemEditing(true); root.UpdateLayout();
+                    Require(sections().Visibility == Visibility.Collapsed && !Descendants<CheckBox>(root).Any(box => box.IsVisible && Convert.ToString(box.Content) == "주간 한도") &&
+                        Descendants<CheckBox>(root).Any(box => box.IsVisible && Convert.ToString(box.Tag) == "item-visible:weekly"),
+                        "item editing must show only the inner item list, not a second copy of the section toggles");
+                    Descendants<Button>(root).Single(button => Convert.ToString(button.Tag) == "item:weekly").RaiseEvent(new RoutedEventArgs(Button.ClickEvent)); root.UpdateLayout();
+                    LayoutContentAdorner adorner = Descendants<LayoutContentAdorner>(root).Single();
+                    Func<string, Border> nameTag = id => Descendants<Border>(adorner).Single(item => Convert.ToString(item.Tag) == "name-tag:" + id);
+                    Func<string, Thumb> move = id => Descendants<Thumb>(adorner).Single(item => Convert.ToString(item.Tag) == "move:" + id);
+                    Func<string, Thumb> resize = id => Descendants<Thumb>(adorner).Single(item => Convert.ToString(item.Tag) == "resize:" + id);
+                    string other = Descendants<Thumb>(adorner).Select(item => Convert.ToString(item.Tag)).Where(tag => tag.StartsWith("move:") && tag != "move:weekly")
+                        .Select(tag => tag.Substring(5)).First();
+                    Action<string, bool, string> requireDrawn = (id, drawn, message) => {
+                        Require((nameTag(id).Visibility == Visibility.Visible) == drawn && (resize(id).Visibility == Visibility.Visible) == drawn, message + " tag/handle");
+                        RequireColor(move(id).BorderBrush, drawn ? "#72D4B5" : "#5571717A", message + " border");
+                        Require(move(id).BorderThickness == new Thickness(drawn ? 2 : 1), message + " thickness");
+                    };
+                    requireDrawn("weekly", true, "the selected item");
+                    requireDrawn(other, false, "an idle item");
+                    Require(((TextBlock)nameTag("weekly").Child).Text == move("weekly").ToolTip.ToString().Split('·')[0].Trim(),"the name tag does not name its item");
+                    Grid hovered = Descendants<Grid>(adorner).Single(item => Convert.ToString(item.Tag) == other);
+                    hovered.RaiseEvent(new MouseEventArgs(Mouse.PrimaryDevice, Environment.TickCount) { RoutedEvent = Mouse.MouseEnterEvent });
+                    requireDrawn(other, true, "a pointed item"); requireDrawn("weekly", true, "the selected item while another is pointed");
+                    hovered.RaiseEvent(new MouseEventArgs(Mouse.PrimaryDevice, Environment.TickCount) { RoutedEvent = Mouse.MouseLeaveEvent });
+                    requireDrawn(other, false, "an item the pointer left");
+                    editor.EditItem("weekly", 0.5, 0.3, 0.3, 0.2); root.UpdateLayout();
+                    requireBadge("[직접 배치 중]", "#342B18", "#FCD34D", "a card with item positions is marked manual");
+                    Descendants<Button>(root).Single(button => Convert.ToString(button.Content) == "카드 안쪽 모두 원래대로").RaiseEvent(new RoutedEventArgs(Button.ClickEvent)); root.UpdateLayout();
+                    requireBadge("[자동 맞춤]", "#203B33", "#8DE0C4", "resetting the card items returns to automatic");
+                    editor.SetItemEditing(false); root.UpdateLayout();
+                    Require(sections().Visibility == Visibility.Visible, "leaving item editing did not bring the section toggles back");
+
+                    Button reset = Descendants<Button>(root).Single(button => button.Name == "LayoutResetButton");
+                    Button single = Descendants<Button>(root).Single(button => Convert.ToString(button.Content) == "선택 계정 중심");
+                    Require(Ancestor<ScrollViewer>(reset) == null && bounds(reset).Top >= bounds(single).Bottom, "the default-layout button is not set apart at the bottom of the sidebar");
+                    Func<int> span = () => editor.Draft.Widget.Card("account1").Span;
+                    Action<string, bool, string> requireButton = (label, armed, message) => {
+                        Require(Convert.ToString(reset.Content) == label, message + ": " + reset.Content);
+                        if (armed) RequireColor(reset.Background, "#7F1D1D", message + " background"); else Require(reset.ReadLocalValue(Control.BackgroundProperty) == DependencyProperty.UnsetValue, message + " background");
+                    };
+                    requireButton("기본 배치", false, "idle");
+                    editor.ResizeCard("account1", 2, 1); root.UpdateLayout();
+                    Require(span() == 2, "fixture did not widen the card");
+                    reset.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                    requireButton("한 번 더 누르면 초기화", true, "first click"); Require(span() == 2, "the first click already reset the layout");
+                    Wait(TimeSpan.FromSeconds(1.5));
+                    requireButton("한 번 더 누르면 초기화", true, "still inside the three seconds");
+                    Wait(TimeSpan.FromSeconds(2));
+                    requireButton("기본 배치", false, "after three seconds"); Require(span() == 2, "the timeout reset the layout");
+                    reset.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                    requireButton("한 번 더 누르면 초기화", true, "re-armed"); Require(span() == 2, "a click after the timeout reset the layout at once");
+                    editor.ResizeCard("account1", 2, 1);
+                    requireButton("기본 배치", false, "context change"); Require(span() == 2, "changing the card must disarm the confirmation");
+                    reset.RaiseEvent(new RoutedEventArgs(Button.ClickEvent)); reset.RaiseEvent(new RoutedEventArgs(Button.ClickEvent)); root.UpdateLayout();
+                    requireButton("기본 배치", false, "after the second click"); Require(span() == 1, "the second click did not restore the default layout");
+                    requireBadge("[자동 맞춤]", "#203B33", "#8DE0C4", "default layout is automatic");
+                    if (previewDirectory != null) Capture(root, 1220, 860, Path.Combine(previewDirectory, "editor-affordances.png"));
+                }, null);
+                editor.Close();
+                Require(CanonicalJson(original.ToJson()) == CanonicalJson(LayoutSettings.Defaults().ToJson()), "editor affordance checks changed the saved layout");
+            }
+            report("PASS editor affordances: 표시 섹션 hidden during item editing, auto/manual badge, selected/hovered-only name tags and handles, two-step 기본 배치 reset with 3 s timeout");
         }
 
         private static void DragItem(Grid root, Thumb handle, double dx, double dy, Action during = null, bool cancelled = false)

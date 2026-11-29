@@ -21,7 +21,7 @@ namespace CodexUsageMeter
     internal sealed class UsageHistoryChart : FrameworkElement
     {
         private static readonly Brush Mint = ColorBrush("#72D4B5"), Purple = ColorBrush("#B59AFB"), Muted = ColorBrush("#AEB7C4");
-        private readonly Typeface _typeface = new Typeface("Malgun Gothic");
+        private readonly Typeface _typeface = new Typeface("Segoe UI");
         private DrawingGroup _drawing;
         private Rect _plot;
         private DateTime _start, _end;
@@ -107,18 +107,18 @@ namespace CodexUsageMeter
                 {
                     double y = _plot.Bottom - percent / 100.0 * _plot.Height;
                     dc.DrawLine(new Pen(ColorBrush("#353A43"), 0.6), new Point(_plot.Left, y), new Point(_plot.Right, y));
-                    Text(dc, percent + "%", Muted, new Point(4, y - 7), 9);
+                    Text(dc, percent + "%", Muted, new Point(4, y - 8), 10.5);
                 }
                 if (Primary.Count + Secondary.Count == 0) return;
                 string format = "MM/dd HH:mm";
                 string left = _start.ToLocalTime().ToString(format), right = _end.ToLocalTime().ToString(format);
-                Text(dc, left, Muted, new Point(_plot.Left, _plot.Bottom + 6), 9);
-                FormattedText endText = Label(right, Muted, 9);
+                Text(dc, left, Muted, new Point(_plot.Left, _plot.Bottom + 6), 10.5);
+                FormattedText endText = Label(right, Muted, 10.5);
                 dc.DrawText(endText, new Point(_plot.Right - endText.Width, _plot.Bottom + 6));
                 if (_plot.Width > 480)
                 {
                     DateTime mid = _start.AddTicks((_end - _start).Ticks / 2);
-                    FormattedText middle = Label(mid.ToLocalTime().ToString(format), Muted, 9);
+                    FormattedText middle = Label(mid.ToLocalTime().ToString(format), Muted, 10.5);
                     dc.DrawText(middle, new Point(_plot.Left + _plot.Width / 2 - middle.Width / 2, _plot.Bottom + 6));
                 }
                 DrawSeries(dc, Secondary, Purple); DrawSeries(dc, Primary, Mint);
@@ -155,7 +155,7 @@ namespace CodexUsageMeter
         {
             if (name == "단기" && quota != null && quota.DurationMinutes % 60 == 0) name = quota.DurationMinutes / 60 + "시간";
             dc.DrawEllipse(brush, null, new Point(x + 4, 12), 3, 3);
-            Text(dc, name + "  " + UsageHistoryView.Percent(quota), brush, new Point(x + 12, 4), 11);
+            Text(dc, name + "  " + UsageHistoryView.Percent(quota), brush, new Point(x + 12, 4), 11.5);
         }
 
         private void Hover(object sender, MouseEventArgs e)

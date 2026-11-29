@@ -18,9 +18,9 @@ namespace CodexUsageMeter
         private readonly ComboBox _accounts = new ComboBox { MinWidth = 90, Margin = new Thickness(6, 0, 8, 0) };
         private readonly ComboBox _range = new ComboBox { Width = 100, Margin = new Thickness(0, 0, 6, 0) };
         private readonly ComboBox _mode = new ComboBox { Width = 130, Margin = new Thickness(0, 0, 6, 0) };
-        private readonly TextBlock _status = new TextBlock { TextTrimming = TextTrimming.CharacterEllipsis, FontSize = 9, Margin = new Thickness(0, 4, 0, 0) };
+        private readonly TextBlock _status = new TextBlock { TextTrimming = TextTrimming.CharacterEllipsis, FontSize = 10.5, Margin = new Thickness(0, 4, 0, 0) };
         private readonly TextBlock _empty = new TextBlock { TextWrapping = TextWrapping.Wrap, HorizontalAlignment = HorizontalAlignment.Center,
-            VerticalAlignment = VerticalAlignment.Center, MaxWidth = 400, TextAlignment = TextAlignment.Center, Margin = new Thickness(8), FontSize = 11 };
+            VerticalAlignment = VerticalAlignment.Center, MaxWidth = 400, TextAlignment = TextAlignment.Center, Margin = new Thickness(8), FontSize = 12 };
         private readonly DataGrid _table;
         private readonly Button _backButton;
         private readonly UsageHistoryChart _chart = new UsageHistoryChart();
@@ -35,7 +35,7 @@ namespace CodexUsageMeter
             accountLabel.SetBinding(TextBlock.TextProperty, new Binding("Label"));
             accountLabel.SetValue(TextBlock.TextTrimmingProperty, TextTrimming.CharacterEllipsis);
             _accounts.ItemTemplate = new DataTemplate { VisualTree = accountLabel };
-            Foreground = Brush("#F4F4F5"); FontFamily = new FontFamily("Malgun Gothic"); FontSize = 11;
+            Foreground = Brush("#F4F4F5"); FontFamily = new FontFamily("Segoe UI"); FontSize = 12;
             Grid root = new Grid(); Content = root;
             for (int i = 0; i < 4; i++) root.RowDefinitions.Add(new RowDefinition { Height = i == 2 ? new GridLength(1, GridUnitType.Star) : GridLength.Auto });
             DockPanel heading = new DockPanel { Margin = new Thickness(0, 0, 0, 6) };
@@ -68,10 +68,11 @@ namespace CodexUsageMeter
                 CanUserReorderColumns = false, HeadersVisibility = DataGridHeadersVisibility.Column, GridLinesVisibility = DataGridGridLinesVisibility.Horizontal,
                 HorizontalGridLinesBrush = Brush("#35353C"), Background = Brush("#1C1C20"), Foreground = Foreground,
                 RowBackground = Brush("#1C1C20"), AlternatingRowBackground = Brush("#232329"), BorderBrush = Brush("#3B3B42"),
-                RowHeight = 28, MinRowHeight = 28, ColumnHeaderHeight = 30, SelectionMode = DataGridSelectionMode.Single,
+                RowHeight = 28, MinRowHeight = 28, ColumnHeaderHeight = 30, FontSize = 12, SelectionMode = DataGridSelectionMode.Single,
                 EnableRowVirtualization = true, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Auto };
             Style header = new Style(typeof(DataGridColumnHeader)); header.Setters.Add(new Setter(Control.BackgroundProperty, Brush("#303039")));
             header.Setters.Add(new Setter(Control.ForegroundProperty, Brush("#E2E8F0"))); header.Setters.Add(new Setter(Control.PaddingProperty, new Thickness(10, 6, 10, 6)));
+            header.Setters.Add(new Setter(Control.FontSizeProperty, 11.5));
             _table.ColumnHeaderStyle = header;
             Style cell = new Style(typeof(DataGridCell)); cell.Setters.Add(new Setter(Control.BorderThicknessProperty, new Thickness(0)));
             cell.Setters.Add(new Setter(Control.PaddingProperty, new Thickness(8, 4, 8, 4)));
@@ -172,7 +173,7 @@ namespace CodexUsageMeter
 
         private static Button Button(string label, Action action)
         {
-            Button button = new Button { Content = label, Padding = new Thickness(8, 4, 8, 4), FontSize = 11 };
+            Button button = new Button { Content = label, Padding = new Thickness(8, 4, 8, 4), FontSize = 12 };
             button.Click += delegate { action(); }; return button;
         }
 

@@ -142,7 +142,7 @@ namespace CodexUsageMeter
                         File.ReadAllText(Path.Combine(root, "auth.json")) == authBefore, "Timeout did not preserve auth and apply retry cooldown.");
                     report.AppendLine("PASS initialization cancellation and silent timeout preserve auth and retry cooldown");
                     await RunUserScript(Path.Combine(evidence, "userscript-fixture"));
-                    report.AppendLine("PASS Tampermonkey script 1.4.0: claude.ai same-origin reads post only email/organization/status/dates and route to the matching Claude slot; ChatGPT payload unchanged");
+                    report.AppendLine("PASS Tampermonkey script 1.4.1: claude.ai same-origin reads post only email/organization/status/dates and route to the matching Claude slot; ChatGPT payload unchanged");
                     code = 0;
                 }
                 catch (Exception error) { report.AppendLine("FAIL " + error); }
@@ -160,7 +160,7 @@ namespace CodexUsageMeter
             string script;
             using (Stream resource = typeof(WebSubscriptionTests).Assembly.GetManifestResourceStream("CodexUsageMeter.UserScript.js"))
             using (StreamReader reader = new StreamReader(resource, Encoding.UTF8)) script = reader.ReadToEnd();
-            Require(script.Contains("// @version      1.4.0") && script.Contains("// @match        https://chatgpt.com/*") &&
+            Require(script.Contains("// @version      1.4.1") && script.Contains("// @match        https://chatgpt.com/*") &&
                 script.Contains("// @match        https://claude.ai/*") && script.Contains("// @updateURL    " + ChromeSubscriptionBridge.ScriptUrl) &&
                 script.Contains("// @downloadURL  " + ChromeSubscriptionBridge.ScriptUrl) && script.Contains("// @name         Codex 미터기 · ChatGPT 구독 연결"),
                 "Userscript header changed in a way Tampermonkey cannot auto-update.");
