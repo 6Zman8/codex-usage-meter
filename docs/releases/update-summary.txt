@@ -1,1 +1,1 @@
-Antigravity accounts with per-model-family limits (card arrows) and a manual renewal date.
+Every dialog now has a close button, and Esc closes the top dialog first.

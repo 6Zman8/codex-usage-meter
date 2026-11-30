@@ -26,7 +26,7 @@ namespace CodexUsageMeter
             CheckLayout(320, 480, 2.0, notes, previewDirectory);
             CheckLayout(640, 360, 1.5, notes, previewDirectory);
             CheckLayout(320, 260, 1.0, notes, previewDirectory);
-            report("PASS update modal actions stay inside the window at 100-200% font scale and compact sizes");
+            report("PASS modal actions and close button stay inside the window and clickable at 100-200% font scale and compact sizes");
             CheckTitleUpdateButton(false, 430);
             CheckTitleUpdateButton(true, 320);
             report("PASS title-bar update button appears only with a newer release and stays clickable in full and compact modes");
@@ -54,6 +54,7 @@ namespace CodexUsageMeter
                 "현재 v1.0.4 → 최신 v1.0.7\n\n다운로드 후 프로그램을 종료하고 새 버전으로 다시 시작합니다.\n\n" + notes;
             Button primary = (Button)window.FindName("ModalPrimaryButton");
             Button secondary = (Button)window.FindName("ModalSecondaryButton");
+            Button close = (Button)window.FindName("ModalCloseButton");
             primary.Content = "다운로드 및 재시작";
             secondary.Content = "나중에";
             ScrollViewer scroll = window.FindName("ModalScrollViewer") as ScrollViewer;
@@ -82,7 +83,7 @@ namespace CodexUsageMeter
             root.Measure(new Size(width, height));
             root.Arrange(new Rect(0, 0, width, height));
             root.UpdateLayout();
-            foreach (Button button in new Button[] { primary, secondary })
+            foreach (Button button in new Button[] { primary, secondary, close })
             {
                 Rect bounds = button.TransformToAncestor(root).TransformBounds(new Rect(button.RenderSize));
                 Require(bounds.Width > 0 && bounds.Height > 0 && bounds.Left >= 0 && bounds.Top >= 0 &&
@@ -134,11 +135,17 @@ namespace CodexUsageMeter
             TextBlock badge = (TextBlock)window.FindName("ModalBadgeText"), message = (TextBlock)window.FindName("ModalMessage");
             Require(badge.Text == AccountProviders.Codex.Symbol && message.Text.Contains("‘크롬 열기’를 선택") && !message.Text.Contains("‘크롬 열기’을"),
                 "Chrome connection dialog lost its Codex badge or the corrected particle.");
-            foreach (Button button in new[] { primary, secondary })
+            foreach (Button button in new[] { primary, secondary, close })
             {
                 Rect bounds = button.TransformToAncestor(root).TransformBounds(new Rect(button.RenderSize));
                 Require(bounds.Left >= 0 && bounds.Top >= 0 && bounds.Right <= width + 0.5 && bounds.Bottom <= height + 0.5, "Chrome connection button clipped.");
             }
+            scroll.ScrollToEnd();
+            root.UpdateLayout();
+            Point closeCenter = close.TransformToAncestor(root).Transform(new Point(close.ActualWidth / 2, close.ActualHeight / 2));
+            DependencyObject closeHit = root.InputHitTest(closeCenter) as DependencyObject;
+            while (closeHit != null && !Object.ReferenceEquals(closeHit, close)) closeHit = VisualTreeHelper.GetParent(closeHit);
+            Require(close.IsVisible && closeHit != null, "The dialog close button must stay clickable after scrolling.");
             if (!String.IsNullOrWhiteSpace(previews))
             {
                 RenderTargetBitmap bitmap = new RenderTargetBitmap(width, height, 96, 96, PixelFormats.Pbgra32);

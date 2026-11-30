@@ -25,8 +25,8 @@ using Forms = System.Windows.Forms;
 
 [assembly: AssemblyTitle("Codex Usage Meter")]
 [assembly: AssemblyProduct("Codex Usage Meter")]
-[assembly: AssemblyVersion("1.9.37.0")]
-[assembly: AssemblyFileVersion("1.9.37.0")]
+[assembly: AssemblyVersion("1.9.38.0")]
+[assembly: AssemblyFileVersion("1.9.38.0")]
 
 namespace CodexUsageMeter
 {
@@ -832,6 +832,7 @@ namespace CodexUsageMeter
             _window.KeyDown += WindowKeyDown;
             _modalPrimaryButton.Click += ModalPrimaryClick;
             _modalSecondaryButton.Click += ModalSecondaryClick;
+            Find<Button>("ModalCloseButton").Click += delegate { HideModal(); };
             PowerHoldButton.ScreenOff(Find<Button>("ScreenOffButton"), Find<TextBlock>("ScreenOffLabel"), Find<TextBlock>("ScreenOffHint"), true, TurnOffScreen);
             PowerHoldButton.ScreenOff(Find<Button>("CompactScreenOffButton"), Find<TextBlock>("CompactScreenOffLabel"), Find<TextBlock>("CompactScreenOffHint"), false, TurnOffScreen);
             PowerHoldButton.Sleep(Find<Button>("SleepButton"), Find<TextBlock>("SleepLabel"), Find<TextBlock>("SleepHint"), true, StartSleep);
@@ -1505,14 +1506,14 @@ namespace CodexUsageMeter
 
         private void WindowKeyDown(object sender, KeyEventArgs e)
         {
-            if (e.Key == Key.Escape && _settingsOverlay.Visibility == Visibility.Visible)
-            {
-                _settingsOverlay.Visibility = Visibility.Collapsed;
-                e.Handled = true;
-            }
-            else if (e.Key == Key.Escape && _modalOverlay.Visibility == Visibility.Visible)
+            if (e.Key == Key.Escape && _modalOverlay.Visibility == Visibility.Visible)
             {
                 HideModal();
+                e.Handled = true;
+            }
+            else if (e.Key == Key.Escape && _settingsOverlay.Visibility == Visibility.Visible)
+            {
+                _settingsOverlay.Visibility = Visibility.Collapsed;
                 e.Handled = true;
             }
         }
@@ -4761,7 +4762,7 @@ namespace CodexUsageMeter
                     "CompactAccount2Card", "CompactAccount2TitleText", "CompactAccount2BadgeText", "CompactAccount2Identity", "CompactAccount2CodexLoginButton", "CompactAccount2PrimaryValue",
                     "CompactAccount2PrimaryTrack", "CompactAccount2PrimaryRing", "CompactAccount2PrimaryTimeBar", "CompactAccount2PrimaryTimeValue", "CompactAccount2PrimaryRecommendationRing", "CompactAccount2SecondaryTrack", "CompactAccount2SecondaryValue", "CompactAccount2SecondaryRing", "CompactAccount2SecondaryTimeBar", "CompactAccount2SecondaryTimeValue", "CompactAccount2SecondaryRecommendationRing", "CompactAccount2PaceValue", "CompactAccount2ResetValue",
                     "CompactCpuValue", "CompactCpuTrack", "CompactCpuBar", "CompactGpuLabel", "CompactGpuValue", "CompactGpuTrack", "CompactGpuBar", "CompactMemoryValue", "CompactMemoryTrack", "CompactMemoryBar", "CompactDiskLabel", "CompactDiskValue", "CompactDiskTrack", "CompactDiskBar", "CompactNetworkValue",
-                    "ModalOverlay", "ModalScrollViewer", "ModalTitle", "ModalMessage", "ModalCodePanel", "ModalCode", "ModalPrimaryButton", "ModalSecondaryButton",
+                    "ModalOverlay", "ModalScrollViewer", "ModalTitle", "ModalMessage", "ModalCodePanel", "ModalCode", "ModalPrimaryButton", "ModalSecondaryButton", "ModalCloseButton",
                     "SettingsOverlay", "SettingsCloseButton", "SettingsDoneButton", "AccountCountDecreaseButton", "AccountCountValue", "AccountCountIncreaseButton", "FontDecreaseButton", "FontResetButton", "FontIncreaseButton", "FontScaleValue", "AppVersionValue", "UpdateStatusText", "UpdateCheckButton",
                     "AccountPagePreviousButton", "AccountPageText", "AccountPageNextButton"
                 };
