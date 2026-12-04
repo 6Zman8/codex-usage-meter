@@ -48,6 +48,7 @@ object Palette {
     val OffSoft = Color(0x3D38BDF8)
     val Sleep = Color(0xFFFBBF24)
     val SleepSoft = Color(0x3DFBBF24)
+    val WakeSoft = Color(0x3D8DE0C4)
     val Good = Color(0xFF8DE0C4)
     val Bad = Color(0xFFFCA5A5)
     val TabSelected = Color(0xFF232325)
@@ -83,6 +84,7 @@ fun RemoteTheme(content: @Composable () -> Unit) {
 object Icons {
     val Monitor = strokeIcon("M5 4h14a2 2 0 0 1 2 2v8a2 2 0 0 1 -2 2h-14a2 2 0 0 1 -2 -2v-8a2 2 0 0 1 2 -2z M8 20h8 M12 16v4")
     val Moon = strokeIcon("M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z")
+    val Power = strokeIcon("M12 3v8 M7.5 6.5a7 7 0 1 0 9 0")
     val Menu = strokeIcon("M4 7h16 M4 12h16 M4 17h16")
     val Back = strokeIcon("M15 5l-7 7 7 7")
 

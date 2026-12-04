@@ -56,6 +56,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import io.github.sixzman8.codexremote.Addresses
 import io.github.sixzman8.codexremote.AppViewModel
 import io.github.sixzman8.codexremote.BuildConfig
 import io.github.sixzman8.codexremote.Korean
@@ -66,6 +67,7 @@ import io.github.sixzman8.codexremote.PcList
 import io.github.sixzman8.codexremote.RemoteAction
 import io.github.sixzman8.codexremote.Tone
 import io.github.sixzman8.codexremote.UpdateState
+import io.github.sixzman8.codexremote.clockSkewText
 
 /** What only the activity can do: the QR scanner, the nearby devices permission, and the system installer. */
 class AppActions(
@@ -83,6 +85,7 @@ fun RemoteApp(vm: AppViewModel, actions: AppActions) {
     val selectedId by vm.selectedId.collectAsStateWithLifecycle()
     val links by vm.links.collectAsStateWithLifecycle()
     val rechecking by vm.rechecking.collectAsStateWithLifecycle()
+    val waking by vm.waking.collectAsStateWithLifecycle()
     val message by vm.message.collectAsStateWithLifecycle()
     val update by vm.update.collectAsStateWithLifecycle()
     val updateDismissed by vm.updateDismissed.collectAsStateWithLifecycle()
@@ -131,6 +134,7 @@ fun RemoteApp(vm: AppViewModel, actions: AppActions) {
                 selected = selected,
                 links = links,
                 rechecking = selected.id in rechecking,
+                waking = selected.id in waking,
                 localNetworkAllowed = localNetworkAllowed,
                 message = message,
                 banner = banner,
@@ -144,6 +148,7 @@ fun RemoteApp(vm: AppViewModel, actions: AppActions) {
                 onAllow = actions.requestLocalNetwork,
                 onOpenSettings = actions.openAppSettings,
                 onSend = vm::send,
+                onWake = vm::wake,
             )
         }
     }
@@ -209,6 +214,7 @@ private fun MainScreen(
     selected: Pc,
     links: Map<String, Link>,
     rechecking: Boolean,
+    waking: Boolean,
     localNetworkAllowed: Boolean,
     message: Message?,
     banner: @Composable () -> Unit,
@@ -219,9 +225,12 @@ private fun MainScreen(
     onAllow: () -> Unit,
     onOpenSettings: () -> Unit,
     onSend: suspend (Pc, RemoteAction) -> Boolean,
+    onWake: suspend (Pc) -> Boolean,
 ) {
-    val link = if (localNetworkAllowed) links[selected.id] ?: Link.Checking else Link.Offline
+    val homeBlocked = Addresses.homeBlocked(selected, localNetworkAllowed)
+    val link = shownLink(selected, links, localNetworkAllowed)
     val reachable = link == Link.Online || link == Link.Checking
+    val canWake = link == Link.Offline && selected.mac.isNotEmpty()
     Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         TopBar("PC 리모컨", trailing = { IconSquareButton(Icons.Menu, "PC 관리", onManage) })
         banner()
@@ -231,7 +240,7 @@ private fun MainScreen(
             PlainButton("QR 다시 찍기", onScan)
         }
         when {
-            !localNetworkAllowed -> Notice("같은 와이파이의 PC에 연결하려면 '근처 기기' 접근을 허용해야 합니다.", bad = true) {
+            homeBlocked -> Notice("같은 와이파이의 PC에 연결하려면 '근처 기기' 접근을 허용해야 합니다.", bad = true) {
                 PlainButton("허용하기", onAllow, primary = true)
                 PlainButton("설정 열기", onOpenSettings)
             }
@@ -240,8 +249,10 @@ private fun MainScreen(
                 bad = true,
                 buttons = recheckButtons,
             )
+            link == Link.ClockSkew -> Notice(clockSkewText(selected.name), bad = true, buttons = recheckButtons)
             link == Link.Offline -> Notice(
-                "${selected.name}에 연결할 수 없습니다. ${Korean.iGa(selected.name)} 켜져 있고 같은 와이파이에 연결돼 있는지, 미터기의 폰 리모컨이 켜져 있는지 확인하세요.",
+                "${selected.name}에 연결할 수 없습니다. ${Korean.iGa(selected.name)} 켜져 있고 같은 와이파이에 연결돼 있는지, 미터기의 폰 리모컨이 켜져 있는지 확인하세요." +
+                    if (canWake) " 절전 중이면 아래 'PC 깨우기'를 꾹 눌러 깨울 수 있습니다." else "",
                 bad = true,
                 buttons = recheckButtons,
             )
@@ -255,13 +266,21 @@ private fun MainScreen(
                 val sleep: @Composable (Modifier) -> Unit = { m ->
                     HoldButton(Icons.Moon, "절전", Palette.Sleep, Palette.SleepSoft, reachable, { onSend(selected, RemoteAction.Sleep) }, m)
                 }
+                val wake: @Composable (Modifier) -> Unit = { m ->
+                    HoldButton(
+                        Icons.Power, "PC 깨우기", Palette.Good, Palette.WakeSoft, !waking, { onWake(selected) }, m,
+                        disabledHint = "깨우는 중…", sendingHint = "깨우는 중…", doneHint = "깨어났습니다",
+                    )
+                }
                 if (maxWidth > maxHeight) {
                     Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        if (canWake) wake(Modifier.weight(1f).fillMaxHeight())
                         off(Modifier.weight(1f).fillMaxHeight())
                         sleep(Modifier.weight(1f).fillMaxHeight())
                     }
                 } else {
                     Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        if (canWake) wake(Modifier.weight(1f).fillMaxWidth())
                         off(Modifier.weight(1f).fillMaxWidth())
                         sleep(Modifier.weight(1f).fillMaxWidth())
                     }
@@ -280,7 +299,7 @@ private fun PcTabs(pcs: List<Pc>, selectedId: String, links: Map<String, Link>, 
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         pcs.forEach { pc ->
-            val link = if (localNetworkAllowed) links[pc.id] ?: Link.Checking else Link.Offline
+            val link = shownLink(pc, links, localNetworkAllowed)
             PcTab(pc, pc.id == selectedId, link, { onSelect(pc.id) }, if (scroll) Modifier.width(132.dp) else Modifier.weight(1f))
         }
     }
@@ -308,16 +327,20 @@ private fun PcTab(pc: Pc, selected: Boolean, link: Link, onClick: () -> Unit, mo
     }
 }
 
+/** A PC that only the missing nearby devices permission keeps from being reached shows as offline. */
+private fun shownLink(pc: Pc, links: Map<String, Link>, localNetworkAllowed: Boolean): Link =
+    if (Addresses.homeBlocked(pc, localNetworkAllowed)) Link.Offline else links[pc.id] ?: Link.Checking
+
 private fun dotColor(link: Link): Color = when (link) {
     Link.Online -> Palette.Good
     Link.Checking -> Palette.Muted
-    Link.Offline, Link.LinkChanged -> Palette.Bad
+    Link.Offline, Link.LinkChanged, Link.ClockSkew -> Palette.Bad
 }
 
 private fun linkText(link: Link) = when (link) {
     Link.Online -> "연결됨"
     Link.Checking -> "확인 중"
-    Link.Offline, Link.LinkChanged -> "연결 안 됨"
+    Link.Offline, Link.LinkChanged, Link.ClockSkew -> "연결 안 됨"
 }
 
 // ---- F · update banner ----
@@ -367,7 +390,7 @@ private fun ManageScreen(
         if (pcs.isNotEmpty()) {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 pcs.forEachIndexed { index, pc ->
-                    val link = if (localNetworkAllowed) links[pc.id] ?: Link.Checking else Link.Offline
+                    val link = shownLink(pc, links, localNetworkAllowed)
                     PcItem(
                         pc = pc,
                         detail = "${pc.host} · ${linkText(link)}",

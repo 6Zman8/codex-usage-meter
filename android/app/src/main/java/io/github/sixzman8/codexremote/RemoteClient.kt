@@ -2,7 +2,6 @@ package io.github.sixzman8.codexremote
 
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import org.json.JSONObject
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
@@ -12,37 +11,98 @@ import java.net.URL
 enum class RemoteAction(val path: String) { ScreenOff("screen-off"), Sleep("sleep") }
 
 sealed interface RemoteResult {
-    /** `/status` answered ok; [id] and [name] are the meter's. Actions answer with empty values. */
-    data class Ok(val id: String, val name: String) : RemoteResult
+    /**
+     * The meter answered ok. [id] and [name] are the meter's; actions answer with empty values.
+     * The rest is the v2 status (docs/PHONE_APP.md): [api] 0 when absent, [mac] canonical or empty,
+     * and the outside address with its ports, all empty/0 when the meter has 밖에서도 쓰기 off.
+     */
+    data class Ok(
+        val id: String,
+        val name: String,
+        val api: Int = 0,
+        val mac: String = "",
+        val publicHost: String = "",
+        val publicPort: Int = 0,
+        val wakePort: Int = 0,
+        /** The answer came through the outside address, not the registered home address. */
+        val viaOutside: Boolean = false,
+    ) : RemoteResult
     /** The meter answered with an HTTP error, e.g. 404 after its link was renewed. */
     data class Refused(val code: Int) : RemoteResult
+    /** 409 `clock`: the PC's clock differs from the phone's by more than 300 s; [pcTime] is the PC's Unix time. */
+    data class ClockSkew(val pcTime: Long) : RemoteResult
+    /** 409 `replay` even with a fresh nonce. */
+    data object Replay : RemoteResult
     /** No answer: PC off or asleep, another network, or the meter's remote is off. */
     data object Unreachable : RemoteResult
 }
 
-/** The meter's phone API (docs/PHONE_APP.md): `GET /r/<token>/status`, `POST /r/<token>/screen-off|sleep`. */
+fun clockSkewText(name: String) =
+    "폰과 ${name}의 시계가 5분 넘게 차이 나서 요청을 보낼 수 없습니다. 폰의 설정에서 날짜·시간을 '자동'으로 켜고 PC의 시계도 맞춘 뒤 다시 시도해 주세요."
+
+/**
+ * The meter's phone API (docs/PHONE_APP.md). A meter that reported `api` >= 2 gets signed `/s/<pcId>/...` requests,
+ * the others v1 `/r/<token>/...`; the home address is tried first, then the last reported outside address.
+ */
 object RemoteClient {
     private const val STATUS_TIMEOUT_MS = 2500
     private const val ACTION_TIMEOUT_MS = 6000
     private const val MAX_BODY = 16 * 1024
 
-    suspend fun status(pc: Pc): RemoteResult = call(pc, "status", "GET", STATUS_TIMEOUT_MS)
+    /** [homeAllowed] is false while the nearby devices permission is missing: only the outside address is used then. */
+    suspend fun status(pc: Pc, homeAllowed: Boolean = true): RemoteResult = call(pc, homeAllowed, "status", "GET", STATUS_TIMEOUT_MS)
 
-    suspend fun send(pc: Pc, action: RemoteAction): RemoteResult = call(pc, action.path, "POST", ACTION_TIMEOUT_MS)
+    suspend fun send(pc: Pc, action: RemoteAction, homeAllowed: Boolean = true): RemoteResult =
+        call(pc, homeAllowed, action.path, "POST", ACTION_TIMEOUT_MS)
 
-    private suspend fun call(pc: Pc, resource: String, method: String, timeoutMs: Int): RemoteResult = withContext(Dispatchers.IO) {
-        val connection = try {
-            URL("http", pc.host, pc.port, "/r/${pc.token}/$resource").openConnection() as HttpURLConnection
-        } catch (_: IOException) {
-            return@withContext RemoteResult.Unreachable
+    /** Tells a woken PC a person woke it; v2 meters only. */
+    suspend fun wake(pc: Pc, homeAllowed: Boolean = true): RemoteResult = call(pc, homeAllowed, "wake", "POST", ACTION_TIMEOUT_MS)
+
+    private suspend fun call(pc: Pc, homeAllowed: Boolean, resource: String, method: String, timeoutMs: Int): RemoteResult = withContext(Dispatchers.IO) {
+        // A stranger's device on a foreign network may answer at the home address, so a refusal there does not end the search.
+        var refused: RemoteResult? = null
+        val home = Addresses.home(pc)
+        for (endpoint in Addresses.order(pc, homeAllowed)) {
+            // A home address that silently drops packets (phone outside) must not hold an action for its whole timeout.
+            val connectMs = if (endpoint == home) minOf(timeoutMs, STATUS_TIMEOUT_MS) else timeoutMs
+            when (val result = once(pc, endpoint, resource, method, connectMs, timeoutMs)) {
+                is RemoteResult.Ok -> return@withContext if (endpoint == home) result else result.copy(viaOutside = true)
+                is RemoteResult.ClockSkew, RemoteResult.Replay -> return@withContext result
+                is RemoteResult.Refused -> if (refused == null) refused = result
+                RemoteResult.Unreachable -> Unit
+            }
         }
-        try {
+        refused ?: RemoteResult.Unreachable
+    }
+
+    /** A replayed nonce is retried once with a new one. */
+    private fun once(pc: Pc, endpoint: Endpoint, resource: String, method: String, connectMs: Int, readMs: Int): RemoteResult {
+        val first = request(pc, endpoint, resource, method, connectMs, readMs)
+        return if (first == RemoteResult.Replay) request(pc, endpoint, resource, method, connectMs, readMs) else first
+    }
+
+    private fun request(pc: Pc, endpoint: Endpoint, resource: String, method: String, connectMs: Int, readMs: Int): RemoteResult {
+        val signed = pc.api >= 2
+        val path = if (signed) "/s/${pc.id}/$resource" else "/r/${pc.token}/$resource"
+        val connection = try {
+            URL("http", endpoint.host, endpoint.port, path).openConnection() as HttpURLConnection
+        } catch (_: IOException) {
+            return RemoteResult.Unreachable
+        }
+        return try {
             connection.requestMethod = method
-            connection.connectTimeout = timeoutMs
-            connection.readTimeout = timeoutMs
+            connection.connectTimeout = connectMs
+            connection.readTimeout = readMs
             connection.useCaches = false
             connection.instanceFollowRedirects = false
             connection.setRequestProperty("X-Codex-Remote", "1")
+            if (signed) {
+                val time = System.currentTimeMillis() / 1000
+                val nonce = Signing.nonce()
+                connection.setRequestProperty("X-Codex-Time", time.toString())
+                connection.setRequestProperty("X-Codex-Nonce", nonce)
+                connection.setRequestProperty("X-Codex-Signature", Signing.signature(pc.token, method, path, time, nonce))
+            }
             // The meter answers one request per connection.
             connection.setRequestProperty("Connection", "close")
             if (method == "POST") {
@@ -52,15 +112,11 @@ object RemoteClient {
                 connection.outputStream.close()
             }
             val code = connection.responseCode
-            if (code != HttpURLConnection.HTTP_OK) return@withContext RemoteResult.Refused(code)
-            val body = connection.inputStream.use { readLimited(it) }
-            val json = try {
-                JSONObject(body)
-            } catch (_: Exception) {
-                return@withContext RemoteResult.Refused(code)
+            if (code == HttpURLConnection.HTTP_CONFLICT && signed) {
+                return RemoteStatus.parseConflict(connection.errorStream?.use { readLimited(it) }.orEmpty())
             }
-            if (json.optString("status") != "ok") return@withContext RemoteResult.Refused(code)
-            RemoteResult.Ok(json.optString("id"), json.optString("name"))
+            if (code != HttpURLConnection.HTTP_OK) return RemoteResult.Refused(code)
+            RemoteStatus.parse(connection.inputStream.use { readLimited(it) }) ?: RemoteResult.Refused(code)
         } catch (_: IOException) {
             RemoteResult.Unreachable
         } catch (_: SecurityException) {

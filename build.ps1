@@ -153,6 +153,7 @@ $arguments += @(
     (Join-Path $sourceRoot 'PowerButtons.cs'),
     (Join-Path $sourceRoot 'QrCode.cs'),
     (Join-Path $sourceRoot 'PhoneRemote.cs'),
+    (Join-Path $sourceRoot 'PhoneRemoteOutside.cs'),
     (Join-Path $sourceRoot 'PhoneRemoteTests.cs'),
     (Join-Path $sourceRoot 'ProcessLifetimeTests.cs'),
     (Join-Path $sourceRoot 'CodexClient.cs'),

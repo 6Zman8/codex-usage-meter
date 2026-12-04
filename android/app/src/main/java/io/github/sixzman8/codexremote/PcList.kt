@@ -5,6 +5,7 @@ import org.json.JSONObject
 
 /**
  * A paired PC. [nameIsCustom] is set once the user renames it in the app; from then on the meter's name never replaces it.
+ * [api], [mac], [publicHost], [publicPort] and [wakePort] are what the meter's last status answer reported (docs/PHONE_APP.md, v2).
  */
 data class Pc(
     val id: String,
@@ -13,6 +14,11 @@ data class Pc(
     val host: String,
     val port: Int,
     val token: String,
+    val api: Int = 0,
+    val mac: String = "",
+    val publicHost: String = "",
+    val publicPort: Int = 0,
+    val wakePort: Int = 0,
 )
 
 /** Pure edits of the ordered PC list; the view model persists the results. */
@@ -46,6 +52,27 @@ object PcList {
         return list.map { if (it.id == id && !it.nameIsCustom && it.name != clean) it.copy(name = clean) else it }
     }
 
+    /**
+     * Stores what a status answer reports for the PC; an answer of another PC's id is ignored.
+     * The app talks v2 only once the meter said `api` >= 2, and a stored v2 is never lowered: a status answer is
+     * unauthenticated, and v1 sends the token in clear. A MAC the meter cannot name keeps the known one.
+     * The outside address follows the meter, but an empty one that arrived through the outside address itself is
+     * the meter's short startup gap (UPnP not done yet) and keeps the stored address; only the home address clears it.
+     */
+    fun applyMeterStatus(list: List<Pc>, id: String, status: RemoteResult.Ok): List<Pc> {
+        if (status.id.isNotEmpty() && status.id != id) return list
+        val keepOutside = status.publicHost.isEmpty() && status.viaOutside
+        return applyMeterName(list, id, status.name).map {
+            if (it.id != id) it else it.copy(
+                api = maxOf(it.api, status.api),
+                mac = status.mac.ifEmpty { it.mac },
+                publicHost = if (keepOutside) it.publicHost else status.publicHost,
+                publicPort = if (keepOutside) it.publicPort else status.publicPort,
+                wakePort = if (keepOutside) it.wakePort else status.wakePort,
+            )
+        }
+    }
+
     fun move(list: List<Pc>, id: String, delta: Int): List<Pc> {
         val from = list.indexOfFirst { it.id == id }
         val to = from + delta
@@ -63,6 +90,8 @@ object PcList {
                 JSONObject()
                     .put("id", it.id).put("name", it.name).put("nameIsCustom", it.nameIsCustom)
                     .put("host", it.host).put("port", it.port).put("token", it.token)
+                    .put("api", it.api).put("mac", it.mac)
+                    .put("publicHost", it.publicHost).put("publicPort", it.publicPort).put("wakePort", it.wakePort)
             )
         }
     }.toString()
@@ -82,7 +111,10 @@ object PcList {
             val token = o.optString("token")
             val port = o.optInt("port", 0)
             if (id.isEmpty() || host.isEmpty() || token.isEmpty() || port !in 1..65535) return@mapNotNull null
-            Pc(id, o.optString("name").ifBlank { PLACEHOLDER_NAME }, o.optBoolean("nameIsCustom"), host, port, token)
+            Pc(
+                id, o.optString("name").ifBlank { PLACEHOLDER_NAME }, o.optBoolean("nameIsCustom"), host, port, token,
+                o.optInt("api", 0), o.optString("mac"), o.optString("publicHost"), o.optInt("publicPort", 0), o.optInt("wakePort", 0),
+            )
         }.distinctBy { it.id }
     }
 }

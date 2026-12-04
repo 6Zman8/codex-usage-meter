@@ -506,7 +506,7 @@
         <Border Style="{StaticResource SubCard}" Margin="0,8,0,0">
           <StackPanel>
             <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-              <StackPanel><TextBlock Text="폰 리모컨" FontWeight="SemiBold"/><TextBlock Text="같은 와이파이의 폰 앱에서 화면 끄기·절전을 꾹 눌러 실행합니다." Style="{StaticResource Muted}" Margin="0,3,12,0" TextWrapping="Wrap"/></StackPanel>
+              <StackPanel><TextBlock Text="폰 리모컨" FontWeight="SemiBold"/><TextBlock Text="폰 앱에서 화면 끄기·절전·깨우기를 꾹 눌러 실행합니다." Style="{StaticResource Muted}" Margin="0,3,12,0" TextWrapping="Wrap"/></StackPanel>
               <CheckBox x:Name="PhoneRemoteCheckBox" Grid.Column="1" Style="{StaticResource ToggleSwitch}" VerticalAlignment="Center" AutomationProperties.Name="폰 리모컨"/>
             </Grid>
             <StackPanel x:Name="PhoneRemoteLinkPanel" Margin="0,10,0,0" Visibility="Collapsed">
@@ -528,6 +528,18 @@
                 <!-- The phone app shows at most 30 characters. -->
                 <TextBox x:Name="PhoneRemoteNameText" Grid.Column="1" MaxLength="30" AutomationProperties.Name="앱에 보일 이름"/>
               </Grid>
+              <Grid Margin="0,12,0,0"><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                <StackPanel><TextBlock Text="밖에서도 쓰기" FontWeight="SemiBold"/><TextBlock Text="공유기 포트를 자동으로 열어 LTE·다른 와이파이에서도 화면 끄기·절전·깨우기를 씁니다." Style="{StaticResource Muted}" Margin="0,3,12,0" TextWrapping="Wrap"/></StackPanel>
+                <CheckBox x:Name="PhoneRemoteExternalCheckBox" Grid.Column="1" Style="{StaticResource ToggleSwitch}" VerticalAlignment="Center" AutomationProperties.Name="밖에서도 쓰기"/>
+              </Grid>
+              <Grid Margin="0,8,0,0"><Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                <TextBlock Text="밖에서 쓸 주소" Style="{StaticResource Muted}" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                <TextBox x:Name="PhoneRemotePublicHostText" Grid.Column="1" MaxLength="253" AutomationProperties.Name="밖에서 쓸 주소"/>
+              </Grid>
+              <TextBlock Text="비워 두면 공유기의 인터넷 주소(IP)를 씁니다. 공유기에서 DDNS 주소(예: myhome.iptime.org)를 만들어 적어 두면 IP가 바뀌어도 이어집니다." Style="{StaticResource Muted}" Margin="0,4,0,0" TextWrapping="Wrap"/>
+              <TextBlock x:Name="PhoneRemoteExternalText" Style="{StaticResource Muted}" Margin="0,8,0,0" TextWrapping="Wrap" Visibility="Collapsed"/>
+              <TextBlock x:Name="PhoneRemoteWakeText" Style="{StaticResource Muted}" Margin="0,8,0,0" TextWrapping="Wrap" Visibility="Collapsed"/>
+              <Button x:Name="PhoneRemoteWakeButton" HorizontalContentAlignment="Stretch" Style="{StaticResource AccentButton}" Margin="0,8,0,0" Visibility="Collapsed"><TextBlock Text="랜카드 깨우기 허용 (관리자 승인 1회)" TextWrapping="Wrap" TextAlignment="Center"/></Button>
             </StackPanel>
             <TextBlock x:Name="PhoneRemoteStatusText" Style="{StaticResource Muted}" Margin="0,8,0,0" TextWrapping="Wrap"/>
             <Button x:Name="PhoneRemoteFirewallButton" HorizontalContentAlignment="Stretch" Style="{StaticResource AccentButton}" Margin="0,10,0,0" Visibility="Collapsed"><TextBlock x:Name="PhoneRemoteFirewallText" Text="방화벽 허용 (관리자 승인 1회)" TextWrapping="Wrap" TextAlignment="Center"/></Button>

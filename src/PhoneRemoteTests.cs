@@ -24,8 +24,14 @@ namespace CodexUsageMeter
             report("PASS phone remote QR: byte mode, level M, versions 1/4/6 with forced masks match the Nayuki reference module for module; quiet-zone bitmap matches the matrix; longest pairing link and the app install link fit");
             VerifyServer();
             report("PASS phone remote server: secret path only, GET status with id/name/version (UTF-8), POST-only actions, remote header required everywhere, old web page paths gone, one action per request, 404/403/405/413 rejections, whole-request deadline for slow senders");
+            VerifySignedApi();
+            report("PASS phone remote signed API: docs test vector, status with api/mac/outside address, wake only when signed, wrong id/signature/path/token or missing headers 404, clock beyond 300 s 409 with the PC time, replayed nonce 409, unsigned secret path refused from internet addresses");
+            VerifyRouter();
+            report("PASS phone remote router: SSDP location parsed, WAN IP service found in the description, TCP and UDP-to-9 forwarding on the first port no other PC holds, own forwarding reused, carrier NAT address reported, close removes only this PC's forwarding");
+            VerifyKeepAwake();
+            report("PASS phone remote keep awake: released on input after the wake or after the plan's sleep timeout without input, never by timeout when the plan never sleeps, across tick wrap-around");
             VerifyLifecycle();
-            report("PASS phone remote lifecycle: off by default, switch on with a stable PC id and pairing link, name edits reach the status, new secret on the same port keeps the id, blocked firewall explained with the allow button, public network with a Settings shortcut and an allow button that also makes the pairing connection private, allow refreshes, switch off frees the port, switch on again and close, all while a child process started without shell execute is running");
+            report("PASS phone remote lifecycle: off by default, switch on with a stable PC id and pairing link, name edits reach the status, MAC in the status and a disabled wake offered with its allow button, outside use opens the router and publishes its address or a typed DDNS name (invalid ones refused) and closes it when switched off, new secret on the same port keeps the id, blocked firewall explained with the allow button, public network with a Settings shortcut and an allow button that also makes the pairing connection private, allow refreshes, switch off frees the port, switch on again and close, all while a child process started without shell execute is running");
             VerifyFirewall();
             report("PASS phone remote firewall: rule limited to this program, TCP port and private networks; program-less any-port (Store/service) rules ignored; port lists/ranges matched; policy readable without elevation");
             VerifySettings(evidenceDirectory);
@@ -88,7 +94,7 @@ namespace CodexUsageMeter
                     }
                     Require(closed && waited.ElapsedMilliseconds < 1500, "a trickling request kept its connection past the whole-request deadline: " + waited.ElapsedMilliseconds + " ms");
                 }
-                server.SetStatus("Ab_9-xYz012", "데스크톱 \"메인\"", "1.9.31");
+                server.SetStatus("Ab_9-xYz012", "데스크톱 \"메인\"", "1.9.31", "", null, 0);
                 Response status = Send(port, "GET " + prefix + "status HTTP/1.1", "X-Codex-Remote: 1");
                 Dictionary<string, object> body = status.Status == 200 ? new System.Web.Script.Serialization.JavaScriptSerializer().Deserialize<Dictionary<string, object>>(status.Text) : null;
                 Require(body != null && status.Head.Contains("application/json; charset=utf-8") && (string)body["status"] == "ok" && (string)body["id"] == "Ab_9-xYz012" &&
@@ -106,6 +112,7 @@ namespace CodexUsageMeter
                 Require(Send(port, "POST " + prefix + "screen-off HTTP/1.1").Status == 403, "an action ran without the remote header");
                 Require(Send(port, "POST " + prefix + "sleep HTTP/1.1", "X-Codex-Remote: 1", "Content-Length: 5").Status == 413, "an action with a body was accepted");
                 Require(Send(port, "POST " + prefix + "reboot HTTP/1.1", "X-Codex-Remote: 1").Status == 404, "an unknown action was accepted");
+                Require(Send(port, "POST " + prefix + "wake HTTP/1.1", "X-Codex-Remote: 1").Status == 404, "wake ran through the unsigned secret path");
                 Require(Send(port, "GET " + prefix + "status HTTP/1.1", "X-Big: " + new string('a', 9000)).Status == 400, "an oversized header was accepted");
                 lock (actions) Require(actions.Count == 0, "a rejected request ran an action");
 
@@ -117,6 +124,186 @@ namespace CodexUsageMeter
             Require(PhoneRemoteServer.NewId().Length == 11 && PhoneRemoteServer.NewId() != PhoneRemoteServer.NewId(), "PC ids are not random 64-bit values");
             Require(PhoneRemoteServer.PairLink("Ab_9-xYz012", IPAddress.Parse("192.168.0.107"), 43130, Token) ==
                 "codexmeter://pair?v=1&id=Ab_9-xYz012&host=192.168.0.107&port=43130&token=" + Token, "the pairing link differs from docs/PHONE_APP.md");
+        }
+
+        private static string[] Signed(string method, string path, long time, string nonce, string token)
+        {
+            string seconds = time.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            return new[] { "X-Codex-Remote: 1", "X-Codex-Time: " + seconds, "X-Codex-Nonce: " + nonce, "X-Codex-Signature: " + PhoneRemoteServer.Sign(token, method, path, seconds, nonce) };
+        }
+
+        private static void VerifySignedApi()
+        {
+            // Computed independently with Python hmac/hashlib; the same vector is in docs/PHONE_APP.md for the app.
+            Require(PhoneRemoteServer.Sign(Token, "POST", "/s/Ab_9-xYz012/sleep", "1760000000", "q1w2e3r4t5y6u7i8") == "HxqTnkblh2EyT5-f7FBMvGsXUrWkx5iuMasd3h3PO3g",
+                "the signature differs from the documented test vector");
+            Require(PhoneRemoteServer.IsLocal(IPAddress.Loopback) && PhoneRemoteServer.IsLocal(IPAddress.Parse("192.168.0.5")) && PhoneRemoteServer.IsLocal(IPAddress.Parse("::ffff:10.1.2.3")) &&
+                !PhoneRemoteServer.IsLocal(IPAddress.Parse("211.193.50.43")) && !PhoneRemoteServer.IsLocal(IPAddress.Parse("100.64.0.1")) && !PhoneRemoteServer.IsLocal(IPAddress.Parse("172.32.0.1")),
+                "home-network addresses are not told apart from internet addresses");
+            List<string> actions = new List<string>();
+            using (PhoneRemoteServer server = new PhoneRemoteServer(IPAddress.Loopback, 0, Token, action => { lock (actions) actions.Add(action); }))
+            {
+                const long now = 1760000000;
+                server.Clock = () => now;
+                int port = server.Port;
+                const string id = "Ab_9-xYz012", root = "/s/" + id + "/";
+                Require(Send(port, "GET " + root + "status HTTP/1.1", Signed("GET", root + "status", now, "statusbeforeid000", Token)).Status == 404, "the signed path answered before the PC id was set");
+                server.SetStatus(id, "데스크톱", "1.9.31", "10:FF:E0:CE:8F:0E", "myhome.iptime.org", 43132);
+                Response status = Send(port, "GET " + root + "status HTTP/1.1", Signed("GET", root + "status", now, "statusnonce00001", Token));
+                Dictionary<string, object> body = status.Status == 200 ? new System.Web.Script.Serialization.JavaScriptSerializer().Deserialize<Dictionary<string, object>>(status.Text) : null;
+                Require(body != null && (string)body["id"] == id && (int)body["api"] == 2 && (string)body["mac"] == "10:FF:E0:CE:8F:0E" && (string)body["publicHost"] == "myhome.iptime.org" &&
+                    (int)body["publicPort"] == 43132 && (int)body["wakePort"] == 43132, "the signed status lacks the wake and outside fields: " + status.Text);
+                Require(Send(port, "GET " + root + "status?x=1 HTTP/1.1", Signed("GET", root + "status", now, "statusnonce00002", Token)).Status == 200, "a query string broke the signed path");
+                server.SetStatus(id, "데스크톱", "1.9.31", "", null, 43132);
+                body = new System.Web.Script.Serialization.JavaScriptSerializer().Deserialize<Dictionary<string, object>>(Send(port, "GET /r/" + Token + "/status HTTP/1.1", "X-Codex-Remote: 1").Text);
+                Require((string)body["publicHost"] == "" && (int)body["publicPort"] == 0 && (int)body["wakePort"] == 0 && (int)body["api"] == 2, "outside fields were not empty while outside use is off");
+
+                string[] good = Signed("POST", root + "sleep", now, "sleepnonce000001", Token);
+                Require(Send(port, "POST /s/Xx_9-xYz012/sleep HTTP/1.1", Signed("POST", "/s/Xx_9-xYz012/sleep", now, "wrongidnonce0001", Token)).Status == 404, "a wrong PC id was accepted");
+                Require(Send(port, "POST " + root + "sleep HTTP/1.1", Signed("POST", root + "sleep", now, "othertokennonce1", "ZZZZEfGhIjKlMnOpQrStUv")).Status == 404, "a signature with another secret was accepted");
+                Require(Send(port, "POST " + root + "screen-off HTTP/1.1", good).Status == 404, "a signature for another action was accepted");
+                Require(Send(port, "POST " + root + "sleep HTTP/1.1", good[0], good[1], good[2]).Status == 404, "a request without a signature was accepted");
+                Require(Send(port, "POST " + root + "sleep HTTP/1.1", Signed("POST", root + "sleep", now, "short", Token)).Status == 404, "a short nonce was accepted");
+                Require(Send(port, "POST " + root + "sleep HTTP/1.1", good[1], good[2], good[3]).Status == 403, "a signed request without the remote header was accepted");
+                Require(Send(port, "GET " + root + "sleep HTTP/1.1", good).Status == 405, "GET ran a signed action");
+                Response clock = Send(port, "POST " + root + "sleep HTTP/1.1", Signed("POST", root + "sleep", now - 301, "clocknonce000001", Token));
+                Require(clock.Status == 409 && clock.Text == "{\"status\":\"clock\",\"time\":1760000000}", "a request from a clock 301 s behind was not refused with the PC time: " + clock.Status + " " + clock.Text);
+                lock (actions) Require(actions.Count == 0, "a rejected signed request ran an action");
+                Require(Send(port, "POST " + root + "sleep HTTP/1.1", good).Status == 200, "a signed sleep was not accepted");
+                Response replay = Send(port, "POST " + root + "sleep HTTP/1.1", good);
+                Require(replay.Status == 409 && replay.Text == "{\"status\":\"replay\"}", "a replayed request was not refused: " + replay.Status);
+                Require(Send(port, "POST " + root + "wake HTTP/1.1", Signed("POST", root + "wake", now + 300, "wakenonce0000001", Token)).Status == 200, "a signed wake 300 s ahead was not accepted");
+                server.Token = "NewNewNewNewNewNewNewNe";
+                Require(Send(port, "POST " + root + "sleep HTTP/1.1", Signed("POST", root + "sleep", now, "afterrenewnonce1", Token)).Status == 404, "the old secret still signed after renewal");
+                lock (actions) Require(actions.Count == 2 && actions[0] == "sleep" && actions[1] == "wake", "signed requests did not run exactly their actions: " + String.Join(",", actions));
+            }
+        }
+
+        private static void VerifyRouter()
+        {
+            Require(PhoneRemoteRouter.Location("HTTP/1.1 200 OK\r\nCACHE-CONTROL: max-age=120\r\nLocation: http://192.168.0.1:61410/rootDesc.xml\r\nST: x\r\n\r\n") == "http://192.168.0.1:61410/rootDesc.xml" &&
+                PhoneRemoteRouter.Location("HTTP/1.1 200 OK\r\nST: x\r\n\r\n") == null && PhoneRemoteRouter.Location("HTTP/1.1 200 OK\r\nLOCATION: file:///etc/x\r\n\r\n") == null,
+                "SSDP locations are not read as absolute HTTP URLs only");
+            Require(PhoneRemoteRouter.IsPrivateOrShared(IPAddress.Parse("100.72.1.1")) && PhoneRemoteRouter.IsPrivateOrShared(IPAddress.Parse("192.168.1.2")) &&
+                !PhoneRemoteRouter.IsPrivateOrShared(IPAddress.Parse("211.193.50.43")), "carrier NAT addresses are not recognised");
+            Dictionary<string, string[]> mappings = new Dictionary<string, string[]>();
+            mappings["TCP:43130"] = new[] { "192.168.0.50", "43130", "CodexUsageMeter OtherPc0001" };
+            string external = "203.0.113.7", requester = null;
+            TcpListener listener = new TcpListener(IPAddress.Loopback, 0);
+            listener.Start();
+            int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            const string service = "urn:schemas-upnp-org:service:WANIPConnection:1";
+            string description = "<?xml version=\"1.0\"?><root xmlns=\"urn:schemas-upnp-org:device-1-0\"><device><deviceType>urn:schemas-upnp-org:device:InternetGatewayDevice:1</deviceType><serviceList>" +
+                "<service><serviceType>urn:schemas-upnp-org:service:Layer3Forwarding:1</serviceType><controlURL>/ctl/L3F</controlURL></service></serviceList><deviceList><device><deviceList><device><serviceList>" +
+                "<service><serviceType>urn:schemas-upnp-org:service:WANCommonInterfaceConfig:1</serviceType><controlURL>/ctl/CmnIfCfg</controlURL></service>" +
+                "<service><serviceType>" + service + "</serviceType><controlURL>/ctl/IPConn</controlURL></service></serviceList></device></deviceList></device></deviceList></device></root>";
+            System.Threading.Thread thread = new System.Threading.Thread(() =>
+            {
+                while (true)
+                {
+                    TcpClient client;
+                    try { client = listener.AcceptTcpClient(); } catch (SocketException) { return; }
+                    using (client)
+                    {
+                        NetworkStream stream = client.GetStream();
+                        StreamReader reader = new StreamReader(stream, Encoding.UTF8);
+                        string first = reader.ReadLine(), line, action = null;
+                        int length = 0;
+                        while (!String.IsNullOrEmpty(line = reader.ReadLine()))
+                        {
+                            if (line.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase)) length = Int32.Parse(line.Substring(15).Trim());
+                            if (line.StartsWith("SOAPAction:", StringComparison.OrdinalIgnoreCase)) action = line.Substring(line.IndexOf('#') + 1).Trim('"', ' ');
+                        }
+                        char[] chars = new char[length];
+                        int got = 0;
+                        while (got < length) { int read = reader.Read(chars, got, length - got); if (read <= 0) break; got += read; }
+                        int code = 200, error = 714;
+                        string reply;
+                        if (first.StartsWith("GET /desc.xml")) reply = description;
+                        else
+                        {
+                            System.Xml.XmlDocument request = new System.Xml.XmlDocument();
+                            request.LoadXml(new string(chars, 0, got));
+                            Func<string, string> arg = name => request.GetElementsByTagName(name).Count > 0 ? request.GetElementsByTagName(name)[0].InnerText : null;
+                            string key = arg("NewProtocol") + ":" + arg("NewExternalPort"), inner = "";
+                            lock (mappings)
+                            {
+                                if (action == "GetExternalIPAddress") inner = "<NewExternalIPAddress>" + external + "</NewExternalIPAddress>";
+                                // Strict like the IGD spec for another client (718), and like routers that also refuse an identical repeat.
+                                else if (action == "AddPortMapping" && mappings.ContainsKey(key)) { code = 500; error = 718; }
+                                else if (action == "AddPortMapping") mappings[key] = new[] { arg("NewInternalClient"), arg("NewInternalPort"), arg("NewPortMappingDescription") };
+                                else if ((action == "GetSpecificPortMappingEntry" || action == "DeletePortMapping") && !mappings.ContainsKey(key)) code = 500;
+                                else if (action == "GetSpecificPortMappingEntry")
+                                    inner = "<NewInternalPort>" + mappings[key][1] + "</NewInternalPort><NewInternalClient>" + mappings[key][0] + "</NewInternalClient><NewEnabled>1</NewEnabled><NewPortMappingDescription>" +
+                                        mappings[key][2] + "</NewPortMappingDescription><NewLeaseDuration>0</NewLeaseDuration>";
+                                // Secure mode: only the forwarding's own client may delete it.
+                                else if (action == "DeletePortMapping" && requester != null && mappings[key][0] != requester) { code = 500; error = 606; }
+                                else if (action == "DeletePortMapping") mappings.Remove(key);
+                            }
+                            reply = code == 500
+                                ? "<?xml version=\"1.0\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body><s:Fault><faultcode>s:Client</faultcode><faultstring>UPnPError</faultstring><detail><UPnPError xmlns=\"urn:schemas-upnp-org:control-1-0\"><errorCode>" + error + "</errorCode><errorDescription>UPnP error</errorDescription></UPnPError></detail></s:Fault></s:Body></s:Envelope>"
+                                : "<?xml version=\"1.0\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body><u:" + action + "Response xmlns:u=\"" + service + "\">" + inner + "</u:" + action + "Response></s:Body></s:Envelope>";
+                        }
+                        byte[] bytes = Encoding.UTF8.GetBytes(reply);
+                        byte[] head = Encoding.ASCII.GetBytes("HTTP/1.1 " + code + " X\r\nContent-Type: text/xml\r\nContent-Length: " + bytes.Length + "\r\nConnection: close\r\n\r\n");
+                        stream.Write(head, 0, head.Length); stream.Write(bytes, 0, bytes.Length);
+                    }
+                }
+            }) { IsBackground = true };
+            thread.Start();
+            try
+            {
+                string location = "http://127.0.0.1:" + port + "/desc.xml";
+                PhoneRemoteRouter router = PhoneRemoteRouter.FromDescription(location, description);
+                Require(router != null && router.ControlUrl == "http://127.0.0.1:" + port + "/ctl/IPConn" && router.ServiceType == service, "the WAN IP service was not found in the description");
+                IPAddress pc = IPAddress.Parse("192.168.0.107");
+                PhoneRemoteRouter.Opening opening = router.Forward(pc, 43130, "Ab_9-xYz012");
+                Func<string, string> mapping = key => { lock (mappings) return mappings.ContainsKey(key) ? String.Join("|", mappings[key]) : null; };
+                Require(opening.Error == null && opening.Address == external && opening.Port == 43132 &&
+                    mapping("TCP:43132") == "192.168.0.107|43130|CodexUsageMeter Ab_9-xYz012" && mapping("UDP:43132") == "192.168.0.107|9|CodexUsageMeter Ab_9-xYz012" &&
+                    mapping("TCP:43130") == "192.168.0.50|43130|CodexUsageMeter OtherPc0001", "the forwarding did not skip the port another PC holds: " + opening.Error + " " + opening.Port);
+                opening = router.Forward(pc, 43130, "Ab_9-xYz012");
+                Require(opening.Error == null && opening.Port == 43132, "renewing an unchanged forwarding failed on a router refusing repeats: " + opening.Error);
+                opening = router.Forward(IPAddress.Parse("192.168.0.108"), 43130, "Ab_9-xYz012");
+                Require(opening.Error == null && opening.Port == 43132 && mapping("TCP:43132") == "192.168.0.108|43130|CodexUsageMeter Ab_9-xYz012" &&
+                    mapping("UDP:43132") == "192.168.0.108|9|CodexUsageMeter Ab_9-xYz012", "this PC's own forwarding was not moved after an address change: " + opening.Error);
+                // A secure-mode router refuses (606) to let the new address remove the forwarding of the old one.
+                requester = "192.168.0.107";
+                opening = router.Forward(pc, 43130, "Ab_9-xYz012");
+                Require(opening.Error == null && opening.Port == 43134 && mapping("TCP:43134") == "192.168.0.107|43130|CodexUsageMeter Ab_9-xYz012" &&
+                    mapping("TCP:43132") == "192.168.0.108|43130|CodexUsageMeter Ab_9-xYz012", "a refused move did not continue on the next port pair: " + opening.Error + " " + opening.Port);
+                external = "100.72.10.20";
+                opening = router.Forward(pc, 43130, "Ab_9-xYz012");
+                Require(opening.Address == null && opening.Error != null && opening.Error.Contains("100.72.10.20"), "a carrier NAT address was offered as the outside address");
+                router.Close("Ab_9-xYz012");
+                Require(mapping("TCP:43134") == null && mapping("UDP:43134") == null && mapping("TCP:43132") != null && mapping("TCP:43130") != null,
+                    "closing did not remove this PC's own forwarding past a refused one, or touched another PC's");
+                requester = null;
+                Require(PhoneRemoteRouter.Close(router, "Ab_9-xYz012"), "closing through the opened router did not report success");
+                Require(mapping("TCP:43132") == null && mapping("UDP:43132") == null && mapping("TCP:43130") != null, "closing did not remove exactly this PC's forwarding");
+                router.Close("Ab_9-xYz012");
+            }
+            finally { listener.Stop(); }
+            TcpListener closedPort = new TcpListener(IPAddress.Loopback, 0);
+            closedPort.Start(); int nobody = ((IPEndPoint)closedPort.LocalEndpoint).Port; closedPort.Stop();
+            Require(PhoneRemoteRouter.Close(null, "Ab_9-xYz012") && PhoneRemoteRouter.Close(new PhoneRemoteRouter("http://127.0.0.1:" + nobody + "/ctl/IPConn", service), "Ab_9-xYz012"),
+                "closing without an opened router, or with UPnP switched off (connection refused), was not treated as nothing left to close");
+        }
+
+        private static void VerifyKeepAwake()
+        {
+            Require(!PhoneRemoteKeepAwake.Release(1000, 900, 5000, 600) && PhoneRemoteKeepAwake.Release(1000, 1500, 2000, 600) &&
+                PhoneRemoteKeepAwake.Release(1000, 1000, 601000, 600) && !PhoneRemoteKeepAwake.Release(1000, 1000, 600999, 600) &&
+                !PhoneRemoteKeepAwake.Release(1000, 1000, 2000000000, 0) && PhoneRemoteKeepAwake.Release(0xFFFFF000, 0x10, 0x20, 600) &&
+                !PhoneRemoteKeepAwake.Release(0xFFFFF000, 0xFFFFE000, 0x10, 600) && PhoneRemoteKeepAwake.Release(0xFFFFF000, 0xFFFFE000, 0x00093000, 600),
+                "the keep-awake release decision is wrong");
+        }
+
+        private static bool WaitFor(Window window, Func<bool> condition)
+        {
+            Stopwatch waited = Stopwatch.StartNew();
+            while (!condition() && waited.ElapsedMilliseconds < 5000) DoEvents(window);
+            return condition();
         }
 
         private static void VerifyLifecycle()
@@ -141,6 +328,22 @@ namespace CodexUsageMeter
             IPAddress madePrivate = IPAddress.None, settingsFor = IPAddress.None;
             store.AllowFirewall = (checkedPort, makePrivate) => { allowRequests++; madePrivate = makePrivate; firewall = PhoneRemoteFirewall.State.Allowed; return true; };
             store.OpenNetworkSettings = address => settingsFor = address;
+            List<string> routerCalls = new List<string>();
+            bool openFails = false, closeWorks = true;
+            PhoneRemoteRouter homeRouter = new PhoneRemoteRouter("http://192.168.0.1:61410/ctl/IPConn", "urn:schemas-upnp-org:service:WANIPConnection:1");
+            store.OpenRouter = (address, internalPort, pcId) =>
+            {
+                lock (routerCalls) routerCalls.Add("open " + address + " " + internalPort + " " + pcId);
+                return openFails ? new PhoneRemoteRouter.Opening { Error = "router busy", Router = homeRouter } : new PhoneRemoteRouter.Opening { Address = "203.0.113.7", Port = 43132, Router = homeRouter };
+            };
+            // Closing goes to the router that was opened, never to a new search.
+            store.CloseRouter = (router, pcId) => { lock (routerCalls) routerCalls.Add("close " + (router == homeRouter ? "127.0.0.1" : "other") + " " + pcId); return closeWorks; };
+            Func<int> closeCalls = () => { lock (routerCalls) return routerCalls.FindAll(call => call.StartsWith("close ")).Count; };
+            PhoneRemoteWake.Card card = new PhoneRemoteWake.Card { Mac = "10:FF:E0:CE:8F:0E", Name = "Test NIC", Alias = "이더넷", Wired = true };
+            int wakeRequests = 0;
+            store.FindCard = address => card;
+            store.AllowWake = asked => { wakeRequests++; card = new PhoneRemoteWake.Card { Mac = asked.Mac, Name = asked.Name, Alias = asked.Alias, Wired = true, WakeEnabled = true }; return true; };
+            Func<string> lastRouterCall = () => { lock (routerCalls) return routerCalls.Count == 0 ? "" : routerCalls[routerCalls.Count - 1]; };
             Window window = DashboardController.LoadWindow();
             CheckBox toggle = (CheckBox)window.FindName("PhoneRemoteCheckBox");
             TextBox name = (TextBox)window.FindName("PhoneRemoteNameText");
@@ -173,6 +376,57 @@ namespace CodexUsageMeter
                     name.Text = "";
                     PressEnter(name);
                     Require(name.Text == Environment.MachineName && (string)status(token())["name"] == Environment.MachineName, "an empty name did not fall back to the computer name");
+
+                    CheckBox external = (CheckBox)window.FindName("PhoneRemoteExternalCheckBox");
+                    TextBox publicHost = (TextBox)window.FindName("PhoneRemotePublicHostText");
+                    Button wakeButton = (Button)window.FindName("PhoneRemoteWakeButton");
+                    TextBlock wakeText = (TextBlock)window.FindName("PhoneRemoteWakeText"), externalText = (TextBlock)window.FindName("PhoneRemoteExternalText");
+                    Require(external.IsChecked != true && WaitFor(window, () => (string)status(token())["mac"] == "10:FF:E0:CE:8F:0E") && (string)status(token())["publicHost"] == "" &&
+                        lastRouterCall() == "" && wakeButton.Visibility == Visibility.Visible && wakeText.Text.Contains("관리자"),
+                        "with outside use off the status lacked the MAC, the router was touched or the disabled wake was not offered");
+                    wakeButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                    Require(WaitFor(window, () => wakeButton.Visibility != Visibility.Visible && wakeText.Text.Contains("준비됨")) && wakeRequests == 1,
+                        "allowing wake did not refresh the wake state");
+                    external.IsChecked = true;
+                    Require(WaitFor(window, () => (string)status(token())["publicHost"] == "203.0.113.7") && values[PhoneRemoteStore.ExternalKey] == "1" &&
+                        lastRouterCall() == "open 127.0.0.1 " + port + " " + id && (int)status(token())["publicPort"] == 43132 && (int)status(token())["wakePort"] == 43132 &&
+                        externalText.Text.Contains("203.0.113.7:43132"), "switching outside use on did not open the router and publish the address: " + lastRouterCall() + " / " + externalText.Text);
+                    publicHost.Text = " MyHome.iptime.org. ";
+                    PressEnter(publicHost);
+                    Require(values[PhoneRemoteStore.PublicHostKey] == "myhome.iptime.org" && publicHost.Text == "myhome.iptime.org" && (string)status(token())["publicHost"] == "myhome.iptime.org" &&
+                        externalText.Text.Contains("myhome.iptime.org:43132"), "the typed outside address did not replace the router address");
+                    publicHost.Text = "bad host!";
+                    PressEnter(publicHost);
+                    Require(values[PhoneRemoteStore.PublicHostKey] == "myhome.iptime.org" && publicHost.Text == "myhome.iptime.org", "an invalid outside address was saved");
+                    publicHost.Text = "";
+                    PressEnter(publicHost);
+                    Require((string)status(token())["publicHost"] == "203.0.113.7", "clearing the outside address did not fall back to the router address");
+                    external.IsChecked = false;
+                    // The router call is recorded off the UI thread before the status and text follow on it.
+                    Require(WaitFor(window, () => lastRouterCall() == "close 127.0.0.1 " + id && (string)status(token())["publicHost"] == "" && externalText.Visibility != Visibility.Visible) &&
+                        (int)status(token())["publicPort"] == 0, "switching outside use off did not close the router forwarding: " + lastRouterCall() + " / " + (string)status(token())["publicHost"]);
+                    external.IsChecked = true;
+                    Require(WaitFor(window, () => (string)status(token())["publicHost"] == "203.0.113.7"), "switching outside use on again did not reopen");
+                    Button resetButton = (Button)window.FindName("PhoneRemoteResetButton");
+                    // A failed renewal (any action that re-applies the section) keeps publishing the last working address.
+                    openFails = true;
+                    int opens = routerCalls.Count;
+                    resetButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                    Require(WaitFor(window, () => externalText.Text.Contains("router busy") && externalText.Text.Contains("203.0.113.7:43132")) && routerCalls.Count > opens &&
+                        (string)status(token())["publicHost"] == "203.0.113.7" && (int)status(token())["publicPort"] == 43132, "a failed renewal withdrew the outside address: " + externalText.Text);
+                    openFails = false;
+                    closeWorks = false;
+                    int closes = closeCalls();
+                    external.IsChecked = false;
+                    Require(WaitFor(window, () => closeCalls() == closes + 1 && (string)status(token())["publicHost"] == ""), "a failed close kept publishing the outside address");
+                    closeWorks = true;
+                    resetButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                    Require(WaitFor(window, () => closeCalls() == closes + 2), "a failed close was not retried when the section re-applied");
+                    resetButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                    for (int i = 0; i < 20; i++) DoEvents(window);
+                    Require(closeCalls() == closes + 2, "a successful close was repeated");
+                    external.IsChecked = true;
+                    Require(WaitFor(window, () => (string)status(token())["publicHost"] == "203.0.113.7"), "outside use did not reopen after the close retry");
                     // Children started without shell execute (codex app-server, updater) inherit inheritable handles.
                     child = Process.Start(new ProcessStartInfo(Assembly.GetExecutingAssembly().Location, "--lifetime-test-child") { UseShellExecute = false, CreateNoWindow = true });
                     string old = token();
@@ -210,6 +464,7 @@ namespace CodexUsageMeter
                     firewall = PhoneRemoteFirewall.State.Allowed;
                     toggle.IsChecked = false;
                     Require(!enabled && link() == "" && CanBind(port) && firewallButton.Visibility != Visibility.Visible, "switching off left the port open while a child process runs");
+                    Require(WaitFor(window, () => lastRouterCall() == "close 127.0.0.1 " + id), "switching the remote off left the router forwarding open");
                     toggle.IsChecked = true;
                     Require(status(token()) != null && values[PhoneRemoteStore.IdKey] == id, "switching on again failed while a child process runs or changed the PC id");
                 }

@@ -8,7 +8,9 @@ boots the AVD without a window or audio, and then, through adb only:
   * holds 화면 끄기 and 절전 against the stubs (and checks a short press sends nothing);
   * covers an unreachable PC, a renewed link (404) fixed by re-scanning, a rename the meter name must
     not overwrite, reordering and deleting, the remembered PC after a restart;
-  * offers an update, refuses an APK whose SHA-256 does not match, then installs the verified one.
+  * offers an update, refuses an APK whose SHA-256 does not match, then installs the verified one;
+  * talks signed v2 requests to a v2 stub and v1 to a legacy one, falls back to the outside address when the
+    home address is gone, shows the clock-skew message, and wakes a "sleeping" PC with the magic packet.
 Screenshots land in <out>/screens. Everything it started (stubs, emulator, adb server) is stopped.
 
   py -3 android/tools/emulator_check.py [--avd codexremote-api37] [--out work/phone-app]
@@ -17,12 +19,15 @@ Needs JAVA_HOME and ANDROID_HOME. Exits non-zero at the first failed step.
 """
 
 import argparse
+import base64
 import functools
+import hmac
 import hashlib
 import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -58,15 +63,63 @@ def log(text):
 # ---- Stub meter ----
 
 class StubMeter:
-    """One PC's meter: the same routes, header, token and status JSON as src/PhoneRemote.cs."""
+    """One PC's meter: the same routes, header, token, signing and status JSON as src/PhoneRemote.cs.
 
-    def __init__(self, pc_id, name, port, token):
+    A legacy meter (v2=False) has only the v1 /r/<token>/ routes and no api/mac/public fields in its status.
+    A v2 meter also serves the signed /s/<pcId>/ routes (docs/PHONE_APP.md), with an outside port that answers like
+    its home port and a UDP wake port that starts the HTTP side `wake_delay` seconds after a valid magic packet.
+    """
+
+    def __init__(self, pc_id, name, port, token, v2=False, mac="", public_port=0, wake_port=0, wake_delay=6):
         self.pc_id, self.name, self.port, self.token = pc_id, name, port, token
-        self.requests = []
+        self.v2, self.mac, self.public_port, self.wake_port, self.wake_delay = v2, mac, public_port, wake_port, wake_delay
+        self.requests = []  # (method, resource) of every request that reached an action or status
+        self.signed_requests = []  # the same for requests that came through /s/
+        self.hits = {}  # server port -> requests that reached it
+        self.nonces = set()
+        self.clock_offset = 0  # seconds this PC's clock is off, to provoke 409 clock
+        self.omit_api = False  # a status answer without "api", as a downgrading impostor or an old meter would give
+        self.hide_public = False  # the short startup gap in which the meter reports no outside address yet
+        self.v1_requests = 0  # requests that came through /r/<token>/
+        self.magic_packets = 0
+        self.bad_packets = 0
         self.served = []  # (time, method, resource, HTTP code) of every answer, for failure reports
-        self.server = None
+        self.servers = {}
+        self.udp = None
+
+    def status_json(self):
+        body = {"status": "ok", "id": self.pc_id, "name": self.name, "version": "1.9.30"}
+        if self.v2:
+            outside = bool(self.public_port) and not self.hide_public
+            body.update({"api": 2, "mac": self.mac, "publicHost": HOST_FROM_EMULATOR if outside else "",
+                         "publicPort": self.public_port if outside else 0, "wakePort": self.wake_port if outside else 0})
+            if self.omit_api:
+                del body["api"]
+        return json.dumps(body, ensure_ascii=False)
+
+    def verify(self, headers, method, path):
+        """None when the signature, time and nonce are accepted, else the (code, JSON) refusal in the order of the spec."""
+        stamp, nonce, signature = (headers.get(h) for h in ("X-Codex-Time", "X-Codex-Nonce", "X-Codex-Signature"))
+        if not stamp or not nonce or not signature:
+            return 404, None
+        expected = base64.urlsafe_b64encode(hmac.new(
+            self.token.encode("utf-8"), f"{method}\n{path}\n{stamp}\n{nonce}".encode("utf-8"), hashlib.sha256).digest()).rstrip(b"=").decode()
+        if not (16 <= len(nonce) <= 64 and re.fullmatch(r"[A-Za-z0-9_-]+", nonce)) or not hmac.compare_digest(expected, signature):
+            return 404, None
+        now = int(time.time()) + self.clock_offset
+        if not stamp.isdigit() or abs(now - int(stamp)) > 300:
+            return 409, {"status": "clock", "time": now}
+        if nonce in self.nonces:
+            return 409, {"status": "replay"}
+        self.nonces.add(nonce)
+        return None
 
     def start(self):
+        self.start_http()
+        if self.wake_port and not self.udp:
+            self.start_udp()
+
+    def start_http(self):
         meter = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -77,11 +130,14 @@ class StubMeter:
                 self.route("POST")
 
             def route(self, method):
-                parts = self.path.split("?")[0].split("/")
-                if len(parts) != 4 or parts[0] or parts[1] != "r" or parts[2] != meter.token:
+                path = self.path.split("?")[0]
+                parts = path.split("/")
+                signed = len(parts) == 4 and not parts[0] and parts[1] == "s"
+                if len(parts) != 4 or parts[0] or parts[1] not in ("r", "s") or (parts[1] == "s" and not meter.v2) \
+                        or parts[2] != (meter.pc_id if signed else meter.token):
                     return self.reply(404, "text/plain", b"not found")
                 resource = parts[3]
-                if resource not in ("status", "screen-off", "sleep"):
+                if resource not in ("status", "screen-off", "sleep") + (("wake",) if signed else ()):
                     return self.reply(404, "text/plain", b"not found")
                 if method != ("GET" if resource == "status" else "POST"):
                     return self.reply(405, "text/plain", b"method not allowed")
@@ -89,10 +145,21 @@ class StubMeter:
                     return self.reply(413, "text/plain", b"no body")
                 if self.headers.get("X-Codex-Remote") != "1":
                     return self.reply(403, "text/plain", b"forbidden")
+                if signed:
+                    refusal = meter.verify(self.headers, method, path)
+                    if refusal:
+                        code, body = refusal
+                        if body is None:
+                            return self.reply(404, "text/plain", b"not found")
+                        return self.reply(code, "application/json", json.dumps(body).encode("utf-8"))
+                    meter.signed_requests.append((method, resource))
+                else:
+                    meter.v1_requests += 1
                 meter.requests.append((method, resource))
+                port = self.server.server_address[1]
+                meter.hits[port] = meter.hits.get(port, 0) + 1
                 if resource == "status":
-                    body = json.dumps({"status": "ok", "id": meter.pc_id, "name": meter.name, "version": "1.9.30"}, ensure_ascii=False)
-                    return self.reply(200, "application/json; charset=utf-8", body.encode("utf-8"))
+                    return self.reply(200, "application/json; charset=utf-8", meter.status_json().encode("utf-8"))
                 self.reply(200, "application/json", b'{"status":"ok"}')
 
             def reply(self, code, kind, body):
@@ -106,16 +173,51 @@ class StubMeter:
             def log_message(self, *args):
                 pass
 
-        self.server = ThreadingHTTPServer(("127.0.0.1", self.port), Handler)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
-        log(f"stub meter {self.name} on 127.0.0.1:{self.port}")
+        for port in (self.port, self.public_port):
+            if port and port not in self.servers:
+                server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+                threading.Thread(target=server.serve_forever, daemon=True).start()
+                self.servers[port] = server
+                log(f"stub meter {self.name} on 127.0.0.1:{port}")
 
-    def stop(self):
-        if self.server:
-            self.server.shutdown()
-            self.server.server_close()
-            self.server = None
-            log(f"stub meter {self.name} stopped")
+    def start_udp(self):
+        self.udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.udp.bind(("127.0.0.1", self.wake_port))
+        threading.Thread(target=self.listen_udp, args=(self.udp,), daemon=True).start()
+
+    def listen_udp(self, udp):
+        """A magic packet for this PC's MAC wakes it: the HTTP side comes up after wake_delay seconds."""
+        mac = bytes(int(part, 16) for part in self.mac.split(":"))
+        while True:
+            try:
+                data, _ = udp.recvfrom(2048)
+            except OSError:
+                return
+            if data != b"\xff" * 6 + mac * 16:
+                self.bad_packets += 1
+                continue
+            self.magic_packets += 1
+            log(f"stub meter {self.name}: magic packet #{self.magic_packets}")
+            if self.magic_packets == 1:
+                threading.Timer(self.wake_delay, self.start_http).start()
+
+    def stop_lan(self):
+        """Only the home port goes away, as when the phone is outside; the outside port keeps answering."""
+        self.stop_port(self.port)
+
+    def stop_port(self, port):
+        server = self.servers.pop(port, None)
+        if server:
+            server.shutdown()
+            server.server_close()
+            log(f"stub meter {self.name} stopped on {port}")
+
+    def stop(self, udp=True):
+        for port in list(self.servers):
+            self.stop_port(port)
+        if udp and self.udp:
+            self.udp.close()
+            self.udp = None
 
     def link(self):
         return f"codexmeter://pair?v=1&id={self.pc_id}&host={HOST_FROM_EMULATOR}&port={self.port}&token={self.token}"
@@ -172,7 +274,7 @@ def build(out):
     copy = Path(tempfile.mkdtemp(prefix="remote-next-"))
     try:
         shutil.copytree(ANDROID, copy / "android", ignore=shutil.ignore_patterns("build", ".gradle", ".kotlin", "local.properties"))
-        (copy / "android/version.properties").write_text(f"versionCode={code + 1}\nversionName=1.1.0\n")
+        (copy / "android/version.properties").write_text(f"versionCode={code + 1}\nversionName=1.1.1\n")
         gradle(copy / "android", ":app:assembleDebug", url)
         v2 = apks / "remote-next.apk"
         shutil.copy2(copy / "android/app/build/outputs/apk/debug/CodexMeterRemote-debug.apk", v2)
@@ -370,7 +472,8 @@ def run(out, avd, skip_build):
     server = UpdateServer(updates)
     server.publish(code, name, hashlib.sha256(v1.read_bytes()).hexdigest())
 
-    desktop = StubMeter("deskTop0001", "데스크톱", 43131, "tokenDesktop0000000001")
+    # The desktop is a v2 meter (signed requests); the laptop stays a legacy meter that only speaks v1.
+    desktop = StubMeter("deskTop0001", "데스크톱", 43131, "tokenDesktop0000000001", v2=True)
     laptop = StubMeter("lapTop00001", "노트북", 43132, "tokenLaptop00000000001")
     meters = [desktop, laptop]
     adb_was_running = os.name == "nt" and b"adb.exe" in subprocess.run(
@@ -424,6 +527,8 @@ def run(out, avd, skip_build):
         hold(off, 2.0, out, "C-holding", shot_after=0.3)
         find("데스크톱 화면을 껐습니다.")
         expect(desktop.count("POST", "screen-off") == 1, "holding 화면 끄기 past 0.6 s sent POST /screen-off once")
+        expect(("POST", "screen-off") in desktop.signed_requests and ("GET", "status") in desktop.signed_requests,
+               "the v2 desktop was asked through signed /s/<pcId>/ requests (valid HMAC, time and nonce) once its status said api 2")
         screenshot(out, "C-done")
 
         # A short press drains the gauge and sends nothing.
@@ -439,6 +544,7 @@ def run(out, avd, skip_build):
         hold(find(desc="절전", exact=True), 2.0)
         find("노트북이 절전에 들어갑니다.")
         expect(laptop.count("POST", "sleep") == 1 and desktop.count("POST", "sleep") == 0, "절전 went to the selected PC only")
+        expect(not laptop.signed_requests, "the legacy laptop (status without api) was only asked with v1 requests")
 
         # D · the laptop goes away (asleep)
         laptop.stop()
@@ -513,11 +619,11 @@ def run(out, avd, skip_build):
         expect([t for t in texts() if t in ("Study", "데스크톱", "PC")] == ["Study", "데스크톱"], "삭제 removed the third PC and kept the others")
 
         # F · an update is offered; first a download whose hash does not match must never reach the installer.
-        server.publish(code + 1, "1.1.0", "0" * 64)
+        server.publish(code + 1, "1.1.1", "0" * 64)
         tap(find("업데이트 확인"))
-        find("새 버전 1.1.0이 나왔습니다", timeout=20)
+        find("새 버전 1.1.1이 나왔습니다", timeout=20)
         shell("input keyevent KEYCODE_BACK")
-        find("새 버전 1.1.0이 나왔습니다.")
+        find("새 버전 1.1.1이 나왔습니다.")
         tap(tab("데스크톱"))
         time.sleep(1)
         screenshot(out, "F-update")
@@ -527,7 +633,7 @@ def run(out, avd, skip_build):
         expect(PACKAGE in shell("dumpsys window | grep mCurrentFocus"), "a mismatched SHA-256 left the app in front; no installer was opened")
         screenshot(out, "F-update-rejected")
 
-        server.publish(code + 1, "1.1.0", v2_hash)
+        server.publish(code + 1, "1.1.1", v2_hash)
         shell(f"appops set {PACKAGE} REQUEST_INSTALL_PACKAGES allow")
         tap(find("다시 시도", exact=True))
         confirm = find(rid="android:id/button1", timeout=60)
@@ -553,6 +659,66 @@ def run(out, avd, skip_build):
         shell(f"am start -W -n {PACKAGE}/.MainActivity")
         find("Study")
         expect(tab("Study")["selected"], "the last selected PC (Study) is remembered across restarts")
+        # G · outside the home network and waking a sleeping PC (v2): a PC with a MAC, an outside port and a wake port.
+        # The stub's outside address is the same host (10.0.2.2) on another port, so "outside" means the home port is gone.
+        pc = StubMeter("wakePc00001", "서버", 43133, "tokenWake0000000000001", v2=True,
+                       mac="AA:BB:CC:DD:EE:FF", public_port=43143, wake_port=43144)
+        meters.append(pc)
+        pc.start()
+        deep_link(pc.link())
+        wait_until(lambda: any(t["text"].startswith("서버 ") and "연결됨" in t["text"] for t in tabs()),
+                   "the PC with a MAC is paired and connected", lambda: f"stub answers: {pc.served[-8:]}", timeout=30)
+        wait_until(lambda: ("GET", "status") in pc.signed_requests,
+                   "after the v1 status that said api 2, the app signs its status requests", lambda: f"stub answers: {pc.served[-8:]}")
+
+        # A status answer without "api" must not make the app fall back to v1: that would send the token in clear.
+        legacy_before = pc.v1_requests
+        signed_before = len(pc.signed_requests)
+        pc.omit_api = True
+        wait_until(lambda: len(pc.signed_requests) >= signed_before + 2, "the app kept polling with signed requests",
+                   lambda: f"stub answers: {pc.served[-8:]}", timeout=20)
+        expect(pc.v1_requests == legacy_before and "연결됨" in tab("서버")["text"],
+               "a status without api did not lower the stored api: no /r/<token>/ request was sent")
+        pc.omit_api = False
+
+        # Home port gone: the app falls back to the outside address from the status answer, and acts through it.
+        pc.stop_lan()
+        outside = pc.hits.get(pc.public_port, 0)
+        wait_until(lambda: pc.hits.get(pc.public_port, 0) > outside and "연결됨" in tab("서버")["text"],
+                   "with the home address gone the app reached the PC through publicHost:publicPort", lambda: f"stub answers: {pc.served[-8:]}")
+        hold(find(desc="화면 끄기", exact=True), 2.0)
+        find("서버 화면을 껐습니다.")
+        expect(pc.count("POST", "screen-off") == 1, "화면 끄기 reached the PC through the outside address")
+
+        # The meter's startup gap reports no outside address; through the outside address that must not make the app forget it.
+        # It stays hidden through the wake below, so the magic packet to the wake port also proves the stored values survived.
+        pc.hide_public = True
+        outside = pc.hits.get(pc.public_port, 0)
+        wait_until(lambda: pc.hits.get(pc.public_port, 0) >= outside + 2 and "연결됨" in tab("서버")["text"],
+                   "an empty outside address reported through the outside address did not make the app forget it",
+                   lambda: f"stub answers: {pc.served[-8:]}", timeout=25)
+
+        # A clock more than 300 s off is a clear message, not 연결 안 됨 without a reason.
+        pc.clock_offset = 1000
+        find("시계가 5분 넘게 차이 나서", timeout=20)
+        screenshot(out, "G-clock")
+        pc.clock_offset = 0
+        find("시계가 5분 넘게 차이 나서", gone=True, timeout=20)
+
+        # The PC goes to sleep (nothing answers); its LAN card wakes it on the magic packet sent to the outside wake port.
+        pc.stop(udp=False)
+        find("서버에 연결할 수 없습니다.", timeout=20)
+        expect(count("연결되면 누를 수 있습니다") == 2, "screen off and sleep are disabled for the unreachable PC")
+        wake_button = find(desc="PC 깨우기", exact=True)
+        screenshot(out, "G-wake")
+        hold(wake_button, 2.0, out, "G-waking", shot_after=0.3)
+        find("깨우는 중", timeout=10)
+        wait_until(lambda: pc.magic_packets >= 1, "the magic packet (0xFF x6 + MAC x16) reached the wake port", lambda: f"bad packets: {pc.bad_packets}")
+        expect(pc.bad_packets == 0, "every datagram the PC saw was a well-formed magic packet")
+        screenshot(out, "G-waiting")
+        find("서버가 깨어났습니다.", timeout=90)
+        expect(("POST", "wake") in pc.signed_requests, "once the PC answered, the app sent the signed POST /wake")
+        screenshot(out, "G-woke")
         log("ALL CHECKS PASSED")
     finally:
         for meter in meters:

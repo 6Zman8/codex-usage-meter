@@ -80,6 +80,9 @@ fun HoldButton(
     enabled: Boolean,
     onFire: suspend () -> Boolean,
     modifier: Modifier = Modifier,
+    disabledHint: String = "연결되면 누를 수 있습니다",
+    sendingHint: String = "보내는 중…",
+    doneHint: String = "전송 완료",
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -90,10 +93,10 @@ fun HoldButton(
     val currentOnFire by rememberUpdatedState(onFire)
     val shape = RoundedCornerShape(24.dp)
     val hint = when {
-        phase == Phase.Done -> "전송 완료"
-        !enabled && phase != Phase.Sending -> "연결되면 누를 수 있습니다"
+        phase == Phase.Done -> doneHint
+        !enabled && phase != Phase.Sending -> disabledHint
         phase == Phase.Holding -> "계속 누르세요"
-        phase == Phase.Sending -> "보내는 중…"
+        phase == Phase.Sending -> sendingHint
         else -> "꾹 누르기"
     }
 

@@ -22,7 +22,7 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
 
-enum class Link { Checking, Online, Offline, LinkChanged }
+enum class Link { Checking, Online, Offline, LinkChanged, ClockSkew }
 
 object LinkRules {
     /**
@@ -33,6 +33,8 @@ object LinkRules {
         when (result) {
             is RemoteResult.Ok -> if (result.id.isEmpty() || result.id == pcId) Link.Online else Link.Offline
             is RemoteResult.Refused -> if (result.code == 404) Link.LinkChanged else Link.Offline
+            is RemoteResult.ClockSkew -> Link.ClockSkew
+            RemoteResult.Replay -> Link.Offline
             RemoteResult.Unreachable -> if (fromPoll && shown == Link.Online && !missedBefore) null else Link.Offline
         }
 }
@@ -71,6 +73,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private val _rechecking = MutableStateFlow<Set<String>>(emptySet())
     val rechecking: StateFlow<Set<String>> = _rechecking.asStateFlow()
 
+    /** PCs a wake is running for (the magic packets and the wait for the PC's answer). */
+    private val _waking = MutableStateFlow<Set<String>>(emptySet())
+    val waking: StateFlow<Set<String>> = _waking.asStateFlow()
+
     /** The one-line result under the buttons (and under the add button on the PC list). */
     private val _message = MutableStateFlow<Message?>(null)
     val message: StateFlow<Message?> = _message.asStateFlow()
@@ -83,7 +89,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     val updateDismissed: StateFlow<Boolean> = _updateDismissed.asStateFlow()
 
     /** False while Android 17+ blocks home-network connections because nearby devices access is not allowed. */
-    private val _localNetworkAllowed = MutableStateFlow(true)
+    private val _localNetworkAllowed = MutableStateFlow(true)  // gates only the home address, see Addresses.order
     val localNetworkAllowed: StateFlow<Boolean> = _localNetworkAllowed.asStateFlow()
 
     private var updateJob: Job? = null
@@ -179,8 +185,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private suspend fun check(pc: Pc, fromPoll: Boolean = false) {
-        if (!_localNetworkAllowed.value) return
-        val result = RemoteClient.status(pc)
+        val homeAllowed = _localNetworkAllowed.value
+        if (Addresses.homeBlocked(pc, homeAllowed)) return
+        val result = RemoteClient.status(pc, homeAllowed)
         // A re-scan or removal while the request was out makes its answer stale.
         val current = _pcs.value.firstOrNull { it.id == pc.id } ?: return
         if (current.host != pc.host || current.port != pc.port || current.token != pc.token) return
@@ -192,8 +199,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         missedOnce -= pc.id
         _links.update { it + (pc.id to link) }
         if (link == Link.Online && result is RemoteResult.Ok) {
-            val renamed = PcList.applyMeterName(_pcs.value, pc.id, result.name)
-            if (renamed != _pcs.value) save(renamed)
+            val updated = PcList.applyMeterStatus(_pcs.value, pc.id, result)
+            if (updated != _pcs.value) save(updated)
         }
     }
 
@@ -202,7 +209,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     /** Sends the action and reports the result line; returns true only when the meter accepted it, once it answered or the request failed. */
     suspend fun send(pc: Pc, action: RemoteAction): Boolean =
         viewModelScope.async {
-            val result = RemoteClient.send(pc, action)
+            val result = RemoteClient.send(pc, action, _localNetworkAllowed.value)
             val name = _pcs.value.firstOrNull { it.id == pc.id }?.name ?: pc.name
             when (result) {
                 is RemoteResult.Ok -> {
@@ -224,13 +231,103 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         say("${Korean.iGa(name)} 요청을 받지 않았습니다(HTTP ${result.code}). PC의 미터기를 최신 버전으로 업데이트해 주세요.", Tone.Bad)
                     }
                 }
+                is RemoteResult.ClockSkew -> {
+                    _links.update { it + (pc.id to Link.ClockSkew) }
+                    say(clockSkewText(name), Tone.Bad)
+                }
+                RemoteResult.Replay -> say("${name}에서 요청이 중복으로 거절됐습니다. 한 번 더 눌러 주세요.", Tone.Bad)
                 RemoteResult.Unreachable -> {
                     _links.update { it + (pc.id to Link.Offline) }
-                    say("${name}에 연결하지 못했습니다. 폰이 집 와이파이에 연결돼 있는지, PC와 미터기가 켜져 있는지 확인하세요.", Tone.Bad)
+                    say("${name}에 연결하지 못했습니다. 폰이 집 와이파이(또는 밖에서 쓰도록 설정한 인터넷)에 연결돼 있는지, PC와 미터기가 켜져 있는지 확인하세요.", Tone.Bad)
                 }
             }
             result is RemoteResult.Ok
         }.await()
+
+    // ---- Wake ----
+
+    /**
+     * Sends the magic packet to the home network and the outside address (3 times, 1 s apart), checks the PC's status every 2 s
+     * for up to 90 s, and tells the woken meter with POST wake. True when the PC answered. Runs on in the view model
+     * when the button leaves the screen, so the result line still arrives.
+     */
+    suspend fun wake(pc: Pc): Boolean = viewModelScope.async { runWake(pc.id) }.await()
+
+    private fun pcById(id: String) = _pcs.value.firstOrNull { it.id == id }
+
+    private suspend fun runWake(id: String): Boolean {
+        val start = pcById(id) ?: return false
+        val packet = WakeOnLan.packet(start.mac)
+        if (packet == null) {
+            say("${start.name}의 MAC 주소를 모릅니다. PC가 켜져 있을 때 한 번 연결돼야 깨울 수 있습니다.", Tone.Bad)
+            return false
+        }
+        if (id in _waking.value) return false
+        _waking.update { it + id }
+        try {
+            val begun = System.nanoTime()
+            val outcome = coroutineScope {
+                val sender = launch {
+                    repeat(WakeOnLan.SEND_COUNT) { round ->
+                        if (round > 0) delay(WakeOnLan.SEND_INTERVAL_MS)
+                        pcById(id)?.let { WakeOnLan.send(packet, WakeOnLan.targets(it)) }
+                    }
+                }
+                var answer: RemoteResult? = null
+                while (true) {
+                    val current = pcById(id) ?: break
+                    val seconds = (System.nanoTime() - begun) / 1_000_000_000
+                    say("${Korean.eulReul(current.name)} 깨우는 중입니다… ${seconds}초", Tone.Neutral)
+                    val result = RemoteClient.status(current, _localNetworkAllowed.value)
+                    val awake = when (result) {
+                        is RemoteResult.Ok -> result.id.isEmpty() || result.id == id
+                        is RemoteResult.ClockSkew -> true
+                        is RemoteResult.Refused -> result.code == 404
+                        RemoteResult.Replay, RemoteResult.Unreachable -> false
+                    }
+                    if (awake) {
+                        answer = result
+                        break
+                    }
+                    if (seconds >= WAKE_WAIT_SECONDS) break
+                    delay(WAKE_POLL_MS)
+                }
+                sender.cancel()
+                answer
+            }
+            val current = pcById(id) ?: return false
+            when (outcome) {
+                is RemoteResult.Ok -> {
+                    missedOnce -= id
+                    _links.update { it + (id to Link.Online) }
+                    val updated = PcList.applyMeterStatus(_pcs.value, id, outcome)
+                    if (updated != _pcs.value) save(updated)
+                    val woken = pcById(id) ?: return true
+                    val informed = woken.api < 2 || RemoteClient.wake(woken, _localNetworkAllowed.value) is RemoteResult.Ok
+                    say(
+                        "${Korean.iGa(woken.name)} 깨어났습니다." + if (informed) "" else " (깨어난 PC에 알리는 요청은 전달되지 않았습니다.)",
+                        Tone.Good,
+                    )
+                    return true
+                }
+                is RemoteResult.ClockSkew -> {
+                    _links.update { it + (id to Link.ClockSkew) }
+                    say(clockSkewText(current.name), Tone.Bad)
+                }
+                is RemoteResult.Refused -> {
+                    _links.update { it + (id to Link.LinkChanged) }
+                    say("${current.name}의 연결 정보가 바뀌었습니다. PC 미터기에서 PC 등록 QR을 다시 찍어 주세요.", Tone.Bad)
+                }
+                else -> say(
+                    "${Korean.iGa(current.name)} ${WAKE_WAIT_SECONDS}초 안에 깨어나지 않았습니다. PC가 유선 랜으로 연결돼 있는지, 랜카드의 '이 장치로 컴퓨터의 대기 모드를 해제할 수 있음'이 켜져 있는지 확인하세요.",
+                    Tone.Bad,
+                )
+            }
+            return false
+        } finally {
+            _waking.update { it - id }
+        }
+    }
 
     // ---- App update ----
 
@@ -332,5 +429,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         private const val KEY_PCS = "pcs"
         private const val KEY_SELECTED = "selected"
         private const val POLL_INTERVAL_MS = 4000L
+        private const val WAKE_POLL_MS = 2000L
+        private const val WAKE_WAIT_SECONDS = 90L
     }
 }

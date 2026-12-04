@@ -77,6 +77,54 @@ class PcListTest {
     }
 
     @Test
+    fun theMeterStatusIsStoredAndSurvivesSavingAndARescan() {
+        val status = RemoteResult.Ok(desktop.id, "데스크톱", 2, "AA:BB:CC:DD:EE:FF", "home.example.org", 43131, 43131)
+        val list = PcList.applyMeterStatus(twoPcs(), desktop.id, status)
+        assertEquals(Pc(desktop.id, "데스크톱", false, desktop.host, desktop.port, desktop.token, 2, "AA:BB:CC:DD:EE:FF", "home.example.org", 43131, 43131), list[0])
+        assertEquals(twoPcs()[1], list[1])
+        assertEquals(list, PcList.fromJson(PcList.toJson(list)))
+        val rescanned = PcList.pair(list, PairingInfo(desktop.id, "192.168.0.9", 43130, "tokenRenewed0000000001")).list[0]
+        assertEquals("AA:BB:CC:DD:EE:FF", rescanned.mac)
+        assertEquals(43131, rescanned.publicPort)
+    }
+
+    private fun withOutside() = PcList.applyMeterStatus(
+        twoPcs(), desktop.id, RemoteResult.Ok(desktop.id, "d", 2, "AA:BB:CC:DD:EE:FF", "h.example.org", 43131, 43131),
+    )
+
+    @Test
+    fun anEmptyOutsideAddressFromTheHomeAddressClearsItButKeepsTheKnownMac() {
+        val cleared = PcList.applyMeterStatus(withOutside(), desktop.id, RemoteResult.Ok(desktop.id, "d", 2))
+        assertEquals(Pc(desktop.id, "d", false, desktop.host, desktop.port, desktop.token, 2, "AA:BB:CC:DD:EE:FF"), cleared[0])
+    }
+
+    @Test
+    fun anEmptyOutsideAddressThatCameThroughTheOutsideAddressKeepsIt() {
+        val list = withOutside()
+        val kept = PcList.applyMeterStatus(list, desktop.id, RemoteResult.Ok(desktop.id, "d", 2, viaOutside = true))
+        assertEquals(list, kept)
+    }
+
+    @Test
+    fun aNewOutsideAddressFromTheOutsideAddressReplacesTheOldOne() {
+        val moved = PcList.applyMeterStatus(withOutside(), desktop.id, RemoteResult.Ok(desktop.id, "d", 2, "", "new.example.org", 43140, 43140, viaOutside = true))
+        assertEquals(Triple("new.example.org", 43140, 43140), Triple(moved[0].publicHost, moved[0].publicPort, moved[0].wakePort))
+    }
+
+    @Test
+    fun aStatusWithoutApiNeverLowersAStoredV2() {
+        val list = withOutside()
+        assertEquals(list, PcList.applyMeterStatus(list, desktop.id, RemoteResult.Ok(desktop.id, "d", 0, "AA:BB:CC:DD:EE:FF", "h.example.org", 43131, 43131)))
+        assertEquals(2, PcList.applyMeterStatus(list, desktop.id, RemoteResult.Ok(desktop.id, "d", 1))[0].api)
+    }
+
+    @Test
+    fun aStatusOfAnotherPcIdChangesNothing() {
+        val list = withOutside()
+        assertEquals(list, PcList.applyMeterStatus(list, desktop.id, RemoteResult.Ok("someoneElse", "evil", 0, "11:22:33:44:55:66", "evil.example.org", 1, 1)))
+    }
+
+    @Test
     fun unreadableSavedDataGivesAnEmptyListAndBadEntriesAreSkipped() {
         assertEquals(emptyList<Pc>(), PcList.fromJson("not json"))
         assertEquals(emptyList<Pc>(), PcList.fromJson(null))

@@ -29,10 +29,14 @@ namespace CodexUsageMeter
     {
         internal const int DefaultPort = 43130;
         internal const string InstallLink = "https://github.com/6Zman8/codex-usage-meter/releases/latest/download/CodexMeterRemote.apk";
-        internal static readonly string[] Actions = { "screen-off", "sleep" };
+        internal static readonly string[] Actions = { "screen-off", "sleep", "wake" };
+        internal const int ClockSkewSeconds = 300;
         private const uint HandleFlagInherit = 1;
         private readonly TcpListener _listener;
-        private volatile string _token;
+        private volatile string _token, _id;
+        // Nonces of accepted signed requests until their time leaves the accepted window; only valid signatures add one.
+        private readonly Dictionary<string, long> _nonces = new Dictionary<string, long>(StringComparer.Ordinal);
+        internal Func<long> Clock = () => DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         private volatile byte[] _status = Encoding.UTF8.GetBytes("{\"status\":\"ok\"}");
         private readonly Action<string> _run;
         private readonly SemaphoreSlim _clients = new SemaphoreSlim(8, 8);
@@ -62,12 +66,22 @@ namespace CodexUsageMeter
         // A new link takes effect at once on the same port; the old link stops working.
         internal string Token { set { _token = value; } }
 
-        // What GET status answers; the PC id and name the app shows.
-        internal void SetStatus(string id, string name, string version)
+        // What GET status answers: the PC id and name the app shows, the MAC it wakes and the address it uses outside.
+        internal void SetStatus(string id, string name, string version, string mac, string publicHost, int publicPort)
         {
-            _status = Encoding.UTF8.GetBytes(new JavaScriptSerializer().Serialize(new Dictionary<string, string> {
-                { "status", "ok" }, { "id", id }, { "name", name }, { "version", version } }));
+            _id = id;
+            _status = Encoding.UTF8.GetBytes(new JavaScriptSerializer().Serialize(new Dictionary<string, object> {
+                { "status", "ok" }, { "id", id }, { "name", name }, { "version", version }, { "api", 2 }, { "mac", mac ?? "" },
+                { "publicHost", publicHost ?? "" }, { "publicPort", publicHost == null ? 0 : publicPort }, { "wakePort", publicHost == null ? 0 : publicPort } }));
         }
+
+        internal static string Sign(string token, string method, string path, string time, string nonce)
+        {
+            using (HMACSHA256 mac = new HMACSHA256(Encoding.UTF8.GetBytes(token)))
+                return Base64Url(mac.ComputeHash(Encoding.UTF8.GetBytes(method + "\n" + path + "\n" + time + "\n" + nonce)));
+        }
+
+        private static string Base64Url(byte[] bytes) { return Convert.ToBase64String(bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_'); }
 
         internal static string NewToken() { return RandomText(16); }
 
@@ -78,7 +92,7 @@ namespace CodexUsageMeter
         {
             byte[] bytes = new byte[byteCount];
             using (RandomNumberGenerator random = RandomNumberGenerator.Create()) random.GetBytes(bytes);
-            return Convert.ToBase64String(bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+            return Base64Url(bytes);
         }
 
         // The home-network IPv4 address the phone on the same Wi-Fi can reach: the source address of the
@@ -114,6 +128,13 @@ namespace CodexUsageMeter
         {
             byte[] b = address.GetAddressBytes();
             return b[0] == 10 || (b[0] == 172 && b[1] >= 16 && b[1] <= 31) || (b[0] == 192 && b[1] == 168);
+        }
+
+        // Home network or this PC: where the unsigned /r/<token>/ requests may come from.
+        internal static bool IsLocal(IPAddress address)
+        {
+            if (address.IsIPv4MappedToIPv6) address = address.MapToIPv4();
+            return address.AddressFamily == AddressFamily.InterNetwork && (IPAddress.IsLoopback(address) || IsPrivate(address));
         }
 
         // The pairing QR code; the id and token are base64url, so nothing needs escaping.
@@ -185,30 +206,59 @@ namespace CodexUsageMeter
                     string length;
                     if (fields.ContainsKey("Transfer-Encoding") || (fields.TryGetValue("Content-Length", out length) && length != "0"))
                     { Reply(stream, 413, "text/plain", Encoding.ASCII.GetBytes("no body")); return; }
-                    Route(stream, request[0], request[1], fields);
+                    Route(stream, request[0], request[1], fields, ((IPEndPoint)client.Client.RemoteEndPoint).Address);
                 }
                 catch (Exception) { /* A broken phone connection must never disturb the meter. */ }
             }
         }
 
-        private void Route(Stream stream, string method, string target, Dictionary<string, string> fields)
+        private void Route(Stream stream, string method, string target, Dictionary<string, string> fields, IPAddress source)
         {
             string token = _token;
             int query = target.IndexOf('?');
             if (query >= 0) target = target.Substring(0, query);
             string[] parts = target.Split('/');
-            if (parts.Length != 4 || parts[0].Length != 0 || parts[1] != "r" || !SameToken(parts[2], token)) { NotFound(stream); return; }
+            if (parts.Length != 4 || parts[0].Length != 0) { NotFound(stream); return; }
+            // /s/<pcId>/ is signed; /r/<token>/ carries the secret in clear text, so it is answered only on the home network.
+            bool signed = parts[1] == "s";
+            if (signed ? !SameToken(parts[2], _id) : (parts[1] != "r" || !IsLocal(source) || !SameToken(parts[2], token))) { NotFound(stream); return; }
             string resource = parts[3];
             bool status = resource == "status";
-            if (!status && Array.IndexOf(Actions, resource) < 0) { NotFound(stream); return; }
+            if (!status && (Array.IndexOf(Actions, resource) < 0 || (!signed && resource == "wake"))) { NotFound(stream); return; }
             if (method != (status ? "GET" : "POST")) { Reply(stream, 405, "text/plain", Encoding.ASCII.GetBytes("method not allowed")); return; }
             // A custom header cannot be sent cross-site without a preflight this server never approves.
             string marker;
             if (!fields.TryGetValue("X-Codex-Remote", out marker) || marker != "1") { Reply(stream, 403, "text/plain", Encoding.ASCII.GetBytes("forbidden")); return; }
+            if (signed && !Verified(stream, method, target, fields, token)) return;
             if (status) { Reply(stream, 200, "application/json; charset=utf-8", _status); return; }
             Reply(stream, 200, "application/json", Encoding.ASCII.GetBytes("{\"status\":\"ok\"}"));
             stream.Flush();
             _run(resource);
+        }
+
+        // A bad signature looks like a renewed secret (404); a good one from a wrong clock or a replay gets 409.
+        private bool Verified(Stream stream, string method, string path, Dictionary<string, string> fields, string token)
+        {
+            string time, nonce, signature;
+            long seconds;
+            if (!fields.TryGetValue("X-Codex-Time", out time) || !fields.TryGetValue("X-Codex-Nonce", out nonce) || !fields.TryGetValue("X-Codex-Signature", out signature) ||
+                !Int64.TryParse(time, NumberStyles.None, CultureInfo.InvariantCulture, out seconds) || nonce.Length < 16 || nonce.Length > 64 ||
+                !nonce.All(c => (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_') ||
+                !SameToken(signature, Sign(token, method, path, time, nonce)))
+            { NotFound(stream); return false; }
+            long now = Clock();
+            if (Math.Abs(now - seconds) > ClockSkewSeconds)
+            {
+                Reply(stream, 409, "application/json", Encoding.ASCII.GetBytes("{\"status\":\"clock\",\"time\":" + now.ToString(CultureInfo.InvariantCulture) + "}"));
+                return false;
+            }
+            lock (_nonces)
+            {
+                foreach (string old in _nonces.Where(item => item.Value < now).Select(item => item.Key).ToList()) _nonces.Remove(old);
+                if (_nonces.ContainsKey(nonce)) { Reply(stream, 409, "application/json", Encoding.ASCII.GetBytes("{\"status\":\"replay\"}")); return false; }
+                _nonces[nonce] = seconds + ClockSkewSeconds;
+            }
+            return true;
         }
 
         private static bool SameToken(string left, string right)
@@ -234,7 +284,8 @@ namespace CodexUsageMeter
     // Where the phone remote keeps its switch, secret, PC id and name; tests supply an in-memory store and a loopback address.
     internal sealed class PhoneRemoteStore
     {
-        internal const string TokenKey = "PhoneRemoteToken", IdKey = "PhoneRemoteId", NameKey = "PhoneRemoteName";
+        internal const string TokenKey = "PhoneRemoteToken", IdKey = "PhoneRemoteId", NameKey = "PhoneRemoteName",
+            ExternalKey = "PhoneRemoteExternal", PublicHostKey = "PhoneRemotePublicHost";
         internal Func<bool> LoadEnabled;
         internal Action<bool> SaveEnabled;
         internal Func<string, string> LoadValue;
@@ -247,6 +298,11 @@ namespace CodexUsageMeter
         // Runs off the UI thread; true when the rule was added (and, given an address, its connection made private).
         internal Func<int, IPAddress, bool> AllowFirewall = (port, makePrivate) => PhoneRemoteFirewall.Allow(PhoneRemoteFirewall.Program, port, makePrivate);
         internal Action<IPAddress> OpenNetworkSettings = PhoneRemoteFirewall.OpenNetworkSettings;
+        // Router and network card calls run off the UI thread.
+        internal Func<IPAddress, int, string, PhoneRemoteRouter.Opening> OpenRouter = PhoneRemoteRouter.Open;
+        internal Func<PhoneRemoteRouter, string, bool> CloseRouter = PhoneRemoteRouter.Close;
+        internal Func<IPAddress, PhoneRemoteWake.Card> FindCard = PhoneRemoteWake.Find;
+        internal Func<PhoneRemoteWake.Card, bool> AllowWake = PhoneRemoteWake.Allow;
 
         internal static PhoneRemoteStore User()
         {
@@ -387,9 +443,21 @@ namespace CodexUsageMeter
         private readonly TextBox _name;
         private readonly Action<string> _footer;
         private readonly Action _screenOff, _sleep;
-        private readonly DispatcherTimer _retry;
+        private readonly DispatcherTimer _retry, _refresh;
+        private readonly CheckBox _external;
+        private readonly TextBox _publicHost;
+        private readonly TextBlock _externalText, _wakeText;
+        private readonly Button _wake;
+        private readonly PhoneRemoteKeepAwake _keepAwake = new PhoneRemoteKeepAwake();
         private PhoneRemoteServer _server;
         private bool _allowed, _setting, _disposed;
+        // One router conversation at a time; _again repeats it with the latest switches. _mapped: the router may hold our forwarding.
+        private bool _busy, _again, _mapped;
+        // The last router answer, and the last one that gave an outside address (what the status publishes).
+        private PhoneRemoteRouter.Opening _opened, _published;
+        // The router that holds our forwarding, closed directly rather than searched for again.
+        private PhoneRemoteRouter _router;
+        private PhoneRemoteWake.Card _card;
         // The address whose connection is on a public network, or null; the firewall button then also makes it private.
         private IPAddress _publicAddress;
 
@@ -432,6 +500,33 @@ namespace CodexUsageMeter
             };
             _retry = new DispatcherTimer { Interval = TimeSpan.FromSeconds(10) };
             _retry.Tick += delegate { Apply(); };
+            // A router restart forgets UPnP forwarding; renewing it brings the outside address back.
+            _refresh = new DispatcherTimer { Interval = TimeSpan.FromMinutes(10) };
+            _refresh.Tick += delegate { Apply(); };
+            _external = (CheckBox)window.FindName("PhoneRemoteExternalCheckBox");
+            _external.IsChecked = store.LoadValue(PhoneRemoteStore.ExternalKey) == "1";
+            _external.Checked += delegate { ExternalChanged(); };
+            _external.Unchecked += delegate { ExternalChanged(); };
+            _publicHost = (TextBox)window.FindName("PhoneRemotePublicHostText");
+            _publicHost.Text = store.LoadValue(PhoneRemoteStore.PublicHostKey) ?? "";
+            _publicHost.LostKeyboardFocus += delegate { SavePublicHost(); };
+            _publicHost.KeyDown += (sender, e) => { if (e.Key == System.Windows.Input.Key.Enter) SavePublicHost(); };
+            _externalText = (TextBlock)window.FindName("PhoneRemoteExternalText");
+            _wakeText = (TextBlock)window.FindName("PhoneRemoteWakeText");
+            _wake = (Button)window.FindName("PhoneRemoteWakeButton");
+            _wake.Click += delegate
+            {
+                PhoneRemoteWake.Card card = _card;
+                if (card == null) return;
+                _wake.IsEnabled = false;
+                Task.Run(() => _store.AllowWake(card)).ContinueWith(task => _window.Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    _wake.IsEnabled = true;
+                    _footer(task.Status == TaskStatus.RanToCompletion && task.Result ? "폰 리모컨: 랜카드가 매직 패킷으로 이 PC를 깨울 수 있게 했습니다."
+                        : "폰 리모컨: 깨우기 허용이 취소되었거나 실패했습니다.");
+                    Apply();
+                })));
+            };
             _setting = true; _toggle.IsChecked = store.LoadEnabled(); _setting = false;
             _toggle.Checked += delegate { Changed(); };
             _toggle.Unchecked += delegate { Changed(); };
@@ -474,7 +569,116 @@ namespace CodexUsageMeter
 
         private void UpdateStatus()
         {
-            if (_server != null) _server.SetStatus(_store.Ensure(PhoneRemoteStore.IdKey, PhoneRemoteServer.NewId), _store.Name(), _store.Version);
+            if (_server == null) return;
+            PhoneRemoteRouter.Opening published = _external.IsChecked == true ? _published : null;
+            _server.SetStatus(_store.Ensure(PhoneRemoteStore.IdKey, PhoneRemoteServer.NewId), _store.Name(), _store.Version, _card == null ? "" : _card.Mac,
+                published == null ? null : PublicHost() ?? published.Address, published == null ? 0 : published.Port);
+        }
+
+        private string PublicHost()
+        {
+            string host = (_store.LoadValue(PhoneRemoteStore.PublicHostKey) ?? "").Trim();
+            return host.Length == 0 ? null : host;
+        }
+
+        private void SavePublicHost()
+        {
+            string host = _publicHost.Text.Trim().TrimEnd('.').ToLowerInvariant();
+            UriHostNameType kind = Uri.CheckHostName(host);
+            if (host.Length > 0 && kind != UriHostNameType.Dns && kind != UriHostNameType.IPv4)
+            {
+                _footer("폰 리모컨: '" + host + "'은 주소 형식이 아닙니다. 예: myhome.iptime.org");
+                _publicHost.Text = PublicHost() ?? "";
+                return;
+            }
+            if (host != (PublicHost() ?? ""))
+            {
+                try { _store.SaveValue(PhoneRemoteStore.PublicHostKey, host); }
+                catch (Exception ex) { _footer("폰 리모컨 주소 저장 실패: " + ex.Message); return; }
+                UpdateStatus();
+                ShowOutside();
+            }
+            _publicHost.Text = host;
+        }
+
+        private void ExternalChanged()
+        {
+            try { _store.SaveValue(PhoneRemoteStore.ExternalKey, _external.IsChecked == true ? "1" : "0"); }
+            catch (Exception ex) { _footer("폰 리모컨 설정 저장 실패: " + ex.Message); }
+            Apply();
+        }
+
+        // Opens or closes the router forwarding to match the switches and reads the network card's wake state.
+        private void Outside(IPAddress address)
+        {
+            if (_busy) { _again = true; return; }
+            bool open = address != null && _external.IsChecked == true, close = !open && _mapped;
+            if (address == null && !close) { _opened = null; _published = null; ShowOutside(); return; }
+            _busy = true; _again = false;
+            string id = _store.Ensure(PhoneRemoteStore.IdKey, PhoneRemoteServer.NewId);
+            int port = _server == null ? 0 : _server.Port;
+            PhoneRemoteRouter router = _router;
+            if (open && _opened == null)
+            {
+                _externalText.Text = "공유기에 포트를 여는 중입니다…";
+                _externalText.Visibility = Visibility.Visible;
+            }
+            Task.Run(() =>
+            {
+                PhoneRemoteWake.Card card = null;
+                if (address != null)
+                    try { card = _store.FindCard(address); }
+                    catch (Exception) { /* Without the network card's details the status carries no MAC and wake is shown as unknown. */ }
+                PhoneRemoteRouter.Opening opening = open ? _store.OpenRouter(address, port, id) : null;
+                bool closed = close && _store.CloseRouter(router, id);
+                return Tuple.Create(card, opening, closed);
+            }).ContinueWith(task => _window.Dispatcher.BeginInvoke(new Action(delegate
+            {
+                _busy = false;
+                if (_disposed) return;
+                bool ran = task.Status == TaskStatus.RanToCompletion;
+                if (ran && address != null) _card = task.Result.Item1;
+                if (open)
+                {
+                    _opened = ran ? task.Result.Item2 : new PhoneRemoteRouter.Opening { Error = "공유기에 포트를 열지 못했습니다: " + task.Exception.GetBaseException().Message };
+                    // A failed renewal keeps the last working address in the status: the forwarding usually still stands,
+                    // and a phone that forgot the address could not reach the PC again until it is back home.
+                    if (_opened.Address != null) _published = _opened;
+                    if (_opened.Router != null) _router = _opened.Router;
+                    _mapped = true;
+                }
+                else { _opened = null; _published = null; }
+                if (close)
+                {
+                    if (ran && task.Result.Item3) _mapped = false;
+                    else
+                    {
+                        _footer("폰 리모컨: 공유기에 열어 둔 포트를 닫지 못했습니다. 10분마다 다시 시도합니다.");
+                        _refresh.Start();
+                    }
+                }
+                UpdateStatus();
+                ShowOutside();
+                if (_again) Apply();
+            })));
+        }
+
+        private void ShowOutside()
+        {
+            bool external = _external.IsChecked == true;
+            if (!external) _externalText.Text = "";
+            else if (_opened == null) { if (!_busy) _externalText.Text = ""; }
+            else if (_opened.Error != null)
+                _externalText.Text = _opened.Error + (_published == null ? "" : " 폰에는 마지막으로 연 주소(" + (PublicHost() ?? _published.Address) + ":" + _published.Port + ")를 계속 알려 줍니다.");
+            else _externalText.Text = "밖에서 쓸 주소: " + (PublicHost() ?? _opened.Address) + ":" + _opened.Port +
+                ". 폰 앱이 집 와이파이에서 한 번 연결되면 이 주소를 기억해 LTE에서도 씁니다.";
+            _externalText.Visibility = _externalText.Text.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
+            PhoneRemoteWake.Card card = _card;
+            _wake.Visibility = card != null && card.Wired && card.Mac.Length > 0 && card.Name != null && !card.WakeEnabled ? Visibility.Visible : Visibility.Collapsed;
+            _wakeText.Text = card == null ? "" : !card.Wired || card.Mac.Length == 0 ? "무선으로 연결된 PC는 깨울 수 없습니다. 깨우기는 유선 랜에 연결한 PC에서만 됩니다."
+                : !card.WakeEnabled ? "랜카드가 이 PC를 깨우지 못하게 설정돼 있습니다. 아래 버튼을 누르고 관리자 승인 창에서 '예'를 누르세요."
+                : "깨우기 준비됨: 폰 앱에서 절전 중인 이 PC를 깨울 수 있습니다.";
+            _wakeText.Visibility = _wakeText.Text.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
         }
 
         // Only the real meter listens; self-tests and previews construct the controller without it.
@@ -501,7 +705,8 @@ namespace CodexUsageMeter
         {
             if (_disposed) return;
             _retry.Stop();
-            if (_toggle.IsChecked != true) { Show(null, "켜면 이 PC에서 폰 리모컨을 엽니다."); return; }
+            _refresh.Stop();
+            if (_toggle.IsChecked != true) { Show(null, "켜면 이 PC에서 폰 리모컨을 엽니다."); Outside(null); return; }
             if (!_allowed) { Show(null, "미터기를 다시 시작하면 열립니다."); return; }
             string token = _store.Ensure(PhoneRemoteStore.TokenKey, PhoneRemoteServer.NewToken);
             string id = _store.Ensure(PhoneRemoteStore.IdKey, PhoneRemoteServer.NewId);
@@ -546,6 +751,9 @@ namespace CodexUsageMeter
                 return;
             }
             Show(link, "폰의 'PC 리모컨' 앱에서 'QR 찍어서 PC 추가'를 누르고 '2. PC 등록' QR을 찍으세요. 앱이 없으면 위의 '1. 폰에 앱 설치'를 눌러 나온 QR로 먼저 설치합니다. 폰은 이 PC와 같은 공유기(와이파이)에 연결돼 있어야 합니다.");
+            // Only once the phone can connect: a blocked or public network would forward ports nothing answers on.
+            Outside(address);
+            _refresh.Start();
         }
 
         private void Run(string action)
@@ -555,7 +763,13 @@ namespace CodexUsageMeter
                 if (action == "sleep")
                 {
                     _footer("폰 리모컨: 절전 요청을 받았습니다.");
+                    _keepAwake.Stop();
                     PowerHoldButton.RunLater(TimeSpan.FromMilliseconds(1500), _sleep);
+                }
+                else if (action == "wake")
+                {
+                    _footer("폰 리모컨: 폰에서 이 PC를 깨웠습니다. 쓰지 않으면 전원 설정의 절전 시간 뒤에 다시 절전합니다.");
+                    _keepAwake.Start();
                 }
                 else
                 {
@@ -605,6 +819,8 @@ namespace CodexUsageMeter
             _disposed = true;
             NetworkChange.NetworkAddressChanged -= AddressChanged;
             _retry.Stop();
+            _refresh.Stop();
+            _keepAwake.Dispose();
             Stop();
         }
     }

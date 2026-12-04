@@ -1,1 +1,1 @@
-Every dialog now has a close button, and Esc closes the top dialog first.
+Phone remote works outside home (router port opened automatically) and can wake a sleeping PC.
