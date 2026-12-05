@@ -2,6 +2,7 @@ package io.github.sixzman8.codexremote
 
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -115,7 +116,28 @@ class ProtocolTest {
     fun conflictsAreClockOrReplay() {
         assertEquals(RemoteResult.ClockSkew(1760000123), RemoteStatus.parseConflict("""{"status":"clock","time":1760000123}"""))
         assertEquals(RemoteResult.Replay, RemoteStatus.parseConflict("""{"status":"replay"}"""))
-        assertEquals(RemoteResult.Refused(409), RemoteStatus.parseConflict("nope"))
+        assertNull(RemoteStatus.parseConflict("nope"))
+        assertNull(RemoteStatus.parseConflict("""{"status":"busy"}"""))
+    }
+
+    @Test
+    fun onlyALinkBodyNamingThisPcIsALinkChange() {
+        assertTrue(RemoteStatus.isLinkOf("""{"status":"link","id":"Ab_9-xYz012"}""", "Ab_9-xYz012"))
+        assertFalse(RemoteStatus.isLinkOf("""{"status":"link","id":"someoneElse"}""", "Ab_9-xYz012"))
+        assertFalse(RemoteStatus.isLinkOf("""{"status":"link"}""", "Ab_9-xYz012"))
+        assertFalse(RemoteStatus.isLinkOf("""{"status":"error","id":"Ab_9-xYz012"}""", "Ab_9-xYz012"))
+        assertFalse(RemoteStatus.isLinkOf("<html><body>404 Not Found</body></html>", "Ab_9-xYz012"))
+        assertFalse(RemoteStatus.isLinkOf("", "Ab_9-xYz012"))
+    }
+
+    @Test
+    fun theScreenStateIsOnOffUnknownOrNotReported() {
+        fun screen(field: String) = RemoteStatus.parse("""{"status":"ok","id":"i","name":"n","api":2$field}""")?.screen
+        assertEquals("off", screen(""","screen":"off""""))
+        assertEquals("on", screen(""","screen":"on""""))
+        assertEquals("", screen(""","screen":"""""))
+        assertEquals("", screen(""","screen":"dimmed""""))
+        assertNull(screen(""))
     }
 
     @Test

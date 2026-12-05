@@ -226,6 +226,24 @@ namespace CodexUsageMeter
             DefWindowProc(new WindowInteropHelper(window).Handle, WmSysCommand, (IntPtr)ScMonitorPower, (IntPtr)MonitorOff);
         }
 
+        // A turned-off display comes back on user input; a one-pixel move there and back is input without visible effect.
+        // The display request covers a locked session, where injected input does not reach the desktop.
+        internal static void TurnOnScreen()
+        {
+            SetThreadExecutionState(EsDisplayRequired);
+            Input[] moves = { Move(1), Move(-1) };
+            SendInput((uint)moves.Length, moves, Marshal.SizeOf(typeof(Input)));
+        }
+
+        private const uint EsDisplayRequired = 0x00000002, InputMouse = 0, MouseMove = 0x0001;
+
+        private static Input Move(int dx) { return new Input { Type = InputMouse, Mouse = new MouseInput { Dx = dx, Flags = MouseMove } }; }
+
+        [StructLayout(LayoutKind.Sequential)] private struct MouseInput { public int Dx, Dy; public uint Data, Flags, Time; public IntPtr Extra; }
+        [StructLayout(LayoutKind.Sequential)] private struct Input { public uint Type; public MouseInput Mouse; }
+        [DllImport("user32.dll", SetLastError = true)] private static extern uint SendInput(uint count, Input[] inputs, int size);
+        [DllImport("kernel32.dll")] private static extern uint SetThreadExecutionState(uint flags);
+
         // Sleep (S3), not hibernation. Returns only after the PC resumes, so callers run it off the UI thread.
         internal static void Sleep()
         {

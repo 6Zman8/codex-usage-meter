@@ -120,21 +120,32 @@ object RemoteStatus {
             publicHost = publicHost,
             publicPort = if (publicHost.isEmpty()) 0 else json.optInt("publicPort", 0).takeIf { it in 1..65535 } ?: 0,
             wakePort = if (publicHost.isEmpty()) 0 else json.optInt("wakePort", 0).takeIf { it in 1..65535 } ?: 0,
+            screen = if (json.has("screen")) json.string("screen").takeIf { it == "on" || it == "off" } ?: "" else null,
         )
     }
 
-    /** A 409 answer: the PC's clock is off by more than 300 s (`clock`, with the PC's time), or the nonce was used before (`replay`). */
-    fun parseConflict(body: String): RemoteResult {
+    /** A 409 answer: the PC's clock is off by more than 300 s (`clock`, with the PC's time), or the nonce was used before (`replay`); null for anything else. */
+    fun parseConflict(body: String): RemoteResult? {
         val json = try {
             JSONObject(body)
         } catch (_: Exception) {
-            return RemoteResult.Refused(409)
+            return null
         }
         return when (json.string("status")) {
             "clock" -> RemoteResult.ClockSkew(json.optLong("time", 0))
             "replay" -> RemoteResult.Replay
-            else -> RemoteResult.Refused(409)
+            else -> null
         }
+    }
+
+    /** A `/s/` 404 means the link was renewed only when its body is `{"status":"link","id":<this PC's id>}`. */
+    fun isLinkOf(body: String, pcId: String): Boolean {
+        val json = try {
+            JSONObject(body)
+        } catch (_: Exception) {
+            return false
+        }
+        return json.string("status") == "link" && json.string("id") == pcId
     }
 
     private fun JSONObject.string(key: String): String = if (isNull(key)) "" else optString(key)

@@ -59,12 +59,15 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.sixzman8.codexremote.Addresses
 import io.github.sixzman8.codexremote.AppViewModel
 import io.github.sixzman8.codexremote.BuildConfig
+import io.github.sixzman8.codexremote.Buttons
 import io.github.sixzman8.codexremote.Korean
+import io.github.sixzman8.codexremote.LeftButton
 import io.github.sixzman8.codexremote.Link
 import io.github.sixzman8.codexremote.Message
 import io.github.sixzman8.codexremote.Pc
 import io.github.sixzman8.codexremote.PcList
 import io.github.sixzman8.codexremote.RemoteAction
+import io.github.sixzman8.codexremote.RightButton
 import io.github.sixzman8.codexremote.Tone
 import io.github.sixzman8.codexremote.UpdateState
 import io.github.sixzman8.codexremote.clockSkewText
@@ -86,6 +89,7 @@ fun RemoteApp(vm: AppViewModel, actions: AppActions) {
     val links by vm.links.collectAsStateWithLifecycle()
     val rechecking by vm.rechecking.collectAsStateWithLifecycle()
     val waking by vm.waking.collectAsStateWithLifecycle()
+    val screens by vm.screens.collectAsStateWithLifecycle()
     val message by vm.message.collectAsStateWithLifecycle()
     val update by vm.update.collectAsStateWithLifecycle()
     val updateDismissed by vm.updateDismissed.collectAsStateWithLifecycle()
@@ -134,7 +138,8 @@ fun RemoteApp(vm: AppViewModel, actions: AppActions) {
                 selected = selected,
                 links = links,
                 rechecking = selected.id in rechecking,
-                waking = selected.id in waking,
+                wakingSeconds = waking[selected.id],
+                screen = screens[selected.id],
                 localNetworkAllowed = localNetworkAllowed,
                 message = message,
                 banner = banner,
@@ -214,7 +219,8 @@ private fun MainScreen(
     selected: Pc,
     links: Map<String, Link>,
     rechecking: Boolean,
-    waking: Boolean,
+    wakingSeconds: Long?,
+    screen: String?,
     localNetworkAllowed: Boolean,
     message: Message?,
     banner: @Composable () -> Unit,
@@ -230,13 +236,18 @@ private fun MainScreen(
     val homeBlocked = Addresses.homeBlocked(selected, localNetworkAllowed)
     val link = shownLink(selected, links, localNetworkAllowed)
     val reachable = link == Link.Online || link == Link.Checking
-    val canWake = link == Link.Offline && selected.mac.isNotEmpty()
+    val waking = wakingSeconds != null
+    val left = Buttons.left(link, screen)
+    val right = Buttons.right(link, selected.mac, waking)
     Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         TopBar("PC 리모컨", trailing = { IconSquareButton(Icons.Menu, "PC 관리", onManage) })
         banner()
         PcTabs(pcs, selected.id, links, localNetworkAllowed, onSelect)
-        val recheckButtons: @Composable androidx.compose.foundation.layout.RowScope.() -> Unit = {
+        val recheckButton: @Composable androidx.compose.foundation.layout.RowScope.() -> Unit = {
             PlainButton(if (rechecking) "확인 중…" else "다시 확인", { onRecheck(selected.id) }, enabled = !rechecking)
+        }
+        val recheckButtons: @Composable androidx.compose.foundation.layout.RowScope.() -> Unit = {
+            recheckButton()
             PlainButton("QR 다시 찍기", onScan)
         }
         when {
@@ -249,40 +260,55 @@ private fun MainScreen(
                 bad = true,
                 buttons = recheckButtons,
             )
-            link == Link.ClockSkew -> Notice(clockSkewText(selected.name), bad = true, buttons = recheckButtons)
-            link == Link.Offline -> Notice(
-                "${selected.name}에 연결할 수 없습니다. ${Korean.iGa(selected.name)} 켜져 있고 같은 와이파이에 연결돼 있는지, 미터기의 폰 리모컨이 켜져 있는지 확인하세요." +
-                    if (canWake) " 절전 중이면 아래 'PC 깨우기'를 꾹 눌러 깨울 수 있습니다." else "",
+            link == Link.ClockSkew -> Notice(clockSkewText(selected.name), bad = true, buttons = recheckButton)
+            link == Link.Offline && selected.mac.isNotEmpty() -> Notice(
+                "${Korean.iGa(selected.name)} 절전 중이거나 꺼져 있습니다. '절전 해제'를 꾹 누르면 깨울 수 있습니다.",
                 bad = true,
-                buttons = recheckButtons,
+                buttons = recheckButton,
+            )
+            link == Link.Offline -> Notice(
+                "${selected.name}에 연결할 수 없습니다. ${Korean.iGa(selected.name)} 켜져 있고 같은 와이파이에 연결돼 있는지, 미터기의 폰 리모컨이 켜져 있는지 확인하세요.",
+                bad = true,
+                buttons = recheckButton,
             )
         }
         BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
-            // A new PC gets fresh buttons, so a hold never carries over to another PC.
+            // A new PC or a toggled button gets a fresh hold, so a hold never carries over to another PC or action.
             androidx.compose.runtime.key(selected.id) {
-                val off: @Composable (Modifier) -> Unit = { m ->
-                    HoldButton(Icons.Monitor, "화면 끄기", Palette.Off, Palette.OffSoft, reachable, { onSend(selected, RemoteAction.ScreenOff) }, m)
+                val leftButton: @Composable (Modifier) -> Unit = { m ->
+                    androidx.compose.runtime.key(left) {
+                        when (left) {
+                            LeftButton.ScreenOff ->
+                                HoldButton(Icons.Monitor, "화면 끄기", Palette.Off, Palette.OffSoft, reachable, { onSend(selected, RemoteAction.ScreenOff) }, m)
+                            LeftButton.ScreenOn ->
+                                HoldButton(Icons.Monitor, "화면 켜기", Palette.Off, Palette.OffSoft, reachable, { onSend(selected, RemoteAction.ScreenOn) }, m)
+                        }
+                    }
                 }
-                val sleep: @Composable (Modifier) -> Unit = { m ->
-                    HoldButton(Icons.Moon, "절전", Palette.Sleep, Palette.SleepSoft, reachable, { onSend(selected, RemoteAction.Sleep) }, m)
-                }
-                val wake: @Composable (Modifier) -> Unit = { m ->
-                    HoldButton(
-                        Icons.Power, "PC 깨우기", Palette.Good, Palette.WakeSoft, !waking, { onWake(selected) }, m,
-                        disabledHint = "깨우는 중…", sendingHint = "깨우는 중…", doneHint = "깨어났습니다",
-                    )
+                val rightButton: @Composable (Modifier) -> Unit = { m ->
+                    androidx.compose.runtime.key(right) {
+                        when (right) {
+                            RightButton.Sleep ->
+                                HoldButton(Icons.Moon, "절전", Palette.Sleep, Palette.SleepSoft, reachable, { onSend(selected, RemoteAction.Sleep) }, m)
+                            RightButton.Wake -> {
+                                val progress = "깨우는 중… ${wakingSeconds ?: 0}초"
+                                HoldButton(
+                                    Icons.Power, "절전 해제", Palette.Good, Palette.WakeSoft, !waking, { onWake(selected) }, m,
+                                    disabledHint = progress, sendingHint = progress, doneHint = "깨어났습니다",
+                                )
+                            }
+                        }
+                    }
                 }
                 if (maxWidth > maxHeight) {
                     Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        if (canWake) wake(Modifier.weight(1f).fillMaxHeight())
-                        off(Modifier.weight(1f).fillMaxHeight())
-                        sleep(Modifier.weight(1f).fillMaxHeight())
+                        leftButton(Modifier.weight(1f).fillMaxHeight())
+                        rightButton(Modifier.weight(1f).fillMaxHeight())
                     }
                 } else {
                     Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        if (canWake) wake(Modifier.weight(1f).fillMaxWidth())
-                        off(Modifier.weight(1f).fillMaxWidth())
-                        sleep(Modifier.weight(1f).fillMaxWidth())
+                        leftButton(Modifier.weight(1f).fillMaxWidth())
+                        rightButton(Modifier.weight(1f).fillMaxWidth())
                     }
                 }
             }

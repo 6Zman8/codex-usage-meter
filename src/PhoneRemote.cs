@@ -29,7 +29,9 @@ namespace CodexUsageMeter
     {
         internal const int DefaultPort = 43130;
         internal const string InstallLink = "https://github.com/6Zman8/codex-usage-meter/releases/latest/download/CodexMeterRemote.apk";
-        internal static readonly string[] Actions = { "screen-off", "sleep", "wake" };
+        internal static readonly string[] Actions = { "screen-off", "sleep", "wake", "screen-on" };
+        // Added with the signed API; the clear-text /r/ path keeps its original two actions.
+        private static readonly string[] SignedOnly = { "wake", "screen-on" };
         internal const int ClockSkewSeconds = 300;
         private const uint HandleFlagInherit = 1;
         private readonly TcpListener _listener;
@@ -66,13 +68,15 @@ namespace CodexUsageMeter
         // A new link takes effect at once on the same port; the old link stops working.
         internal string Token { set { _token = value; } }
 
-        // What GET status answers: the PC id and name the app shows, the MAC it wakes and the address it uses outside.
-        internal void SetStatus(string id, string name, string version, string mac, string publicHost, int publicPort)
+        // What GET status answers: the PC id and name the app shows, the MAC it wakes, the address it uses outside
+        // and whether the screen is on ("on", "off" or "" when unknown).
+        internal void SetStatus(string id, string name, string version, string mac, string publicHost, int publicPort, string screen)
         {
             _id = id;
             _status = Encoding.UTF8.GetBytes(new JavaScriptSerializer().Serialize(new Dictionary<string, object> {
                 { "status", "ok" }, { "id", id }, { "name", name }, { "version", version }, { "api", 2 }, { "mac", mac ?? "" },
-                { "publicHost", publicHost ?? "" }, { "publicPort", publicHost == null ? 0 : publicPort }, { "wakePort", publicHost == null ? 0 : publicPort } }));
+                { "publicHost", publicHost ?? "" }, { "publicPort", publicHost == null ? 0 : publicPort }, { "wakePort", publicHost == null ? 0 : publicPort },
+                { "screen", screen ?? "" } }));
         }
 
         internal static string Sign(string token, string method, string path, string time, string nonce)
@@ -221,10 +225,11 @@ namespace CodexUsageMeter
             if (parts.Length != 4 || parts[0].Length != 0) { NotFound(stream); return; }
             // /s/<pcId>/ is signed; /r/<token>/ carries the secret in clear text, so it is answered only on the home network.
             bool signed = parts[1] == "s";
-            if (signed ? !SameToken(parts[2], _id) : (parts[1] != "r" || !IsLocal(source) || !SameToken(parts[2], token))) { NotFound(stream); return; }
+            if (signed && !SameToken(parts[2], _id)) { NotFound(stream); return; }
+            if (!signed && (parts[1] != "r" || !IsLocal(source) || !SameToken(parts[2], token))) { NotFound(stream); return; }
             string resource = parts[3];
             bool status = resource == "status";
-            if (!status && (Array.IndexOf(Actions, resource) < 0 || (!signed && resource == "wake"))) { NotFound(stream); return; }
+            if (!status && (Array.IndexOf(Actions, resource) < 0 || (!signed && Array.IndexOf(SignedOnly, resource) >= 0))) { NotFound(stream); return; }
             if (method != (status ? "GET" : "POST")) { Reply(stream, 405, "text/plain", Encoding.ASCII.GetBytes("method not allowed")); return; }
             // A custom header cannot be sent cross-site without a preflight this server never approves.
             string marker;
@@ -245,7 +250,7 @@ namespace CodexUsageMeter
                 !Int64.TryParse(time, NumberStyles.None, CultureInfo.InvariantCulture, out seconds) || nonce.Length < 16 || nonce.Length > 64 ||
                 !nonce.All(c => (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_') ||
                 !SameToken(signature, Sign(token, method, path, time, nonce)))
-            { NotFound(stream); return false; }
+            { LinkNotFound(stream); return false; }
             long now = Clock();
             if (Math.Abs(now - seconds) > ClockSkewSeconds)
             {
@@ -268,6 +273,14 @@ namespace CodexUsageMeter
         }
 
         private static void NotFound(Stream stream) { Reply(stream, 404, "text/plain", Encoding.ASCII.GetBytes("not found")); }
+
+        // Names this meter, so the app tells a renewed secret here from a stranger's 404 at the same address.
+        private void LinkNotFound(Stream stream)
+        {
+            string id = _id;
+            if (id == null) { NotFound(stream); return; }
+            Reply(stream, 404, "application/json", Encoding.ASCII.GetBytes("{\"status\":\"link\",\"id\":\"" + id + "\"}"));
+        }
 
         private static void Reply(Stream stream, int status, string type, byte[] body)
         {
@@ -302,7 +315,7 @@ namespace CodexUsageMeter
         internal Func<IPAddress, int, string, PhoneRemoteRouter.Opening> OpenRouter = PhoneRemoteRouter.Open;
         internal Func<PhoneRemoteRouter, string, bool> CloseRouter = PhoneRemoteRouter.Close;
         internal Func<IPAddress, PhoneRemoteWake.Card> FindCard = PhoneRemoteWake.Find;
-        internal Func<PhoneRemoteWake.Card, bool> AllowWake = PhoneRemoteWake.Allow;
+        internal Func<PhoneRemoteWake.Card, int?> AllowWake = PhoneRemoteWake.Allow;
 
         internal static PhoneRemoteStore User()
         {
@@ -442,7 +455,10 @@ namespace CodexUsageMeter
         private readonly TextBlock _firewallText;
         private readonly TextBox _name;
         private readonly Action<string> _footer;
-        private readonly Action _screenOff, _sleep;
+        private readonly Action _screenOff, _sleep, _screenOn;
+        private PhoneRemoteDisplay _display;
+        // "on", "off" or "" before Windows has reported the display state.
+        private string _screen = "";
         private readonly DispatcherTimer _retry, _refresh;
         private readonly CheckBox _external;
         private readonly TextBox _publicHost;
@@ -453,6 +469,8 @@ namespace CodexUsageMeter
         private bool _allowed, _setting, _disposed;
         // One router conversation at a time; _again repeats it with the latest switches. _mapped: the router may hold our forwarding.
         private bool _busy, _again, _mapped;
+        // The allow button ran; a card still not armed afterwards points at the BIOS or the driver.
+        private bool _wakeTried;
         // The last router answer, and the last one that gave an outside address (what the status publishes).
         private PhoneRemoteRouter.Opening _opened, _published;
         // The router that holds our forwarding, closed directly rather than searched for again.
@@ -464,9 +482,9 @@ namespace CodexUsageMeter
         // The pairing link the QR code shows, or null while it is hidden.
         internal string PairLink { get; private set; }
 
-        internal PhoneRemoteSettings(Window window, PhoneRemoteStore store, Action<string> footer, Action screenOff, Action sleep)
+        internal PhoneRemoteSettings(Window window, PhoneRemoteStore store, Action<string> footer, Action screenOff, Action sleep, Action screenOn)
         {
-            _window = window; _store = store; _footer = footer; _screenOff = screenOff; _sleep = sleep;
+            _window = window; _store = store; _footer = footer; _screenOff = screenOff; _sleep = sleep; _screenOn = screenOn;
             _toggle = (CheckBox)window.FindName("PhoneRemoteCheckBox");
             _reset = (Button)window.FindName("PhoneRemoteResetButton");
             _firewall = (Button)window.FindName("PhoneRemoteFirewallButton");
@@ -522,8 +540,11 @@ namespace CodexUsageMeter
                 Task.Run(() => _store.AllowWake(card)).ContinueWith(task => _window.Dispatcher.BeginInvoke(new Action(delegate
                 {
                     _wake.IsEnabled = true;
-                    _footer(task.Status == TaskStatus.RanToCompletion && task.Result ? "폰 리모컨: 랜카드가 매직 패킷으로 이 PC를 깨울 수 있게 했습니다."
-                        : "폰 리모컨: 깨우기 허용이 취소되었거나 실패했습니다.");
+                    int? code = task.Status == TaskStatus.RanToCompletion ? task.Result : null;
+                    // Whether Windows armed the card shows in the wake text once the card is read again.
+                    if (code != null) _wakeTried = true;
+                    _footer(code == null ? "폰 리모컨: 관리자 승인이 취소되어 랜카드 깨우기 설정을 바꾸지 않았습니다."
+                        : code == 0 ? "폰 리모컨: 랜카드 깨우기 설정을 적용했습니다." : "폰 리모컨: 랜카드 깨우기 설정 중 오류가 났습니다(코드 " + code + ").");
                     Apply();
                 })));
             };
@@ -572,7 +593,14 @@ namespace CodexUsageMeter
             if (_server == null) return;
             PhoneRemoteRouter.Opening published = _external.IsChecked == true ? _published : null;
             _server.SetStatus(_store.Ensure(PhoneRemoteStore.IdKey, PhoneRemoteServer.NewId), _store.Name(), _store.Version, _card == null ? "" : _card.Mac,
-                published == null ? null : PublicHost() ?? published.Address, published == null ? 0 : published.Port);
+                published == null ? null : PublicHost() ?? published.Address, published == null ? 0 : published.Port, _screen);
+        }
+
+        // Called with Windows' display state: 0 off, 1 on, 2 dimmed (still on).
+        internal void ScreenChanged(int state)
+        {
+            _screen = state == 0 ? "off" : "on";
+            UpdateStatus();
         }
 
         private string PublicHost()
@@ -674,10 +702,15 @@ namespace CodexUsageMeter
                 ". 폰 앱이 집 와이파이에서 한 번 연결되면 이 주소를 기억해 LTE에서도 씁니다.";
             _externalText.Visibility = _externalText.Text.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
             PhoneRemoteWake.Card card = _card;
-            _wake.Visibility = card != null && card.Wired && card.Mac.Length > 0 && card.Name != null && !card.WakeEnabled ? Visibility.Visible : Visibility.Collapsed;
+            _wake.Visibility = card != null && card.Wired && card.Mac.Length > 0 && card.Name != null && !card.Ready ? Visibility.Visible : Visibility.Collapsed;
+            const string press = " 아래 버튼을 누르고 관리자 승인 창에서 '예'를 누르세요. 랜카드가 몇 초 다시 연결될 수 있습니다.";
             _wakeText.Text = card == null ? "" : !card.Wired || card.Mac.Length == 0 ? "무선으로 연결된 PC는 깨울 수 없습니다. 깨우기는 유선 랜에 연결한 PC에서만 됩니다."
-                : !card.WakeEnabled ? "랜카드가 이 PC를 깨우지 못하게 설정돼 있습니다. 아래 버튼을 누르고 관리자 승인 창에서 '예'를 누르세요."
-                : "깨우기 준비됨: 폰 앱에서 절전 중인 이 PC를 깨울 수 있습니다.";
+                : card.Name == null ? "랜카드 정보를 읽지 못해 깨우기 준비 상태를 확인할 수 없습니다."
+                : card.Ready ? "깨우기 준비됨: 폰 앱에서 절전 중인 이 PC를 깨울 수 있습니다."
+                : !card.Armed && _wakeTried ? "버튼을 눌렀는데도 Windows가 랜카드를 깨우기 장치로 등록하지 않았습니다. 메인보드 BIOS에서 'Wake on LAN'(또는 'PCIe 장치로 켜기')을 켜고 'ErP'를 끈 뒤, 랜카드 드라이버를 최신으로 바꿔 보세요."
+                : !card.Armed ? "Windows가 랜카드를 깨우기 장치로 등록하지 않아 절전된 PC를 깨울 수 없습니다." + press
+                : !card.MagicPacket ? "랜카드의 '매직 패킷 웨이크'가 꺼져 있어 폰이 PC를 깨울 수 없습니다." + press
+                : "랜카드의 '패턴 일치 웨이크'가 켜져 있어 폰이 연결을 확인할 때도 PC가 깨어날 수 있습니다. 매직 패킷으로만 깨우게 바꾸려면" + press;
             _wakeText.Visibility = _wakeText.Text.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
         }
 
@@ -687,6 +720,7 @@ namespace CodexUsageMeter
             _allowed = true;
             // A new DHCP lease or a different network changes the address in the QR code.
             NetworkChange.NetworkAddressChanged += AddressChanged;
+            _display = new PhoneRemoteDisplay(ScreenChanged);
             Apply();
         }
 
@@ -771,6 +805,11 @@ namespace CodexUsageMeter
                     _footer("폰 리모컨: 폰에서 이 PC를 깨웠습니다. 쓰지 않으면 전원 설정의 절전 시간 뒤에 다시 절전합니다.");
                     _keepAwake.Start();
                 }
+                else if (action == "screen-on")
+                {
+                    _footer("폰 리모컨: 화면 켜기 요청을 받았습니다.");
+                    _screenOn();
+                }
                 else
                 {
                     _footer("폰 리모컨: 화면 끄기 요청을 받았습니다.");
@@ -821,6 +860,7 @@ namespace CodexUsageMeter
             _retry.Stop();
             _refresh.Stop();
             _keepAwake.Dispose();
+            if (_display != null) { _display.Dispose(); _display = null; }
             Stop();
         }
     }

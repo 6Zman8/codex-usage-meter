@@ -8,7 +8,7 @@ import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 
-enum class RemoteAction(val path: String) { ScreenOff("screen-off"), Sleep("sleep") }
+enum class RemoteAction(val path: String) { ScreenOff("screen-off"), ScreenOn("screen-on"), Sleep("sleep") }
 
 sealed interface RemoteResult {
     /**
@@ -26,8 +26,12 @@ sealed interface RemoteResult {
         val wakePort: Int = 0,
         /** The answer came through the outside address, not the registered home address. */
         val viaOutside: Boolean = false,
+        /** The meter's screen state `on`, `off` or `""` (unknown); null when the meter does not report it (1.10.0 and older). */
+        val screen: String? = null,
     ) : RemoteResult
-    /** The meter answered with an HTTP error, e.g. 404 after its link was renewed. */
+    /** The PC's link was renewed: a v1 404, or a v2 404 whose `link` body names this PC. */
+    data object LinkChanged : RemoteResult
+    /** A v1 meter answered with another HTTP error. */
     data class Refused(val code: Int) : RemoteResult
     /** 409 `clock`: the PC's clock differs from the phone's by more than 300 s; [pcTime] is the PC's Unix time. */
     data class ClockSkew(val pcTime: Long) : RemoteResult
@@ -59,7 +63,7 @@ object RemoteClient {
     suspend fun wake(pc: Pc, homeAllowed: Boolean = true): RemoteResult = call(pc, homeAllowed, "wake", "POST", ACTION_TIMEOUT_MS)
 
     private suspend fun call(pc: Pc, homeAllowed: Boolean, resource: String, method: String, timeoutMs: Int): RemoteResult = withContext(Dispatchers.IO) {
-        // A stranger's device on a foreign network may answer at the home address, so a refusal there does not end the search.
+        // A stranger's device on a foreign network may answer at the home address, so only this PC's own answers end the search.
         var refused: RemoteResult? = null
         val home = Addresses.home(pc)
         for (endpoint in Addresses.order(pc, homeAllowed)) {
@@ -67,7 +71,7 @@ object RemoteClient {
             val connectMs = if (endpoint == home) minOf(timeoutMs, STATUS_TIMEOUT_MS) else timeoutMs
             when (val result = once(pc, endpoint, resource, method, connectMs, timeoutMs)) {
                 is RemoteResult.Ok -> return@withContext if (endpoint == home) result else result.copy(viaOutside = true)
-                is RemoteResult.ClockSkew, RemoteResult.Replay -> return@withContext result
+                is RemoteResult.ClockSkew, RemoteResult.Replay, RemoteResult.LinkChanged -> return@withContext result
                 is RemoteResult.Refused -> if (refused == null) refused = result
                 RemoteResult.Unreachable -> Unit
             }
@@ -112,11 +116,18 @@ object RemoteClient {
                 connection.outputStream.close()
             }
             val code = connection.responseCode
-            if (code == HttpURLConnection.HTTP_CONFLICT && signed) {
-                return RemoteStatus.parseConflict(connection.errorStream?.use { readLimited(it) }.orEmpty())
+            if (code == HttpURLConnection.HTTP_OK) {
+                val ok = RemoteStatus.parse(connection.inputStream.use { readLimited(it) })
+                return ok ?: if (signed) RemoteResult.Unreachable else RemoteResult.Refused(code)
             }
-            if (code != HttpURLConnection.HTTP_OK) return RemoteResult.Refused(code)
-            RemoteStatus.parse(connection.inputStream.use { readLimited(it) }) ?: RemoteResult.Refused(code)
+            if (!signed) return if (code == HttpURLConnection.HTTP_NOT_FOUND) RemoteResult.LinkChanged else RemoteResult.Refused(code)
+            // Any answer that is not this PC's own (another device's 404, HTML, an unknown code) counts as no answer at this address.
+            val body = connection.errorStream?.use { readLimited(it) }.orEmpty()
+            when (code) {
+                HttpURLConnection.HTTP_NOT_FOUND -> if (RemoteStatus.isLinkOf(body, pc.id)) RemoteResult.LinkChanged else RemoteResult.Unreachable
+                HttpURLConnection.HTTP_CONFLICT -> RemoteStatus.parseConflict(body) ?: RemoteResult.Unreachable
+                else -> RemoteResult.Unreachable
+            }
         } catch (_: IOException) {
             RemoteResult.Unreachable
         } catch (_: SecurityException) {

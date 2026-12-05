@@ -25,7 +25,7 @@ namespace CodexUsageMeter
             VerifyServer();
             report("PASS phone remote server: secret path only, GET status with id/name/version (UTF-8), POST-only actions, remote header required everywhere, old web page paths gone, one action per request, 404/403/405/413 rejections, whole-request deadline for slow senders");
             VerifySignedApi();
-            report("PASS phone remote signed API: docs test vector, status with api/mac/outside address, wake only when signed, wrong id/signature/path/token or missing headers 404, clock beyond 300 s 409 with the PC time, replayed nonce 409, unsigned secret path refused from internet addresses");
+            report("PASS phone remote signed API: docs test vector, status with api/mac/outside address, wake only when signed, wrong id/signature/path/token or missing headers 404 (signed refusals name this meter, none before its id is set), signed-only screen on, Windows wake list read for arming, clock beyond 300 s 409 with the PC time, replayed nonce 409, unsigned secret path refused from internet addresses");
             VerifyRouter();
             report("PASS phone remote router: SSDP location parsed, WAN IP service found in the description, TCP and UDP-to-9 forwarding on the first port no other PC holds, own forwarding reused, carrier NAT address reported, close removes only this PC's forwarding");
             VerifyKeepAwake();
@@ -94,7 +94,7 @@ namespace CodexUsageMeter
                     }
                     Require(closed && waited.ElapsedMilliseconds < 1500, "a trickling request kept its connection past the whole-request deadline: " + waited.ElapsedMilliseconds + " ms");
                 }
-                server.SetStatus("Ab_9-xYz012", "데스크톱 \"메인\"", "1.9.31", "", null, 0);
+                server.SetStatus("Ab_9-xYz012", "데스크톱 \"메인\"", "1.9.31", "", null, 0, "");
                 Response status = Send(port, "GET " + prefix + "status HTTP/1.1", "X-Codex-Remote: 1");
                 Dictionary<string, object> body = status.Status == 200 ? new System.Web.Script.Serialization.JavaScriptSerializer().Deserialize<Dictionary<string, object>>(status.Text) : null;
                 Require(body != null && status.Head.Contains("application/json; charset=utf-8") && (string)body["status"] == "ok" && (string)body["id"] == "Ab_9-xYz012" &&
@@ -147,20 +147,27 @@ namespace CodexUsageMeter
                 server.Clock = () => now;
                 int port = server.Port;
                 const string id = "Ab_9-xYz012", root = "/s/" + id + "/";
-                Require(Send(port, "GET " + root + "status HTTP/1.1", Signed("GET", root + "status", now, "statusbeforeid000", Token)).Status == 404, "the signed path answered before the PC id was set");
-                server.SetStatus(id, "데스크톱", "1.9.31", "10:FF:E0:CE:8F:0E", "myhome.iptime.org", 43132);
+                Response early = Send(port, "GET " + root + "status HTTP/1.1", Signed("GET", root + "status", now, "statusbeforeid000", Token));
+                Require(early.Status == 404 && early.Text == "not found", "the signed path answered, or named a PC, before the PC id was set: " + early.Text);
+                server.SetStatus(id, "데스크톱", "1.9.31", "10:FF:E0:CE:8F:0E", "myhome.iptime.org", 43132, "off");
                 Response status = Send(port, "GET " + root + "status HTTP/1.1", Signed("GET", root + "status", now, "statusnonce00001", Token));
                 Dictionary<string, object> body = status.Status == 200 ? new System.Web.Script.Serialization.JavaScriptSerializer().Deserialize<Dictionary<string, object>>(status.Text) : null;
                 Require(body != null && (string)body["id"] == id && (int)body["api"] == 2 && (string)body["mac"] == "10:FF:E0:CE:8F:0E" && (string)body["publicHost"] == "myhome.iptime.org" &&
-                    (int)body["publicPort"] == 43132 && (int)body["wakePort"] == 43132, "the signed status lacks the wake and outside fields: " + status.Text);
+                    (int)body["publicPort"] == 43132 && (int)body["wakePort"] == 43132 && (string)body["screen"] == "off", "the signed status lacks the wake, outside or screen fields: " + status.Text);
                 Require(Send(port, "GET " + root + "status?x=1 HTTP/1.1", Signed("GET", root + "status", now, "statusnonce00002", Token)).Status == 200, "a query string broke the signed path");
-                server.SetStatus(id, "데스크톱", "1.9.31", "", null, 43132);
+                server.SetStatus(id, "데스크톱", "1.9.31", "", null, 43132, "");
                 body = new System.Web.Script.Serialization.JavaScriptSerializer().Deserialize<Dictionary<string, object>>(Send(port, "GET /r/" + Token + "/status HTTP/1.1", "X-Codex-Remote: 1").Text);
                 Require((string)body["publicHost"] == "" && (int)body["publicPort"] == 0 && (int)body["wakePort"] == 0 && (int)body["api"] == 2, "outside fields were not empty while outside use is off");
 
                 string[] good = Signed("POST", root + "sleep", now, "sleepnonce000001", Token);
-                Require(Send(port, "POST /s/Xx_9-xYz012/sleep HTTP/1.1", Signed("POST", "/s/Xx_9-xYz012/sleep", now, "wrongidnonce0001", Token)).Status == 404, "a wrong PC id was accepted");
-                Require(Send(port, "POST " + root + "sleep HTTP/1.1", Signed("POST", root + "sleep", now, "othertokennonce1", "ZZZZEfGhIjKlMnOpQrStUv")).Status == 404, "a signature with another secret was accepted");
+                // Refusals on the signed path name this meter, so the app can tell them from a stranger's 404.
+                const string linkBody = "{\"status\":\"link\",\"id\":\"" + id + "\"}";
+                // A wrong PC id learns nothing, not even this meter's id.
+                Response wrongId = Send(port, "POST /s/Xx_9-xYz012/sleep HTTP/1.1", Signed("POST", "/s/Xx_9-xYz012/sleep", now, "wrongidnonce0001", Token));
+                Require(wrongId.Status == 404 && wrongId.Text == "not found", "a wrong PC id was accepted or told this meter's id: " + wrongId.Text);
+                Response otherSecret = Send(port, "POST " + root + "sleep HTTP/1.1", Signed("POST", root + "sleep", now, "othertokennonce1", "ZZZZEfGhIjKlMnOpQrStUv"));
+                Require(otherSecret.Status == 404 && otherSecret.Text == linkBody, "a signature with another secret was accepted or not answered as a changed link: " + otherSecret.Text);
+                Require(Send(port, "POST /r/" + Token + "/screen-on HTTP/1.1", "X-Codex-Remote: 1").Status == 404, "screen on ran through the unsigned secret path");
                 Require(Send(port, "POST " + root + "screen-off HTTP/1.1", good).Status == 404, "a signature for another action was accepted");
                 Require(Send(port, "POST " + root + "sleep HTTP/1.1", good[0], good[1], good[2]).Status == 404, "a request without a signature was accepted");
                 Require(Send(port, "POST " + root + "sleep HTTP/1.1", Signed("POST", root + "sleep", now, "short", Token)).Status == 404, "a short nonce was accepted");
@@ -173,10 +180,17 @@ namespace CodexUsageMeter
                 Response replay = Send(port, "POST " + root + "sleep HTTP/1.1", good);
                 Require(replay.Status == 409 && replay.Text == "{\"status\":\"replay\"}", "a replayed request was not refused: " + replay.Status);
                 Require(Send(port, "POST " + root + "wake HTTP/1.1", Signed("POST", root + "wake", now + 300, "wakenonce0000001", Token)).Status == 200, "a signed wake 300 s ahead was not accepted");
+                Require(Send(port, "POST " + root + "screen-on HTTP/1.1", Signed("POST", root + "screen-on", now, "screenonnonce001", Token)).Status == 200, "a signed screen on was not accepted");
                 server.Token = "NewNewNewNewNewNewNewNe";
                 Require(Send(port, "POST " + root + "sleep HTTP/1.1", Signed("POST", root + "sleep", now, "afterrenewnonce1", Token)).Status == 404, "the old secret still signed after renewal");
-                lock (actions) Require(actions.Count == 2 && actions[0] == "sleep" && actions[1] == "wake", "signed requests did not run exactly their actions: " + String.Join(",", actions));
+                lock (actions) Require(actions.Count == 3 && actions[0] == "sleep" && actions[1] == "wake" && actions[2] == "screen-on", "signed requests did not run exactly their actions: " + String.Join(",", actions));
             }
+            const string armed = "HID 키보드 장치\r\nRealtek PCIe 2.5GbE Family Controller \r\nHID 규격 마우스 (001)\r\n\r\n";
+            Require(PhoneRemoteWake.ListedArmed(armed, "Realtek PCIe 2.5GbE Family Controller") && !PhoneRemoteWake.ListedArmed(armed, "Realtek PCIe 2.5GbE Family Controller #2") &&
+                !PhoneRemoteWake.ListedArmed("없음\r\n", "Realtek PCIe 2.5GbE Family Controller") && !PhoneRemoteWake.ListedArmed(armed, null),
+                "the network card's wake arming was not read from Windows' wake list");
+            Require(new PhoneRemoteWake.Card { Armed = true }.Ready && !new PhoneRemoteWake.Card().Ready && !new PhoneRemoteWake.Card { Armed = true, PatternWake = true }.Ready &&
+                !new PhoneRemoteWake.Card { Armed = true, MagicPacket = false }.Ready, "wake readiness ignored the arming, the magic packet or pattern wake");
         }
 
         private static void VerifyRouter()
@@ -342,7 +356,15 @@ namespace CodexUsageMeter
             PhoneRemoteWake.Card card = new PhoneRemoteWake.Card { Mac = "10:FF:E0:CE:8F:0E", Name = "Test NIC", Alias = "이더넷", Wired = true };
             int wakeRequests = 0;
             store.FindCard = address => card;
-            store.AllowWake = asked => { wakeRequests++; card = new PhoneRemoteWake.Card { Mac = asked.Mac, Name = asked.Name, Alias = asked.Alias, Wired = true, WakeEnabled = true }; return true; };
+            // First: the prompt is declined; second: powercfg fails (BIOS or driver), card unarmed; third: armed but pattern wake on; fourth: ready.
+            store.AllowWake = asked =>
+            {
+                wakeRequests++;
+                if (wakeRequests == 1) return null;
+                if (wakeRequests >= 3) card = new PhoneRemoteWake.Card { Mac = asked.Mac, Name = asked.Name, Alias = asked.Alias, Wired = true, Armed = true, PatternWake = wakeRequests == 3 };
+                return wakeRequests == 2 ? 1 : 0;
+            };
+            int screenOns = 0;
             Func<string> lastRouterCall = () => { lock (routerCalls) return routerCalls.Count == 0 ? "" : routerCalls[routerCalls.Count - 1]; };
             Window window = DashboardController.LoadWindow();
             CheckBox toggle = (CheckBox)window.FindName("PhoneRemoteCheckBox");
@@ -351,7 +373,7 @@ namespace CodexUsageMeter
             Process child = null;
             try
             {
-                using (PhoneRemoteSettings settings = new PhoneRemoteSettings(window, store, line => { }, () => { }, () => { }))
+                using (PhoneRemoteSettings settings = new PhoneRemoteSettings(window, store, line => { }, () => { }, () => { }, () => screenOns++))
                 {
                     Func<string> link = () => settings.PairLink ?? "";
                     settings.Enable();
@@ -385,8 +407,27 @@ namespace CodexUsageMeter
                         lastRouterCall() == "" && wakeButton.Visibility == Visibility.Visible && wakeText.Text.Contains("관리자"),
                         "with outside use off the status lacked the MAC, the router was touched or the disabled wake was not offered");
                     wakeButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-                    Require(WaitFor(window, () => wakeButton.Visibility != Visibility.Visible && wakeText.Text.Contains("준비됨")) && wakeRequests == 1,
+                    Require(WaitFor(window, () => wakeRequests == 1 && wakeButton.IsEnabled) && !wakeText.Text.Contains("BIOS") && wakeButton.Visibility == Visibility.Visible,
+                        "a declined administrator prompt was taken for a refusal by the BIOS: " + wakeText.Text);
+                    wakeButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                    Require(WaitFor(window, () => wakeRequests == 2 && wakeText.Text.Contains("BIOS")) && wakeButton.Visibility == Visibility.Visible,
+                        "a card Windows refused to arm was not explained: " + wakeText.Text);
+                    wakeButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                    Require(WaitFor(window, () => wakeRequests == 3 && wakeText.Text.Contains("패턴")) && wakeButton.Visibility == Visibility.Visible,
+                        "pattern wake was not offered to switch off: " + wakeText.Text);
+                    wakeButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                    Require(WaitFor(window, () => wakeButton.Visibility != Visibility.Visible && wakeText.Text.Contains("준비됨")) && wakeRequests == 4,
                         "allowing wake did not refresh the wake state");
+
+                    // Windows sends the display state once at registration; later changes reach the status.
+                    Require(WaitFor(window, () => (string)status(token())["screen"] != ""), "Windows' display state never reached the status");
+                    settings.ScreenChanged(0);
+                    Require((string)status(token())["screen"] == "off", "a turned-off display was not reported");
+                    settings.ScreenChanged(2);
+                    Require((string)status(token())["screen"] == "on", "a dimmed display was not reported as on");
+                    string onPath = "/s/" + id + "/screen-on";
+                    Require(Send(port, "POST " + onPath + " HTTP/1.1", Signed("POST", onPath, DateTimeOffset.UtcNow.ToUnixTimeSeconds(), "lifecyclescreenon1", token())).Status == 200 &&
+                        WaitFor(window, () => screenOns == 1), "a signed screen on did not turn the screen on");
                     external.IsChecked = true;
                     Require(WaitFor(window, () => (string)status(token())["publicHost"] == "203.0.113.7") && values[PhoneRemoteStore.ExternalKey] == "1" &&
                         lastRouterCall() == "open 127.0.0.1 " + port + " " + id && (int)status(token())["publicPort"] == 43132 && (int)status(token())["wakePort"] == 43132 &&

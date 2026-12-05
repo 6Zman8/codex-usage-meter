@@ -1,1 +1,1 @@
-Phone remote works outside home (router port opened automatically) and can wake a sleeping PC.
+Phone remote: wake readiness fixed, toggle buttons for screen and sleep, no false re-pair prompts.

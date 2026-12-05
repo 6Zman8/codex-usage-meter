@@ -6,11 +6,13 @@ boots the AVD without a window or audio, and then, through adb only:
   * shows the first-run screen, pairs two PCs with the codexmeter://pair deep link (allowing the
     Android 17 nearby devices prompt), and checks the name comes from GET /status ("PC" until then);
   * holds 화면 끄기 and 절전 against the stubs (and checks a short press sends nothing);
-  * covers an unreachable PC, a renewed link (404) fixed by re-scanning, a rename the meter name must
+  * toggles 화면 끄기 / 화면 켜기 in place with the status field `screen`;
+  * covers an unreachable PC, a renewed link (404 with the link body) fixed by re-scanning, a rename the meter name must
     not overwrite, reordering and deleting, the remembered PC after a restart;
   * offers an update, refuses an APK whose SHA-256 does not match, then installs the verified one;
   * talks signed v2 requests to a v2 stub and v1 to a legacy one, falls back to the outside address when the
-    home address is gone, shows the clock-skew message, and wakes a "sleeping" PC with the magic packet.
+    home address answers a foreign 404, shows the clock-skew message, puts the PC to sleep and wakes it with the
+    magic packet from the same button slot (절전 → 절전 해제).
 Screenshots land in <out>/screens. Everything it started (stubs, emulator, adb server) is stopped.
 
   py -3 android/tools/emulator_check.py [--avd codexremote-api37] [--out work/phone-app]
@@ -81,6 +83,9 @@ class StubMeter:
         self.omit_api = False  # a status answer without "api", as a downgrading impostor or an old meter would give
         self.hide_public = False  # the short startup gap in which the meter reports no outside address yet
         self.v1_requests = 0  # requests that came through /r/<token>/
+        self.screen = "on"  # the screen state a v2 meter reports; screen-off / screen-on switch it
+        self.home_down = False  # the home port stays away (phone outside, or another device answers there)
+        self.woke = False  # the HTTP side came back after a magic packet
         self.magic_packets = 0
         self.bad_packets = 0
         self.served = []  # (time, method, resource, HTTP code) of every answer, for failure reports
@@ -92,7 +97,8 @@ class StubMeter:
         if self.v2:
             outside = bool(self.public_port) and not self.hide_public
             body.update({"api": 2, "mac": self.mac, "publicHost": HOST_FROM_EMULATOR if outside else "",
-                         "publicPort": self.public_port if outside else 0, "wakePort": self.wake_port if outside else 0})
+                         "publicPort": self.public_port if outside else 0, "wakePort": self.wake_port if outside else 0,
+                         "screen": self.screen})
             if self.omit_api:
                 del body["api"]
         return json.dumps(body, ensure_ascii=False)
@@ -132,13 +138,13 @@ class StubMeter:
             def route(self, method):
                 path = self.path.split("?")[0]
                 parts = path.split("/")
-                signed = len(parts) == 4 and not parts[0] and parts[1] == "s"
+                signed = len(parts) == 4 and not parts[0] and parts[1] == "s" and meter.v2
                 if len(parts) != 4 or parts[0] or parts[1] not in ("r", "s") or (parts[1] == "s" and not meter.v2) \
                         or parts[2] != (meter.pc_id if signed else meter.token):
-                    return self.reply(404, "text/plain", b"not found")
+                    return self.not_found(link=False)
                 resource = parts[3]
-                if resource not in ("status", "screen-off", "sleep") + (("wake",) if signed else ()):
-                    return self.reply(404, "text/plain", b"not found")
+                if resource not in ("status", "screen-off", "sleep") + (("wake", "screen-on") if signed else ()):
+                    return self.not_found(link=False)
                 if method != ("GET" if resource == "status" else "POST"):
                     return self.reply(405, "text/plain", b"method not allowed")
                 if "Transfer-Encoding" in self.headers or self.headers.get("Content-Length", "0") != "0":
@@ -150,7 +156,7 @@ class StubMeter:
                     if refusal:
                         code, body = refusal
                         if body is None:
-                            return self.reply(404, "text/plain", b"not found")
+                            return self.not_found(link=True)
                         return self.reply(code, "application/json", json.dumps(body).encode("utf-8"))
                     meter.signed_requests.append((method, resource))
                 else:
@@ -160,7 +166,15 @@ class StubMeter:
                 meter.hits[port] = meter.hits.get(port, 0) + 1
                 if resource == "status":
                     return self.reply(200, "application/json; charset=utf-8", meter.status_json().encode("utf-8"))
+                if resource in ("screen-off", "screen-on"):
+                    meter.screen = "off" if resource == "screen-off" else "on"
                 self.reply(200, "application/json", b'{"status":"ok"}')
+
+            def not_found(self, link):
+                """A 1.10.1 meter sends the link body (its own pcId) only for its pcId with a wrong signature; else plain not found."""
+                if link:
+                    return self.reply(404, "application/json", json.dumps({"status": "link", "id": meter.pc_id}).encode("utf-8"))
+                return self.reply(404, "text/plain", b"not found")
 
             def reply(self, code, kind, body):
                 meter.served.append((time.strftime("%H:%M:%S"), self.command, self.path.split("/")[-1], code))
@@ -173,7 +187,7 @@ class StubMeter:
             def log_message(self, *args):
                 pass
 
-        for port in (self.port, self.public_port):
+        for port in (None if self.home_down else self.port, self.public_port):
             if port and port not in self.servers:
                 server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
                 threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -199,10 +213,15 @@ class StubMeter:
             self.magic_packets += 1
             log(f"stub meter {self.name}: magic packet #{self.magic_packets}")
             if self.magic_packets == 1:
-                threading.Timer(self.wake_delay, self.start_http).start()
+                threading.Timer(self.wake_delay, self.wake_up).start()
+
+    def wake_up(self):
+        self.woke = True
+        self.start_http()
 
     def stop_lan(self):
         """Only the home port goes away, as when the phone is outside; the outside port keeps answering."""
+        self.home_down = True
         self.stop_port(self.port)
 
     def stop_port(self, port):
@@ -224,6 +243,40 @@ class StubMeter:
 
     def count(self, method, resource):
         return self.requests.count((method, resource))
+
+
+class ForeignDevice:
+    """Someone else's device at the PC's home address (a foreign network on the same subnet): 404 HTML for everything."""
+
+    def __init__(self, port):
+        self.port, self.hits = port, 0
+        device = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def answer(self):
+                device.hits += 1
+                body = b"<html><body><h1>404 Not Found</h1></body></html>"
+                self.send_response(404)
+                self.send_header("Content-Type", "text/html")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            do_GET = do_POST = answer
+
+            def log_message(self, *args):
+                pass
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        log(f"foreign device answering 404 on 127.0.0.1:{port}")
+
+    def stop(self):
+        if self.server:
+            self.server.shutdown()
+            self.server.server_close()
+            self.server = None
+            log(f"foreign device stopped on {self.port}")
 
 
 class UpdateServer:
@@ -274,7 +327,7 @@ def build(out):
     copy = Path(tempfile.mkdtemp(prefix="remote-next-"))
     try:
         shutil.copytree(ANDROID, copy / "android", ignore=shutil.ignore_patterns("build", ".gradle", ".kotlin", "local.properties"))
-        (copy / "android/version.properties").write_text(f"versionCode={code + 1}\nversionName=1.1.1\n")
+        (copy / "android/version.properties").write_text(f"versionCode={code + 1}\nversionName=1.1.2\n")
         gradle(copy / "android", ":app:assembleDebug", url)
         v2 = apks / "remote-next.apk"
         shutil.copy2(copy / "android/app/build/outputs/apk/debug/CodexMeterRemote-debug.apk", v2)
@@ -507,7 +560,7 @@ def run(out, avd, skip_build):
         expect("연결 안 됨" in tab("PC")["text"], "an unreachable new PC shows the placeholder name 'PC' and 연결 안 됨")
         expect(count("연결되면 누를 수 있습니다") == 2, "both buttons are disabled for the unreachable PC")
         find("다시 확인")
-        find("QR 다시 찍기")
+        expect("QR 다시 찍기" not in texts(), "an unreachable PC is not told to re-scan the QR code")
         screenshot(out, "D-unreachable-new-pc")
 
         laptop.start()
@@ -530,6 +583,22 @@ def run(out, avd, skip_build):
         expect(("POST", "screen-off") in desktop.signed_requests and ("GET", "status") in desktop.signed_requests,
                "the v2 desktop was asked through signed /s/<pcId>/ requests (valid HMAC, time and nonce) once its status said api 2")
         screenshot(out, "C-done")
+
+        # The screen button toggles in place: 화면 켜기 sends screen-on and turns back into 화면 끄기.
+        find(desc="화면 켜기", exact=True, timeout=3)
+        expect("화면 끄기" not in texts(), "after the screen went off the same slot shows 화면 켜기 at once, and only two buttons")
+        time.sleep(5)
+        expect("화면 켜기" in texts(), "the next status poll (screen \"off\") keeps 화면 켜기")
+        hold(find(desc="화면 켜기", exact=True), 2.0)
+        find("데스크톱 화면을 켰습니다.")
+        expect(("POST", "screen-on") in desktop.signed_requests and desktop.screen == "on", "holding 화면 켜기 sent the signed POST /screen-on")
+        find(desc="화면 끄기", exact=True, timeout=3)
+        # Windows turning the screen off by itself shows up through the status field.
+        desktop.screen = "off"
+        find(desc="화면 켜기", exact=True, timeout=12)
+        desktop.screen = "on"
+        find(desc="화면 끄기", exact=True, timeout=12)
+        log("ok: the left button follows the status field screen")
 
         # A short press drains the gauge and sends nothing.
         # One swipe in place keeps DOWN→UP at 0.25 s; separate `input` calls each take about a second to start.
@@ -619,11 +688,11 @@ def run(out, avd, skip_build):
         expect([t for t in texts() if t in ("Study", "데스크톱", "PC")] == ["Study", "데스크톱"], "삭제 removed the third PC and kept the others")
 
         # F · an update is offered; first a download whose hash does not match must never reach the installer.
-        server.publish(code + 1, "1.1.1", "0" * 64)
+        server.publish(code + 1, "1.1.2", "0" * 64)
         tap(find("업데이트 확인"))
-        find("새 버전 1.1.1이 나왔습니다", timeout=20)
+        find("새 버전 1.1.2가 나왔습니다", timeout=20)
         shell("input keyevent KEYCODE_BACK")
-        find("새 버전 1.1.1이 나왔습니다.")
+        find("새 버전 1.1.2가 나왔습니다.")
         tap(tab("데스크톱"))
         time.sleep(1)
         screenshot(out, "F-update")
@@ -633,7 +702,7 @@ def run(out, avd, skip_build):
         expect(PACKAGE in shell("dumpsys window | grep mCurrentFocus"), "a mismatched SHA-256 left the app in front; no installer was opened")
         screenshot(out, "F-update-rejected")
 
-        server.publish(code + 1, "1.1.1", v2_hash)
+        server.publish(code + 1, "1.1.2", v2_hash)
         shell(f"appops set {PACKAGE} REQUEST_INSTALL_PACKAGES allow")
         tap(find("다시 시도", exact=True))
         confirm = find(rid="android:id/button1", timeout=60)
@@ -662,7 +731,7 @@ def run(out, avd, skip_build):
         # G · outside the home network and waking a sleeping PC (v2): a PC with a MAC, an outside port and a wake port.
         # The stub's outside address is the same host (10.0.2.2) on another port, so "outside" means the home port is gone.
         pc = StubMeter("wakePc00001", "서버", 43133, "tokenWake0000000000001", v2=True,
-                       mac="AA:BB:CC:DD:EE:FF", public_port=43143, wake_port=43144)
+                       mac="AA:BB:CC:DD:EE:FF", public_port=43143, wake_port=43144, wake_delay=15)
         meters.append(pc)
         pc.start()
         deep_link(pc.link())
@@ -681,11 +750,17 @@ def run(out, avd, skip_build):
                "a status without api did not lower the stored api: no /r/<token>/ request was sent")
         pc.omit_api = False
 
-        # Home port gone: the app falls back to the outside address from the status answer, and acts through it.
+        # Outside, someone else's device answers 404 at the home address: the app moves on to the outside address
+        # from the status answer and acts through it, without taking the 404 for a renewed link.
         pc.stop_lan()
+        foreign = ForeignDevice(pc.port)
+        meters.append(foreign)
         outside = pc.hits.get(pc.public_port, 0)
         wait_until(lambda: pc.hits.get(pc.public_port, 0) > outside and "연결됨" in tab("서버")["text"],
-                   "with the home address gone the app reached the PC through publicHost:publicPort", lambda: f"stub answers: {pc.served[-8:]}")
+                   "with a foreign 404 at the home address the app reached the PC through publicHost:publicPort",
+                   lambda: f"stub answers: {pc.served[-8:]}")
+        expect(foreign.hits > 0 and "연결 정보가 바뀌었습니다" not in " ".join(texts()) and "QR 다시 찍기" not in texts(),
+               "the foreign 404 at the home address did not show the renewed-link notice")
         hold(find(desc="화면 끄기", exact=True), 2.0)
         find("서버 화면을 껐습니다.")
         expect(pc.count("POST", "screen-off") == 1, "화면 끄기 reached the PC through the outside address")
@@ -705,19 +780,35 @@ def run(out, avd, skip_build):
         pc.clock_offset = 0
         find("시계가 5분 넘게 차이 나서", gone=True, timeout=20)
 
-        # The PC goes to sleep (nothing answers); its LAN card wakes it on the magic packet sent to the outside wake port.
+        # 절전 puts the PC to sleep (then nothing answers) and the same slot turns into 절전 해제 at once.
+        hold(find(desc="절전", exact=True), 2.0)
+        find("서버가 절전에 들어갑니다.")
+        expect(pc.count("POST", "sleep") == 1, "절전 reached the PC through the outside address")
+        find(desc="절전 해제", exact=True, timeout=3)
         pc.stop(udp=False)
-        find("서버에 연결할 수 없습니다.", timeout=20)
-        expect(count("연결되면 누를 수 있습니다") == 2, "screen off and sleep are disabled for the unreachable PC")
-        wake_button = find(desc="PC 깨우기", exact=True)
+        log("ok: after the sleep the right button is 절전 해제 at once")
+        find("서버가 절전 중이거나 꺼져 있습니다.", timeout=5)
+        expect(len([n for n in nodes() if n["desc"] in ("화면 끄기", "화면 켜기", "절전", "절전 해제")]) == 2,
+               "there are still exactly two big buttons")
+        expect(count("연결되면 누를 수 있습니다") == 1, "only 화면 끄기 is disabled; 절전 해제 can be held")
+        time.sleep(9)  # two polls: the foreign 404 at home and the silent outside address
+        shown = " ".join(texts())
+        expect("서버가 절전 중이거나 꺼져 있습니다." in shown and "연결 정보가 바뀌었습니다" not in shown and "QR 다시 찍기" not in shown,
+               "a sleeping PC with a MAC is shown as asleep or off, without QR advice")
         screenshot(out, "G-wake")
-        hold(wake_button, 2.0, out, "G-waking", shot_after=0.3)
-        find("깨우는 중", timeout=10)
+
+        # Its LAN card wakes it on the magic packet sent to the outside wake port; the foreign 404 must not end the wait.
+        hold(find(desc="절전 해제", exact=True), 2.0, out, "G-waking", shot_after=0.3)
+        wait_until(lambda: any(re.fullmatch(r"깨우는 중… [1-9]\d*초", t) for t in texts()),
+                   "the 절전 해제 slot counts the wake's seconds", lambda: f"texts: {texts()}", timeout=10)
         wait_until(lambda: pc.magic_packets >= 1, "the magic packet (0xFF x6 + MAC x16) reached the wake port", lambda: f"bad packets: {pc.bad_packets}")
         expect(pc.bad_packets == 0, "every datagram the PC saw was a well-formed magic packet")
         screenshot(out, "G-waiting")
+        expect(not pc.woke and "깨어났습니다" not in " ".join(texts()) and "연결 정보가 바뀌었습니다" not in " ".join(texts()),
+               "before the PC came back, the foreign 404 neither ended the wake nor showed the renewed-link notice")
         find("서버가 깨어났습니다.", timeout=90)
-        expect(("POST", "wake") in pc.signed_requests, "once the PC answered, the app sent the signed POST /wake")
+        expect(pc.woke and ("POST", "wake") in pc.signed_requests, "once the PC answered, the app sent the signed POST /wake")
+        find(desc="절전", exact=True, timeout=3)
         screenshot(out, "G-woke")
         log("ALL CHECKS PASSED")
     finally:

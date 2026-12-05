@@ -12,6 +12,7 @@ using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Security;
 using System.Text;
+using System.Windows.Interop;
 using System.Windows.Threading;
 using System.Xml;
 
@@ -300,8 +301,32 @@ namespace CodexUsageMeter
         internal sealed class Card
         {
             internal string Mac = "", Name, Alias;
-            internal bool Wired, WakeEnabled;
+            // Armed: listed by Windows as a device that wakes the PC. The Device Manager checkbox alone was on while a
+            // Realtek 2.5GbE driver stayed unarmed. PatternWake also wakes the PC on ordinary traffic such as the phone's status checks.
+            internal bool Wired, Armed, MagicPacket = true, PatternWake;
+            internal bool Ready { get { return Armed && MagicPacket && !PatternWake; } }
         }
+
+        internal static bool ListedArmed(string powercfgOutput, string name)
+        {
+            return name != null && powercfgOutput.Split(new[] { "\r\n", "\n" }, StringSplitOptions.None).Any(line => String.Equals(line.Trim(), name, StringComparison.OrdinalIgnoreCase));
+        }
+
+        private static string ArmedDevices()
+        {
+            ProcessStartInfo start = new ProcessStartInfo("powercfg.exe", "/devicequery wake_armed")
+            {
+                UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, StandardOutputEncoding = Encoding.GetEncoding((int)GetOEMCP())
+            };
+            using (Process process = Process.Start(start))
+            {
+                string output = process.StandardOutput.ReadToEnd();
+                process.WaitForExit();
+                return output;
+            }
+        }
+
+        [DllImport("kernel32.dll")] private static extern uint GetOEMCP();
 
         internal static string Mac(PhysicalAddress address)
         {
@@ -320,34 +345,94 @@ namespace CodexUsageMeter
                 foreach (ManagementObject item in searcher.Get())
                     using (item) { card.Name = item["Name"] as string; device = item["PNPDeviceID"] as string; }
             if (device == null) return card;
-            // "Allow this device to wake the computer" in Device Manager; readable without elevation.
-            using (ManagementObjectSearcher searcher = new ManagementObjectSearcher(@"root\wmi", "SELECT InstanceName, Enable FROM MSPower_DeviceWakeEnable"))
+            card.Armed = ListedArmed(ArmedDevices(), card.Name);
+            // The driver's advanced properties; a keyword the driver does not expose keeps its default.
+            using (ManagementObjectSearcher searcher = new ManagementObjectSearcher(@"root\StandardCimv2",
+                "SELECT RegistryKeyword, RegistryValue FROM MSFT_NetAdapterAdvancedPropertySettingData WHERE Name = '" + card.Alias.Replace("\\", "\\\\").Replace("'", "\\'") + "'"))
                 foreach (ManagementObject item in searcher.Get())
                     using (item)
-                        if (((item["InstanceName"] as string) ?? "").StartsWith(device + "_", StringComparison.OrdinalIgnoreCase))
-                            card.WakeEnabled = item["Enable"] is bool && (bool)item["Enable"];
+                    {
+                        string keyword = item["RegistryKeyword"] as string;
+                        string[] value = item["RegistryValue"] as string[];
+                        bool on = value != null && value.Length > 0 && value[0] != "0";
+                        if (keyword == "*WakeOnMagicPacket") card.MagicPacket = on;
+                        else if (keyword == "*WakeOnPattern") card.PatternWake = on;
+                    }
             return card;
         }
 
-        // Wake on magic packets only: pattern wake also wakes the PC on ordinary traffic addressed to it.
-        internal static string Command(Card card)
+        // Magic packets only, then the device joins Windows' wake list. Names and keywords are compared exactly (the cmdlets'
+        // -Name and -RegistryKeyword are wildcards), and a changed property applies once the card restarted and is up again.
+        internal static string Script(Card card)
         {
-            return "/c powercfg /deviceenablewake \"" + card.Name + "\" && powershell -NoProfile -NonInteractive -Command \"Set-NetAdapterPowerManagement -Name '" +
-                card.Alias.Replace("'", "''") + "' -WakeOnMagicPacket Enabled -WakeOnPattern Disabled -ErrorAction Stop\"";
+            string alias = card.Alias.Replace("'", "''"), name = card.Name.Replace("'", "''");
+            return "$ErrorActionPreference = 'Stop'; $changed = $false\n" +
+                "$adapter = Get-NetAdapter | Where-Object { $_.Name -ceq '" + alias + "' }\n" +
+                "if (-not $adapter) { exit 3 }\n" +
+                "$properties = @($adapter | Get-NetAdapterAdvancedProperty)\n" +
+                "foreach ($pair in @(@('*WakeOnMagicPacket', '1'), @('*WakeOnPattern', '0'))) {\n" +
+                "  $property = $properties | Where-Object { $_.RegistryKeyword -ceq $pair[0] }\n" +
+                "  if ($property -and @($property.RegistryValue)[0] -ne $pair[1]) { $property | Set-NetAdapterAdvancedProperty -RegistryValue $pair[1] -NoRestart; $changed = $true } }\n" +
+                "if ($changed) {\n" +
+                "  $adapter | Restart-NetAdapter\n" +
+                "  for ($i = 0; $i -lt 30 -and (Get-NetAdapter | Where-Object { $_.Name -ceq '" + alias + "' }).Status -ne 'Up'; $i++) { Start-Sleep -Seconds 1 } }\n" +
+                "powercfg /deviceenablewake '" + name + "'\n" +
+                "exit $LASTEXITCODE";
         }
 
-        internal static bool Allow(Card card)
+        // The script's exit code, or null when the administrator prompt was declined.
+        internal static int? Allow(Card card)
         {
             try
             {
-                using (Process process = Process.Start(new ProcessStartInfo("cmd.exe", Command(card)) { UseShellExecute = true, Verb = "runas", WindowStyle = ProcessWindowStyle.Hidden }))
+                string encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(Script(card)));
+                using (Process process = Process.Start(new ProcessStartInfo("powershell.exe", "-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " + encoded)
+                    { UseShellExecute = true, Verb = "runas", WindowStyle = ProcessWindowStyle.Hidden }))
                 {
                     process.WaitForExit();
-                    return process.ExitCode == 0;
+                    return process.ExitCode;
                 }
             }
-            catch (Win32Exception) { return false; } // The user declined the administrator prompt.
+            catch (Win32Exception) { return null; }
         }
+    }
+
+    // Windows reports the console display state (0 off, 1 on, 2 dimmed) to a registered window, once at
+    // registration and on every change. A hidden window of its own keeps the dashboard window's creation untouched.
+    internal sealed class PhoneRemoteDisplay : IDisposable
+    {
+        private const int WmPowerBroadcast = 0x0218, PbtPowerSettingChange = 0x8013;
+        private static readonly Guid ConsoleDisplayState = new Guid("6FE69556-704A-47A0-8F24-C28D936FDA47");
+        private readonly HwndSource _source;
+        private readonly Action<int> _changed;
+        private readonly IntPtr _registration;
+
+        internal PhoneRemoteDisplay(Action<int> changed)
+        {
+            _changed = changed;
+            _source = new HwndSource(new HwndSourceParameters("CodexUsageMeter.DisplayState") { Width = 0, Height = 0, WindowStyle = unchecked((int)0x80000000), ExtendedWindowStyle = 0x08000080 });
+            _source.AddHook(Hook);
+            Guid setting = ConsoleDisplayState;
+            _registration = RegisterPowerSettingNotification(_source.Handle, ref setting, 0);
+        }
+
+        private IntPtr Hook(IntPtr window, int message, IntPtr wParam, IntPtr lParam, ref bool handled)
+        {
+            if (message == WmPowerBroadcast && wParam.ToInt64() == PbtPowerSettingChange && lParam != IntPtr.Zero &&
+                (Guid)Marshal.PtrToStructure(lParam, typeof(Guid)) == ConsoleDisplayState)
+                _changed(Marshal.ReadInt32(lParam, 20));
+            return IntPtr.Zero;
+        }
+
+        public void Dispose()
+        {
+            if (_registration != IntPtr.Zero) UnregisterPowerSettingNotification(_registration);
+            _source.RemoveHook(Hook);
+            _source.Dispose();
+        }
+
+        [DllImport("user32.dll", SetLastError = true)] private static extern IntPtr RegisterPowerSettingNotification(IntPtr recipient, ref Guid setting, int flags);
+        [DllImport("user32.dll")] private static extern bool UnregisterPowerSettingNotification(IntPtr handle);
     }
 
     // A Wake-on-LAN wake is unattended: Windows sleeps again after 2 minutes without input. After the phone's
