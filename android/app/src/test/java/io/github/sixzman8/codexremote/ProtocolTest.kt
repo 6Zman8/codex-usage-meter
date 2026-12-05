@@ -131,6 +131,16 @@ class ProtocolTest {
     }
 
     @Test
+    fun theWakeFieldIsAKnownValueUnknownOrNotReported() {
+        fun wake(field: String) = RemoteStatus.parse("""{"status":"ok","id":"i","name":"n","api":2$field}""")?.wake
+        assertEquals("ready", wake(""","wake":"ready""""))
+        assertEquals("wireless", wake(""","wake":"wireless""""))
+        assertEquals("unarmed", wake(""","wake":"unarmed""""))
+        assertEquals("", wake(""","wake":"maybe""""))
+        assertNull(wake(""))
+    }
+
+    @Test
     fun theScreenStateIsOnOffUnknownOrNotReported() {
         fun screen(field: String) = RemoteStatus.parse("""{"status":"ok","id":"i","name":"n","api":2$field}""")?.screen
         assertEquals("off", screen(""","screen":"off""""))

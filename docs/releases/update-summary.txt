@@ -1,1 +1,1 @@
-Phone remote: wake readiness fixed, toggle buttons for screen and sleep, no false re-pair prompts.
+Phone remote: wake offered only for PCs that can be woken, and a tap cancels waking.

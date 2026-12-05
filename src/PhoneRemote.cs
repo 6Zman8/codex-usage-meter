@@ -70,13 +70,13 @@ namespace CodexUsageMeter
 
         // What GET status answers: the PC id and name the app shows, the MAC it wakes, the address it uses outside
         // and whether the screen is on ("on", "off" or "" when unknown).
-        internal void SetStatus(string id, string name, string version, string mac, string publicHost, int publicPort, string screen)
+        internal void SetStatus(string id, string name, string version, string mac, string publicHost, int publicPort, string screen, string wake)
         {
             _id = id;
             _status = Encoding.UTF8.GetBytes(new JavaScriptSerializer().Serialize(new Dictionary<string, object> {
                 { "status", "ok" }, { "id", id }, { "name", name }, { "version", version }, { "api", 2 }, { "mac", mac ?? "" },
                 { "publicHost", publicHost ?? "" }, { "publicPort", publicHost == null ? 0 : publicPort }, { "wakePort", publicHost == null ? 0 : publicPort },
-                { "screen", screen ?? "" } }));
+                { "screen", screen ?? "" }, { "wake", wake ?? "" } }));
         }
 
         internal static string Sign(string token, string method, string path, string time, string nonce)
@@ -593,7 +593,7 @@ namespace CodexUsageMeter
             if (_server == null) return;
             PhoneRemoteRouter.Opening published = _external.IsChecked == true ? _published : null;
             _server.SetStatus(_store.Ensure(PhoneRemoteStore.IdKey, PhoneRemoteServer.NewId), _store.Name(), _store.Version, _card == null ? "" : _card.Mac,
-                published == null ? null : PublicHost() ?? published.Address, published == null ? 0 : published.Port, _screen);
+                published == null ? null : PublicHost() ?? published.Address, published == null ? 0 : published.Port, _screen, PhoneRemoteWake.State(_card));
         }
 
         // Called with Windows' display state: 0 off, 1 on, 2 dimmed (still on).

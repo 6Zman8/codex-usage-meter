@@ -12,7 +12,8 @@ boots the AVD without a window or audio, and then, through adb only:
   * offers an update, refuses an APK whose SHA-256 does not match, then installs the verified one;
   * talks signed v2 requests to a v2 stub and v1 to a legacy one, falls back to the outside address when the
     home address answers a foreign 404, shows the clock-skew message, puts the PC to sleep and wakes it with the
-    magic packet from the same button slot (절전 → 절전 해제).
+    magic packet from the same button slot (절전 → 절전 해제), cancels a wake with one tap, and keeps a Wi-Fi PC
+    (status wake "wireless") at a disabled 절전 after its sleep.
 Screenshots land in <out>/screens. Everything it started (stubs, emulator, adb server) is stopped.
 
   py -3 android/tools/emulator_check.py [--avd codexremote-api37] [--out work/phone-app]
@@ -72,9 +73,12 @@ class StubMeter:
     its home port and a UDP wake port that starts the HTTP side `wake_delay` seconds after a valid magic packet.
     """
 
-    def __init__(self, pc_id, name, port, token, v2=False, mac="", public_port=0, wake_port=0, wake_delay=6):
+    def __init__(self, pc_id, name, port, token, v2=False, mac="", public_port=0, wake_port=0, wake_delay=6, wake=None):
         self.pc_id, self.name, self.port, self.token = pc_id, name, port, token
         self.v2, self.mac, self.public_port, self.wake_port, self.wake_delay = v2, mac, public_port, wake_port, wake_delay
+        self.wake = wake  # the status field wake (meter 1.10.2+); None leaves it out like an older meter
+        self.wakeable = True  # False: magic packets arrive but the PC never wakes
+        self.ignored_packets = 0
         self.requests = []  # (method, resource) of every request that reached an action or status
         self.signed_requests = []  # the same for requests that came through /s/
         self.hits = {}  # server port -> requests that reached it
@@ -99,6 +103,8 @@ class StubMeter:
             body.update({"api": 2, "mac": self.mac, "publicHost": HOST_FROM_EMULATOR if outside else "",
                          "publicPort": self.public_port if outside else 0, "wakePort": self.wake_port if outside else 0,
                          "screen": self.screen})
+            if self.wake is not None:
+                body["wake"] = self.wake
             if self.omit_api:
                 del body["api"]
         return json.dumps(body, ensure_ascii=False)
@@ -210,6 +216,9 @@ class StubMeter:
             if data != b"\xff" * 6 + mac * 16:
                 self.bad_packets += 1
                 continue
+            if not self.wakeable:
+                self.ignored_packets += 1
+                continue
             self.magic_packets += 1
             log(f"stub meter {self.name}: magic packet #{self.magic_packets}")
             if self.magic_packets == 1:
@@ -249,12 +258,13 @@ class ForeignDevice:
     """Someone else's device at the PC's home address (a foreign network on the same subnet): 404 HTML for everything."""
 
     def __init__(self, port):
-        self.port, self.hits = port, 0
+        self.port, self.hits, self.times = port, 0, []
         device = self
 
         class Handler(BaseHTTPRequestHandler):
             def answer(self):
                 device.hits += 1
+                device.times.append(time.time())
                 body = b"<html><body><h1>404 Not Found</h1></body></html>"
                 self.send_response(404)
                 self.send_header("Content-Type", "text/html")
@@ -327,7 +337,7 @@ def build(out):
     copy = Path(tempfile.mkdtemp(prefix="remote-next-"))
     try:
         shutil.copytree(ANDROID, copy / "android", ignore=shutil.ignore_patterns("build", ".gradle", ".kotlin", "local.properties"))
-        (copy / "android/version.properties").write_text(f"versionCode={code + 1}\nversionName=1.1.2\n")
+        (copy / "android/version.properties").write_text(f"versionCode={code + 1}\nversionName=1.1.3\n")
         gradle(copy / "android", ":app:assembleDebug", url)
         v2 = apks / "remote-next.apk"
         shutil.copy2(copy / "android/app/build/outputs/apk/debug/CodexMeterRemote-debug.apk", v2)
@@ -688,11 +698,11 @@ def run(out, avd, skip_build):
         expect([t for t in texts() if t in ("Study", "데스크톱", "PC")] == ["Study", "데스크톱"], "삭제 removed the third PC and kept the others")
 
         # F · an update is offered; first a download whose hash does not match must never reach the installer.
-        server.publish(code + 1, "1.1.2", "0" * 64)
+        server.publish(code + 1, "1.1.3", "0" * 64)
         tap(find("업데이트 확인"))
-        find("새 버전 1.1.2가 나왔습니다", timeout=20)
+        find("새 버전 1.1.3이 나왔습니다", timeout=20)
         shell("input keyevent KEYCODE_BACK")
-        find("새 버전 1.1.2가 나왔습니다.")
+        find("새 버전 1.1.3이 나왔습니다.")
         tap(tab("데스크톱"))
         time.sleep(1)
         screenshot(out, "F-update")
@@ -702,7 +712,7 @@ def run(out, avd, skip_build):
         expect(PACKAGE in shell("dumpsys window | grep mCurrentFocus"), "a mismatched SHA-256 left the app in front; no installer was opened")
         screenshot(out, "F-update-rejected")
 
-        server.publish(code + 1, "1.1.2", v2_hash)
+        server.publish(code + 1, "1.1.3", v2_hash)
         shell(f"appops set {PACKAGE} REQUEST_INSTALL_PACKAGES allow")
         tap(find("다시 시도", exact=True))
         confirm = find(rid="android:id/button1", timeout=60)
@@ -731,7 +741,7 @@ def run(out, avd, skip_build):
         # G · outside the home network and waking a sleeping PC (v2): a PC with a MAC, an outside port and a wake port.
         # The stub's outside address is the same host (10.0.2.2) on another port, so "outside" means the home port is gone.
         pc = StubMeter("wakePc00001", "서버", 43133, "tokenWake0000000000001", v2=True,
-                       mac="AA:BB:CC:DD:EE:FF", public_port=43143, wake_port=43144, wake_delay=15)
+                       mac="AA:BB:CC:DD:EE:FF", public_port=43143, wake_port=43144, wake_delay=15, wake="ready")
         meters.append(pc)
         pc.start()
         deep_link(pc.link())
@@ -797,9 +807,31 @@ def run(out, avd, skip_build):
                "a sleeping PC with a MAC is shown as asleep or off, without QR advice")
         screenshot(out, "G-wake")
 
+        # While waking, one tap on the slot cancels: the status checks stop at once and the slot is 절전 해제 again.
+        pc.wakeable = False
+        started = time.time()
+        hold(find(desc="절전 해제", exact=True), 2.0)
+        wait_until(lambda: any(re.fullmatch(r"깨우는 중… [1-9]\d*초 · 눌러서 취소", t) for t in texts()),
+                   "the waking slot counts the seconds and offers 눌러서 취소", lambda: f"texts: {texts()}", timeout=10)
+        screenshot(out, "G-cancel")
+        tap(find(desc="절전 해제", exact=True))
+        tapped = time.time()
+        find("깨우기를 취소했습니다.", timeout=5)
+        find("꾹 누르기", timeout=5)
+        expect(not any("눌러서 취소" in t for t in texts()), "after the tap the slot is an idle 절전 해제 again")
+        time.sleep(12)
+        during = [b - a for a, b in zip(foreign.times, foreign.times[1:]) if started <= a and b <= tapped]
+        after = [t for t in foreign.times if t > tapped + 1.5]
+        after_gaps = [b - a for a, b in zip(after, after[1:])]
+        expect(during and min(during) < 3 and after_gaps and min(after_gaps) >= 3,
+               f"the wake's 2 s status checks stopped with the tap; only the 4 s poll is left "
+               f"(gaps while waking {[round(g, 1) for g in during]}, after {[round(g, 1) for g in after_gaps]})")
+        expect(pc.magic_packets == 0 and not pc.woke, "the cancelled wake woke nothing")
+        pc.wakeable = True
+
         # Its LAN card wakes it on the magic packet sent to the outside wake port; the foreign 404 must not end the wait.
         hold(find(desc="절전 해제", exact=True), 2.0, out, "G-waking", shot_after=0.3)
-        wait_until(lambda: any(re.fullmatch(r"깨우는 중… [1-9]\d*초", t) for t in texts()),
+        wait_until(lambda: any(re.fullmatch(r"깨우는 중… [1-9]\d*초 · 눌러서 취소", t) for t in texts()),
                    "the 절전 해제 slot counts the wake's seconds", lambda: f"texts: {texts()}", timeout=10)
         wait_until(lambda: pc.magic_packets >= 1, "the magic packet (0xFF x6 + MAC x16) reached the wake port", lambda: f"bad packets: {pc.bad_packets}")
         expect(pc.bad_packets == 0, "every datagram the PC saw was a well-formed magic packet")
@@ -810,6 +842,25 @@ def run(out, avd, skip_build):
         expect(pc.woke and ("POST", "wake") in pc.signed_requests, "once the PC answered, the app sent the signed POST /wake")
         find(desc="절전", exact=True, timeout=3)
         screenshot(out, "G-woke")
+
+        # A PC on Wi-Fi (wake "wireless") cannot be woken by a magic packet even though its MAC is known:
+        # after the sleep the right slot stays 절전, disabled, with the Wi-Fi text.
+        wifi = StubMeter("wifiPc00001", "무선", 43134, "tokenWifi0000000000001", v2=True, mac="11:22:33:44:55:66", wake="wireless")
+        meters.append(wifi)
+        wifi.start()
+        deep_link(wifi.link())
+        # Its tab is scrolled out of view (four PCs), so the enabled buttons tell that the selected PC is connected.
+        wait_until(lambda: count("꾹 누르기") == 2 and ("GET", "status") in wifi.signed_requests,
+                   "the Wi-Fi PC is paired and connected", lambda: f"stub answers: {wifi.served[-12:]}", timeout=30)
+        hold(find(desc="절전", exact=True), 2.0)
+        find("무선이 절전에 들어갑니다. 다시 켜려면 PC에서 키보드나 전원 버튼을 눌러 깨우세요.")
+        wifi.stop()
+        find("와이파이로 연결된 PC는 폰으로 깨울 수 없습니다. PC에서 키보드나 전원 버튼을 눌러 깨워 주세요.", timeout=10)
+        time.sleep(9)  # two polls
+        expect([n["desc"] for n in nodes() if n["desc"] in ("화면 끄기", "화면 켜기", "절전", "절전 해제")] == ["화면 끄기", "절전"]
+               and count("연결되면 누를 수 있습니다") == 2 and "와이파이로 연결된 PC는 폰으로 깨울 수 없습니다" in " ".join(texts()),
+               "the sleeping Wi-Fi PC keeps 절전 (disabled) in the right slot and the Wi-Fi text, with no 절전 해제")
+        screenshot(out, "G-wireless")
         log("ALL CHECKS PASSED")
     finally:
         for meter in meters:

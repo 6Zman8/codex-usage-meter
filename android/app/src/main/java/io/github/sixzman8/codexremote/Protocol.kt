@@ -51,6 +51,19 @@ object Addresses {
     fun homeBlocked(pc: Pc, homeAllowed: Boolean) = !homeAllowed && outside(pc) == null
 }
 
+/** The status field `wake` (meter 1.10.2+): whether the PC can be woken by a magic packet. */
+object Wake {
+    const val READY = "ready"
+    const val WIRELESS = "wireless"
+    const val UNARMED = "unarmed"
+
+    /** A known value, or `""` (unknown) for anything else. */
+    fun clean(value: String): String = value.takeIf { it == READY || it == WIRELESS || it == UNARMED } ?: ""
+
+    /** The last stored `wake` must be ready; a PC whose meter never sent `wake` (1.10.1 and older) is judged by its MAC. */
+    fun possible(pc: Pc): Boolean = pc.mac.isNotEmpty() && (pc.wake == null || pc.wake == READY)
+}
+
 /** Wake-on-LAN: the magic packet and where the app sends it. */
 object WakeOnLan {
     const val PORT = 9
@@ -121,6 +134,7 @@ object RemoteStatus {
             publicPort = if (publicHost.isEmpty()) 0 else json.optInt("publicPort", 0).takeIf { it in 1..65535 } ?: 0,
             wakePort = if (publicHost.isEmpty()) 0 else json.optInt("wakePort", 0).takeIf { it in 1..65535 } ?: 0,
             screen = if (json.has("screen")) json.string("screen").takeIf { it == "on" || it == "off" } ?: "" else null,
+            wake = if (json.has("wake")) Wake.clean(json.string("wake")) else null,
         )
     }
 

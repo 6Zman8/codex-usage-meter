@@ -1,6 +1,7 @@
 package io.github.sixzman8.codexremote
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
@@ -28,6 +29,8 @@ sealed interface RemoteResult {
         val viaOutside: Boolean = false,
         /** The meter's screen state `on`, `off` or `""` (unknown); null when the meter does not report it (1.10.0 and older). */
         val screen: String? = null,
+        /** `ready`, `wireless`, `unarmed` or `""` (unknown); null when the meter does not report it (1.10.1 and older). */
+        val wake: String? = null,
     ) : RemoteResult
     /** The PC's link was renewed: a v1 404, or a v2 404 whose `link` body names this PC. */
     data object LinkChanged : RemoteResult
@@ -67,6 +70,8 @@ object RemoteClient {
         var refused: RemoteResult? = null
         val home = Addresses.home(pc)
         for (endpoint in Addresses.order(pc, homeAllowed)) {
+            // A cancelled wake must not go on to the next address.
+            ensureActive()
             // A home address that silently drops packets (phone outside) must not hold an action for its whole timeout.
             val connectMs = if (endpoint == home) minOf(timeoutMs, STATUS_TIMEOUT_MS) else timeoutMs
             when (val result = once(pc, endpoint, resource, method, connectMs, timeoutMs)) {

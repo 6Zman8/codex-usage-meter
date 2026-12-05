@@ -56,8 +56,19 @@ object Buttons {
     /** [screen] is the meter's last reported screen state, null when it does not report one. */
     fun left(link: Link, screen: String?): LeftButton = if (link == Link.Online && screen == "off") LeftButton.ScreenOn else LeftButton.ScreenOff
 
-    fun right(link: Link, mac: String, waking: Boolean): RightButton =
-        if (waking || (link == Link.Offline && mac.isNotEmpty())) RightButton.Wake else RightButton.Sleep
+    fun right(link: Link, pc: Pc, waking: Boolean): RightButton =
+        if (waking || (link == Link.Offline && Wake.possible(pc))) RightButton.Wake else RightButton.Sleep
+
+    /** The notice for a PC shown as 연결 안 됨; QR advice belongs to the renewed link only. */
+    fun offlineText(pc: Pc): String {
+        val asleep = "${Korean.iGa(pc.name)} 절전 중이거나 꺼져 있습니다."
+        return when {
+            Wake.possible(pc) -> "$asleep '절전 해제'를 꾹 누르면 깨울 수 있습니다."
+            pc.wake == Wake.WIRELESS -> "$asleep 와이파이로 연결된 PC는 폰으로 깨울 수 없습니다. PC에서 키보드나 전원 버튼을 눌러 깨워 주세요."
+            pc.wake == Wake.UNARMED -> "$asleep 폰으로 깨우려면 PC 미터기의 ⚙ 설정 → 폰 리모컨에서 랜카드 깨우기 허용을 눌러 주세요."
+            else -> "${pc.name}에 연결할 수 없습니다. ${Korean.iGa(pc.name)} 켜져 있고 같은 와이파이에 연결돼 있는지, 미터기의 폰 리모컨이 켜져 있는지 확인하세요."
+        }
+    }
 }
 
 enum class Tone { Neutral, Good, Bad }
@@ -95,8 +106,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     val rechecking: StateFlow<Set<String>> = _rechecking.asStateFlow()
 
     /** PCs a wake is running for (the magic packets and the wait for the PC's answer), with the seconds since it began. */
-    private val _waking = MutableStateFlow<Map<String, Long>>(emptyMap())
-    val waking: StateFlow<Map<String, Long>> = _waking.asStateFlow()
+    private val wakeRuns = WakeRuns(viewModelScope)
+    val waking: StateFlow<Map<String, Long>> = wakeRuns.seconds
 
     /** The last screen state each PC's meter reported; PCs whose meter does not report one are absent. */
     private val _screens = MutableStateFlow<Map<String, String>>(emptyMap())
@@ -268,21 +279,19 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                             // Only a meter that reports its screen gets the 화면 켜기 button; the others stay 화면 끄기.
                             if (pc.id in _screens.value) rememberScreen(pc.id, if (action == RemoteAction.ScreenOff) "off" else "on")
                         }
-                        RemoteAction.Sleep -> if (current.mac.isNotEmpty()) {
+                        RemoteAction.Sleep -> {
                             sleptAt[pc.id] = System.nanoTime()
                             _links.update { it + (pc.id to Link.Offline) }
-                        } else {
-                            _links.update { it + (pc.id to Link.Online) }
                         }
                     }
                     say(
                         when (action) {
                             RemoteAction.ScreenOff -> "$name 화면을 껐습니다."
                             RemoteAction.ScreenOn -> "$name 화면을 켰습니다."
-                            RemoteAction.Sleep -> if (current.mac.isNotEmpty()) {
+                            RemoteAction.Sleep -> if (Wake.possible(current)) {
                                 "${Korean.iGa(name)} 절전에 들어갑니다. 다시 켜려면 '절전 해제'를 꾹 누르세요."
                             } else {
-                                "${Korean.iGa(name)} 절전에 들어갑니다. 다시 켜려면 PC에서 키보드나 마우스를 누르세요."
+                                "${Korean.iGa(name)} 절전에 들어갑니다. 다시 켜려면 PC에서 키보드나 전원 버튼을 눌러 깨우세요."
                             }
                         },
                         Tone.Good,
@@ -314,85 +323,87 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
      * for up to 90 s, and tells the woken meter with POST wake. True when the PC answered. Runs on in the view model
      * when the button leaves the screen, so the result line still arrives.
      */
-    suspend fun wake(pc: Pc): Boolean = viewModelScope.async { runWake(pc.id) }.await()
-
-    private fun pcById(id: String) = _pcs.value.firstOrNull { it.id == id }
-
-    private suspend fun runWake(id: String): Boolean {
-        val start = pcById(id) ?: return false
+    suspend fun wake(pc: Pc): Boolean {
+        val start = pcById(pc.id) ?: return false
         val packet = WakeOnLan.packet(start.mac)
         if (packet == null) {
             say("${start.name}의 MAC 주소를 모릅니다. PC가 켜져 있을 때 한 번 연결돼야 깨울 수 있습니다.", Tone.Bad)
             return false
         }
-        if (id in _waking.value) return false
-        _waking.update { it + (id to 0L) }
+        return wakeRuns.run(pc.id) { progress -> runWake(pc.id, packet, progress) }
+    }
+
+    /** The tap on the waking slot: stops the packets and the status checks at once; nothing is sent to the PC. */
+    fun cancelWake(id: String) {
+        if (wakeRuns.cancel(id)) say("깨우기를 취소했습니다.", Tone.Neutral)
+    }
+
+    private fun pcById(id: String) = _pcs.value.firstOrNull { it.id == id }
+
+    private suspend fun runWake(id: String, packet: ByteArray, progress: (Long) -> Unit): Boolean {
+        val start = pcById(id) ?: return false
         sleptAt.remove(id)
-        try {
-            val begun = System.nanoTime()
-            fun seconds() = (System.nanoTime() - begun) / 1_000_000_000
-            say("${Korean.eulReul(start.name)} 깨우는 중입니다.", Tone.Neutral)
-            val outcome = coroutineScope {
-                val sender = launch {
-                    repeat(WakeOnLan.SEND_COUNT) { round ->
-                        if (round > 0) delay(WakeOnLan.SEND_INTERVAL_MS)
-                        pcById(id)?.let { WakeOnLan.send(packet, WakeOnLan.targets(it)) }
-                    }
+        val begun = System.nanoTime()
+        fun seconds() = (System.nanoTime() - begun) / 1_000_000_000
+        say("${Korean.eulReul(start.name)} 깨우는 중입니다.", Tone.Neutral)
+        val outcome = coroutineScope {
+            val sender = launch {
+                repeat(WakeOnLan.SEND_COUNT) { round ->
+                    if (round > 0) delay(WakeOnLan.SEND_INTERVAL_MS)
+                    pcById(id)?.let { WakeOnLan.send(packet, WakeOnLan.targets(it)) }
                 }
-                val clock = launch {
-                    while (true) {
-                        delay(1000)
-                        _waking.update { if (id in it) it + (id to seconds()) else it }
-                    }
-                }
-                var answer: RemoteResult? = null
+            }
+            val clock = launch {
                 while (true) {
-                    val current = pcById(id) ?: break
-                    val result = RemoteClient.status(current, _localNetworkAllowed.value)
-                    if (LinkRules.isAwake(id, result)) {
-                        answer = result
-                        break
-                    }
-                    if (seconds() >= WAKE_WAIT_SECONDS) break
-                    delay(WAKE_POLL_MS)
+                    delay(1000)
+                    progress(seconds())
                 }
-                sender.cancel()
-                clock.cancel()
-                answer
             }
-            val current = pcById(id) ?: return false
-            when (outcome) {
-                is RemoteResult.Ok -> {
-                    missedOnce -= id
-                    _links.update { it + (id to Link.Online) }
-                    rememberScreen(id, outcome.screen)
-                    val updated = PcList.applyMeterStatus(_pcs.value, id, outcome)
-                    if (updated != _pcs.value) save(updated)
-                    val woken = pcById(id) ?: return true
-                    val informed = woken.api < 2 || RemoteClient.wake(woken, _localNetworkAllowed.value) is RemoteResult.Ok
-                    say(
-                        "${Korean.iGa(woken.name)} 깨어났습니다." + if (informed) "" else " (깨어난 PC에 알리는 요청은 전달되지 않았습니다.)",
-                        Tone.Good,
-                    )
-                    return true
+            var answer: RemoteResult? = null
+            while (true) {
+                val current = pcById(id) ?: break
+                val result = RemoteClient.status(current, _localNetworkAllowed.value)
+                if (LinkRules.isAwake(id, result)) {
+                    answer = result
+                    break
                 }
-                is RemoteResult.ClockSkew -> {
-                    _links.update { it + (id to Link.ClockSkew) }
-                    say(clockSkewText(current.name), Tone.Bad)
-                }
-                RemoteResult.LinkChanged -> {
-                    _links.update { it + (id to Link.LinkChanged) }
-                    say("${current.name}의 연결 정보가 바뀌었습니다. PC 미터기에서 PC 등록 QR을 다시 찍어 주세요.", Tone.Bad)
-                }
-                else -> say(
-                    "${Korean.iGa(current.name)} ${WAKE_WAIT_SECONDS}초 안에 깨어나지 않았습니다. PC가 유선 랜으로 연결돼 있는지, 랜카드의 '이 장치로 컴퓨터의 대기 모드를 해제할 수 있음'이 켜져 있는지 확인하세요.",
-                    Tone.Bad,
-                )
+                if (seconds() >= WAKE_WAIT_SECONDS) break
+                delay(WAKE_POLL_MS)
             }
-            return false
-        } finally {
-            _waking.update { it - id }
+            sender.cancel()
+            clock.cancel()
+            answer
         }
+        val current = pcById(id) ?: return false
+        when (outcome) {
+            is RemoteResult.Ok -> {
+                missedOnce -= id
+                _links.update { it + (id to Link.Online) }
+                rememberScreen(id, outcome.screen)
+                val updated = PcList.applyMeterStatus(_pcs.value, id, outcome)
+                if (updated != _pcs.value) save(updated)
+                val woken = pcById(id) ?: return true
+                val informed = woken.api < 2 || RemoteClient.wake(woken, _localNetworkAllowed.value) is RemoteResult.Ok
+                say(
+                    "${Korean.iGa(woken.name)} 깨어났습니다." + if (informed) "" else " (깨어난 PC에 알리는 요청은 전달되지 않았습니다.)",
+                    Tone.Good,
+                )
+                return true
+            }
+            is RemoteResult.ClockSkew -> {
+                _links.update { it + (id to Link.ClockSkew) }
+                say(clockSkewText(current.name), Tone.Bad)
+            }
+            RemoteResult.LinkChanged -> {
+                _links.update { it + (id to Link.LinkChanged) }
+                say("${current.name}의 연결 정보가 바뀌었습니다. PC 미터기에서 PC 등록 QR을 다시 찍어 주세요.", Tone.Bad)
+            }
+            else -> say(
+                "${Korean.iGa(current.name)} ${WAKE_WAIT_SECONDS}초 안에 깨어나지 않았습니다. PC가 유선 랜으로 연결돼 있는지, 랜카드의 '이 장치로 컴퓨터의 대기 모드를 해제할 수 있음'이 켜져 있는지 확인하세요.",
+                Tone.Bad,
+            )
+        }
+        return false
     }
 
     // ---- App update ----

@@ -19,6 +19,8 @@ data class Pc(
     val publicHost: String = "",
     val publicPort: Int = 0,
     val wakePort: Int = 0,
+    /** The last `wake` an Online status reported; null while the meter never sent one. */
+    val wake: String? = null,
 )
 
 /** Pure edits of the ordered PC list; the view model persists the results. */
@@ -58,6 +60,7 @@ object PcList {
      * unauthenticated, and v1 sends the token in clear. A MAC the meter cannot name keeps the known one.
      * The outside address follows the meter, but an empty one that arrived through the outside address itself is
      * the meter's short startup gap (UPnP not done yet) and keeps the stored address; only the home address clears it.
+     * `wake` is kept while the PC sleeps; a status without it (an older meter) keeps the last known value.
      */
     fun applyMeterStatus(list: List<Pc>, id: String, status: RemoteResult.Ok): List<Pc> {
         if (status.id.isNotEmpty() && status.id != id) return list
@@ -69,6 +72,8 @@ object PcList {
                 publicHost = if (keepOutside) it.publicHost else status.publicHost,
                 publicPort = if (keepOutside) it.publicPort else status.publicPort,
                 wakePort = if (keepOutside) it.wakePort else status.wakePort,
+                // "" is the meter not having read its card yet (just started); it never replaces a known answer.
+                wake = if (status.wake.isNullOrEmpty() && !it.wake.isNullOrEmpty()) it.wake else status.wake ?: it.wake,
             )
         }
     }
@@ -92,6 +97,7 @@ object PcList {
                     .put("host", it.host).put("port", it.port).put("token", it.token)
                     .put("api", it.api).put("mac", it.mac)
                     .put("publicHost", it.publicHost).put("publicPort", it.publicPort).put("wakePort", it.wakePort)
+                    .apply { if (it.wake != null) put("wake", it.wake) }
             )
         }
     }.toString()
@@ -114,6 +120,7 @@ object PcList {
             Pc(
                 id, o.optString("name").ifBlank { PLACEHOLDER_NAME }, o.optBoolean("nameIsCustom"), host, port, token,
                 o.optInt("api", 0), o.optString("mac"), o.optString("publicHost"), o.optInt("publicPort", 0), o.optInt("wakePort", 0),
+                if (o.has("wake")) Wake.clean(o.optString("wake")) else null,
             )
         }.distinctBy { it.id }
     }

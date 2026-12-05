@@ -77,6 +77,22 @@ class PcListTest {
     }
 
     @Test
+    fun wakeIsStoredSavedAndKeptWhenAnOlderMeterOmitsIt() {
+        val ready = PcList.applyMeterStatus(twoPcs(), desktop.id, RemoteResult.Ok(desktop.id, "d", 2, "AA:BB:CC:DD:EE:FF", wake = "ready"))
+        assertEquals("ready", ready[0].wake)
+        assertEquals(ready, PcList.fromJson(PcList.toJson(ready)))
+        assertEquals("ready", PcList.applyMeterStatus(ready, desktop.id, RemoteResult.Ok(desktop.id, "d", 2))[0].wake)
+        assertEquals("wireless", PcList.applyMeterStatus(ready, desktop.id, RemoteResult.Ok(desktop.id, "d", 2, wake = "wireless"))[0].wake)
+        // A meter that has just started reports "" until it has read its card; that must not take 절전 해제 away.
+        assertEquals("ready", PcList.applyMeterStatus(ready, desktop.id, RemoteResult.Ok(desktop.id, "d", 2, wake = ""))[0].wake)
+        // A meter that never sent wake stays null, so the MAC decides; saving keeps that distinct from "" (unknown).
+        val never = twoPcs()
+        assertEquals(null, PcList.fromJson(PcList.toJson(never))[0].wake)
+        val unknown = PcList.applyMeterStatus(never, desktop.id, RemoteResult.Ok(desktop.id, "d", 2, wake = ""))
+        assertEquals("", PcList.fromJson(PcList.toJson(unknown))[0].wake)
+    }
+
+    @Test
     fun theMeterStatusIsStoredAndSurvivesSavingAndARescan() {
         val status = RemoteResult.Ok(desktop.id, "데스크톱", 2, "AA:BB:CC:DD:EE:FF", "home.example.org", 43131, 43131)
         val list = PcList.applyMeterStatus(twoPcs(), desktop.id, status)

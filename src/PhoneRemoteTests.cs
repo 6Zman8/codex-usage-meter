@@ -94,7 +94,7 @@ namespace CodexUsageMeter
                     }
                     Require(closed && waited.ElapsedMilliseconds < 1500, "a trickling request kept its connection past the whole-request deadline: " + waited.ElapsedMilliseconds + " ms");
                 }
-                server.SetStatus("Ab_9-xYz012", "데스크톱 \"메인\"", "1.9.31", "", null, 0, "");
+                server.SetStatus("Ab_9-xYz012", "데스크톱 \"메인\"", "1.9.31", "", null, 0, "", "");
                 Response status = Send(port, "GET " + prefix + "status HTTP/1.1", "X-Codex-Remote: 1");
                 Dictionary<string, object> body = status.Status == 200 ? new System.Web.Script.Serialization.JavaScriptSerializer().Deserialize<Dictionary<string, object>>(status.Text) : null;
                 Require(body != null && status.Head.Contains("application/json; charset=utf-8") && (string)body["status"] == "ok" && (string)body["id"] == "Ab_9-xYz012" &&
@@ -149,13 +149,13 @@ namespace CodexUsageMeter
                 const string id = "Ab_9-xYz012", root = "/s/" + id + "/";
                 Response early = Send(port, "GET " + root + "status HTTP/1.1", Signed("GET", root + "status", now, "statusbeforeid000", Token));
                 Require(early.Status == 404 && early.Text == "not found", "the signed path answered, or named a PC, before the PC id was set: " + early.Text);
-                server.SetStatus(id, "데스크톱", "1.9.31", "10:FF:E0:CE:8F:0E", "myhome.iptime.org", 43132, "off");
+                server.SetStatus(id, "데스크톱", "1.9.31", "10:FF:E0:CE:8F:0E", "myhome.iptime.org", 43132, "off", "ready");
                 Response status = Send(port, "GET " + root + "status HTTP/1.1", Signed("GET", root + "status", now, "statusnonce00001", Token));
                 Dictionary<string, object> body = status.Status == 200 ? new System.Web.Script.Serialization.JavaScriptSerializer().Deserialize<Dictionary<string, object>>(status.Text) : null;
                 Require(body != null && (string)body["id"] == id && (int)body["api"] == 2 && (string)body["mac"] == "10:FF:E0:CE:8F:0E" && (string)body["publicHost"] == "myhome.iptime.org" &&
-                    (int)body["publicPort"] == 43132 && (int)body["wakePort"] == 43132 && (string)body["screen"] == "off", "the signed status lacks the wake, outside or screen fields: " + status.Text);
+                    (int)body["publicPort"] == 43132 && (int)body["wakePort"] == 43132 && (string)body["screen"] == "off" && (string)body["wake"] == "ready", "the signed status lacks the wake, outside or screen fields: " + status.Text);
                 Require(Send(port, "GET " + root + "status?x=1 HTTP/1.1", Signed("GET", root + "status", now, "statusnonce00002", Token)).Status == 200, "a query string broke the signed path");
-                server.SetStatus(id, "데스크톱", "1.9.31", "", null, 43132, "");
+                server.SetStatus(id, "데스크톱", "1.9.31", "", null, 43132, "", "");
                 body = new System.Web.Script.Serialization.JavaScriptSerializer().Deserialize<Dictionary<string, object>>(Send(port, "GET /r/" + Token + "/status HTTP/1.1", "X-Codex-Remote: 1").Text);
                 Require((string)body["publicHost"] == "" && (int)body["publicPort"] == 0 && (int)body["wakePort"] == 0 && (int)body["api"] == 2, "outside fields were not empty while outside use is off");
 
@@ -189,6 +189,11 @@ namespace CodexUsageMeter
             Require(PhoneRemoteWake.ListedArmed(armed, "Realtek PCIe 2.5GbE Family Controller") && !PhoneRemoteWake.ListedArmed(armed, "Realtek PCIe 2.5GbE Family Controller #2") &&
                 !PhoneRemoteWake.ListedArmed("없음\r\n", "Realtek PCIe 2.5GbE Family Controller") && !PhoneRemoteWake.ListedArmed(armed, null),
                 "the network card's wake arming was not read from Windows' wake list");
+            Require(PhoneRemoteWake.State(new PhoneRemoteWake.Card { Mac = "34:FD:70:66:67:CD", Name = "Intel Wi-Fi", Wired = false, Armed = true }) == "wireless" &&
+                PhoneRemoteWake.State(new PhoneRemoteWake.Card { Mac = "10:FF:E0:CE:8F:0E", Name = "Realtek", Wired = true, Armed = true }) == "ready" &&
+                PhoneRemoteWake.State(new PhoneRemoteWake.Card { Mac = "10:FF:E0:CE:8F:0E", Name = "Realtek", Wired = true }) == "unarmed" &&
+                PhoneRemoteWake.State(new PhoneRemoteWake.Card { Mac = "10:FF:E0:CE:8F:0E", Wired = true }) == "" && PhoneRemoteWake.State(null) == "",
+                "the wake state told to the phone is wrong for a Wi-Fi, ready, unarmed or unread card");
             Require(new PhoneRemoteWake.Card { Armed = true }.Ready && !new PhoneRemoteWake.Card().Ready && !new PhoneRemoteWake.Card { Armed = true, PatternWake = true }.Ready &&
                 !new PhoneRemoteWake.Card { Armed = true, MagicPacket = false }.Ready, "wake readiness ignored the arming, the magic packet or pattern wake");
         }
@@ -404,7 +409,7 @@ namespace CodexUsageMeter
                     Button wakeButton = (Button)window.FindName("PhoneRemoteWakeButton");
                     TextBlock wakeText = (TextBlock)window.FindName("PhoneRemoteWakeText"), externalText = (TextBlock)window.FindName("PhoneRemoteExternalText");
                     Require(external.IsChecked != true && WaitFor(window, () => (string)status(token())["mac"] == "10:FF:E0:CE:8F:0E") && (string)status(token())["publicHost"] == "" &&
-                        lastRouterCall() == "" && wakeButton.Visibility == Visibility.Visible && wakeText.Text.Contains("관리자"),
+                        lastRouterCall() == "" && wakeButton.Visibility == Visibility.Visible && wakeText.Text.Contains("관리자") && (string)status(token())["wake"] == "unarmed",
                         "with outside use off the status lacked the MAC, the router was touched or the disabled wake was not offered");
                     wakeButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                     Require(WaitFor(window, () => wakeRequests == 1 && wakeButton.IsEnabled) && !wakeText.Text.Contains("BIOS") && wakeButton.Visibility == Visibility.Visible,
@@ -416,8 +421,8 @@ namespace CodexUsageMeter
                     Require(WaitFor(window, () => wakeRequests == 3 && wakeText.Text.Contains("패턴")) && wakeButton.Visibility == Visibility.Visible,
                         "pattern wake was not offered to switch off: " + wakeText.Text);
                     wakeButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-                    Require(WaitFor(window, () => wakeButton.Visibility != Visibility.Visible && wakeText.Text.Contains("준비됨")) && wakeRequests == 4,
-                        "allowing wake did not refresh the wake state");
+                    Require(WaitFor(window, () => wakeButton.Visibility != Visibility.Visible && wakeText.Text.Contains("준비됨")) && wakeRequests == 4 &&
+                        (string)status(token())["wake"] == "ready", "allowing wake did not refresh the wake state");
 
                     // Windows sends the display state once at registration; later changes reach the status.
                     Require(WaitFor(window, () => (string)status(token())["screen"] != ""), "Windows' display state never reached the status");

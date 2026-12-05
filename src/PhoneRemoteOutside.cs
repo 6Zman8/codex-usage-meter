@@ -307,6 +307,15 @@ namespace CodexUsageMeter
             internal bool Ready { get { return Armed && MagicPacket && !PatternWake; } }
         }
 
+        // What the phone is told (docs/PHONE_APP.md, wake): a Wi-Fi card is off while the PC sleeps.
+        internal static string State(Card card)
+        {
+            if (card == null || card.Mac.Length == 0) return "";
+            if (!card.Wired) return "wireless";
+            if (card.Name == null) return "";
+            return card.Ready ? "ready" : "unarmed";
+        }
+
         internal static bool ListedArmed(string powercfgOutput, string name)
         {
             return name != null && powercfgOutput.Split(new[] { "\r\n", "\n" }, StringSplitOptions.None).Any(line => String.Equals(line.Trim(), name, StringComparison.OrdinalIgnoreCase));

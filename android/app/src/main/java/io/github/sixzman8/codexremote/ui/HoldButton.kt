@@ -42,6 +42,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
@@ -83,6 +84,8 @@ fun HoldButton(
     disabledHint: String = "연결되면 누를 수 있습니다",
     sendingHint: String = "보내는 중…",
     doneHint: String = "전송 완료",
+    /** While set, one tap runs it instead of the hold (cancelling a running wake). */
+    onTap: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -91,6 +94,7 @@ fun HoldButton(
     var active by remember { mutableStateOf(false) }
     val currentEnabled by rememberUpdatedState(enabled)
     val currentOnFire by rememberUpdatedState(onFire)
+    val currentOnTap by rememberUpdatedState(onTap)
     val shape = RoundedCornerShape(24.dp)
     val hint = when {
         phase == Phase.Done -> doneHint
@@ -121,7 +125,7 @@ fun HoldButton(
                     cornerRadius = CornerRadius(radius, radius),
                     style = Stroke(
                         width = stroke,
-                        pathEffect = if (enabled || active) null else PathEffect.dashPathEffect(floatArrayOf(3.dp.toPx(), 3.dp.toPx())),
+                        pathEffect = if (enabled || active || onTap != null) null else PathEffect.dashPathEffect(floatArrayOf(3.dp.toPx(), 3.dp.toPx())),
                     ),
                 )
             }
@@ -129,11 +133,26 @@ fun HoldButton(
                 role = Role.Button
                 contentDescription = title
                 stateDescription = hint
+                onTap?.let { tap -> onClick { tap(); true } }
             }
             .pointerInput(Unit) {
                 awaitEachGesture {
                     val slop = TOUCH_SLOP.toPx()
                     val down = awaitFirstDown(requireUnconsumed = false)
+                    val tap = currentOnTap
+                    if (tap != null) {
+                        down.consume()
+                        while (true) {
+                            val change = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: return@awaitEachGesture
+                            val p = change.position
+                            if (p.x < -slop || p.y < -slop || p.x > size.width + slop || p.y > size.height + slop) return@awaitEachGesture
+                            change.consume()
+                            if (!change.pressed) break
+                        }
+                        tick(context)
+                        tap()
+                        return@awaitEachGesture
+                    }
                     if (!currentEnabled || (phase != Phase.Idle && phase != Phase.Draining)) return@awaitEachGesture
                     down.consume()
                     phase = Phase.Holding
@@ -180,7 +199,7 @@ fun HoldButton(
         verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterVertically),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        val dim = if (enabled || phase == Phase.Sending || phase == Phase.Done) 1f else 0.35f
+        val dim = if (enabled || onTap != null || phase == Phase.Sending || phase == Phase.Done) 1f else 0.35f
         Icon(icon, contentDescription = null, tint = tone, modifier = Modifier.size(58.dp).alpha(dim))
         Text(title, color = Palette.Text, fontSize = 30.sp, fontWeight = FontWeight.Bold, modifier = Modifier.alpha(dim))
         Text(hint, color = if (active) Palette.Text else Palette.Muted, fontSize = 15.sp)
