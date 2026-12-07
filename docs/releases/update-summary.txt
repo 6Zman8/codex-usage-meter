@@ -1,1 +1,1 @@
-Phone remote: wake offered only for PCs that can be woken, and a tap cancels waking.
+Checks for updates every hour and installs them automatically when idle.

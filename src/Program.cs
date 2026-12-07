@@ -25,8 +25,8 @@ using Forms = System.Windows.Forms;
 
 [assembly: AssemblyTitle("Codex Usage Meter")]
 [assembly: AssemblyProduct("Codex Usage Meter")]
-[assembly: AssemblyVersion("1.10.2.0")]
-[assembly: AssemblyFileVersion("1.10.2.0")]
+[assembly: AssemblyVersion("1.10.3.0")]
+[assembly: AssemblyFileVersion("1.10.3.0")]
 
 namespace CodexUsageMeter
 {
@@ -616,6 +616,12 @@ namespace CodexUsageMeter
         private Button _updateAvailableButton, _compactUpdateAvailableButton;
         private DispatcherTimer _updateTimer;
         private bool _automaticUpdateCheck;
+        private UpdateCheckResult _pendingAutoInstall;
+        private string _stagedAutoInstallPath, _stagedAutoInstallVersion;
+        private int _externalLoginsPending;
+        // The Codex device code is polled by the slot's app-server with no completion signal; it expires after 15 minutes.
+        private static readonly TimeSpan DeviceLoginWindow = TimeSpan.FromMinutes(15);
+        private DateTime _deviceLoginStartedAt;
         private string _updateIdleStatus = "자동 확인 대기 중";
         private bool _notificationRefreshPending;
         private bool _switchingAccount;
@@ -1059,7 +1065,7 @@ namespace CodexUsageMeter
             _accountTimer.Start();
             if (_automaticUpdateCheck)
             {
-                _updateTimer = new DispatcherTimer { Interval = TimeSpan.FromHours(6) };
+                _updateTimer = new DispatcherTimer { Interval = TimeSpan.FromHours(1) };
                 _updateTimer.Tick += delegate { AutomaticUpdateCheckAsync(); };
                 _updateTimer.Start();
                 AutomaticUpdateCheckAsync();
@@ -1520,6 +1526,7 @@ namespace CodexUsageMeter
 
         private async void AccountTimerTick(object sender, EventArgs e)
         {
+            TryAutoInstallUpdate();
             await RefreshAccountsAsync();
         }
 
@@ -1875,6 +1882,8 @@ namespace CodexUsageMeter
                 string message = "현재 v" + result.CurrentVersionText + " → 최신 v" + result.LatestVersionText +
                     "\n\n다운로드 후 프로그램을 종료하고 새 버전으로 다시 시작합니다." +
                     (String.IsNullOrWhiteSpace(notes) ? String.Empty : "\n\n" + notes);
+                // Declining here, by any way of closing, defers the automatic install to the next background check.
+                _pendingAutoInstall = null;
                 ShowModal("새 버전 사용 가능", message, null, "다운로드 및 재시작", "나중에",
                     delegate { DownloadAndInstallUpdateAsync(result.Release); }, null, ModalBadgeUpdate);
             }
@@ -1902,6 +1911,8 @@ namespace CodexUsageMeter
                 SetAvailableUpdate(result.UpdateAvailable ? result : null);
                 if (!result.UpdateAvailable)
                     SetUpdateIdleStatus("최신 버전 v" + result.CurrentVersionText + " · " + DateTime.Now.ToString("HH:mm") + " 자동 확인");
+                _pendingAutoInstall = result.UpdateAvailable ? result : null;
+                TryAutoInstallUpdate();
             }
             catch (Exception)
             {
@@ -1913,18 +1924,46 @@ namespace CodexUsageMeter
 
         // Requested through `--install-update`: installs a newer release without dialogs and restarts where it was,
         // in the tray when the window was hidden. Busy states skip the request.
-        internal async void InstallUpdateQuietly()
+        internal void InstallUpdateQuietly() { InstallUpdateQuietlyAsync(null); }
+
+        // An update found by the background check installs on its own (checked again every account refresh)
+        // once nothing in progress would be cut off; a failed attempt waits for the next background check.
+        private void TryAutoInstallUpdate()
+        {
+            UpdateCheckResult pending = _pendingAutoInstall;
+            if (pending == null || _disposed || _updateChecking || _switchingAccount || _editingLayout || UserMidInteraction()) return;
+            _pendingAutoInstall = null;
+            InstallUpdateQuietlyAsync(pending);
+        }
+
+        // Settings text boxes save on focus loss, which closing the window skips; a browser login's
+        // loopback listener dies with the process; a refresh may be writing renewed sign-ins.
+        private bool UserMidInteraction()
+        {
+            return _modalOverlay.Visibility == Visibility.Visible || _settingsOverlay.Visibility == Visibility.Visible ||
+                Mouse.Captured != null || _externalLoginsPending > 0 || DateTime.UtcNow - _deviceLoginStartedAt < DeviceLoginWindow || _refreshing;
+        }
+
+        private async void InstallUpdateQuietlyAsync(UpdateCheckResult known)
         {
             if (_disposed || _updateChecking || _switchingAccount || _editingLayout) return;
             _updateChecking = true;
             try
             {
-                UpdateCheckResult result = await UpdateClient.CheckLatestAsync();
-                SetAvailableUpdate(result.UpdateAvailable ? result : null);
+                UpdateCheckResult result = known ?? await UpdateClient.CheckLatestAsync();
+                if (known == null) SetAvailableUpdate(result.UpdateAvailable ? result : null);
                 if (!result.UpdateAvailable || _disposed || _switchingAccount || _editingLayout) return;
                 _updateStatusText.Text = "v" + result.LatestVersionText + " 자동 설치 중…";
-                string stagedPath = await UpdateClient.DownloadAndVerifyAsync(result.Release);
+                bool staged = known != null && _stagedAutoInstallVersion == result.LatestVersionText && File.Exists(_stagedAutoInstallPath);
+                string stagedPath = staged ? _stagedAutoInstallPath : await UpdateClient.DownloadAndVerifyAsync(result.Release);
                 if (_disposed || _switchingAccount) return;
+                if (known != null && (_editingLayout || UserMidInteraction()))
+                {
+                    _stagedAutoInstallPath = stagedPath;
+                    _stagedAutoInstallVersion = result.LatestVersionText;
+                    _pendingAutoInstall = known;
+                    return;
+                }
                 List<string> restart = new List<string>();
                 if (!_window.IsVisible) restart.Add("--tray");
                 else if (_window.WindowState == WindowState.Minimized) restart.Add("--minimized");
@@ -2749,6 +2788,7 @@ namespace CodexUsageMeter
                     loginMessage,
                     copiedCode, "확인", "코드 복사", null,
                     delegate { CopyLoginCode(view, copiedCode); }, targetClient.Provider.Symbol);
+                _deviceLoginStartedAt = DateTime.UtcNow;
             }
             catch (Exception ex)
             {
@@ -2764,6 +2804,7 @@ namespace CodexUsageMeter
 
         private async void ObserveExternalLoginAsync(AccountView view, IUsageAccount client, Task completion)
         {
+            _externalLoginsPending++;
             try { await completion; }
             catch (Exception error)
             {
@@ -2776,6 +2817,7 @@ namespace CodexUsageMeter
                     ShowModal("계정 연결", view.Status.Text, null, "확인", null, null, null);
                 }
             }
+            finally { _externalLoginsPending--; }
             if (!_disposed) await RefreshAccountsAsync();
         }
 
