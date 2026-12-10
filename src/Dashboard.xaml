@@ -423,17 +423,17 @@
                 </StackPanel>
               </UniformGrid>
               <Grid x:Name="CompactNetworkPanel" Grid.Row="2" Margin="0,6,0,0">
-                <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="6"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="16"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
                 <Grid MinHeight="16" ToolTip="내려받기 · 100 Mbps에서 초록이 가득 차고, 넘으면 1 Gbps 기준으로 주홍이 덮습니다">
                   <Border Background="#303033" CornerRadius="5"/>
-                  <Grid x:Name="CompactNetworkDownFill"><Grid.ColumnDefinitions><ColumnDefinition Width="0*"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions><Border Background="#22C55E" CornerRadius="5"/></Grid>
-                  <Grid x:Name="CompactNetworkDownGigaFill"><Grid.ColumnDefinitions><ColumnDefinition Width="0*"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions><Border Background="#FF5A2C" CornerRadius="5"/></Grid>
+                  <Grid x:Name="CompactNetworkDownFill"><Grid.ColumnDefinitions><ColumnDefinition Width="0*"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions><Border Background="#72D4B5" CornerRadius="5"/></Grid>
+                  <Grid x:Name="CompactNetworkDownGigaFill"><Grid.ColumnDefinitions><ColumnDefinition Width="0*"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions><Border Background="#E37D63" CornerRadius="5"/></Grid>
                   <Grid IsHitTestVisible="False"><TextBlock x:Name="CompactNetworkDownValue" Text="↓ --" Style="{StaticResource NetworkGaugeText}"/></Grid>
                 </Grid>
                 <Grid Grid.Column="2" MinHeight="16" ToolTip="올리기 · 100 Mbps에서 초록이 가득 차고, 넘으면 1 Gbps 기준으로 주홍이 덮습니다">
                   <Border Background="#303033" CornerRadius="5"/>
-                  <Grid x:Name="CompactNetworkUpFill"><Grid.ColumnDefinitions><ColumnDefinition Width="0*"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions><Border Background="#22C55E" CornerRadius="5"/></Grid>
-                  <Grid x:Name="CompactNetworkUpGigaFill"><Grid.ColumnDefinitions><ColumnDefinition Width="0*"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions><Border Background="#FF5A2C" CornerRadius="5"/></Grid>
+                  <Grid x:Name="CompactNetworkUpFill"><Grid.ColumnDefinitions><ColumnDefinition Width="0*"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions><Border Background="#72D4B5" CornerRadius="5"/></Grid>
+                  <Grid x:Name="CompactNetworkUpGigaFill"><Grid.ColumnDefinitions><ColumnDefinition Width="0*"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions><Border Background="#E37D63" CornerRadius="5"/></Grid>
                   <Grid IsHitTestVisible="False"><TextBlock x:Name="CompactNetworkUpValue" Text="↑ --" Style="{StaticResource NetworkGaugeText}"/></Grid>
                 </Grid>
               </Grid>

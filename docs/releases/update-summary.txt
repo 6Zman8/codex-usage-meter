@@ -1,1 +1,1 @@
-Shows download and upload speed as bars in the PC status card.
+Softer network bar colors and more space between the two bars.
