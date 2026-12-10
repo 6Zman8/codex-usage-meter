@@ -1,1 +1,1 @@
-Softer network bar colors and more space between the two bars.
+Thicker, lighter network speed bars.
