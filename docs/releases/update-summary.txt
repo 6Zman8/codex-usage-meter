@@ -1,1 +1,1 @@
-Checks for updates every hour and installs them automatically when idle.
+Shows download and upload speed as bars in the PC status card.

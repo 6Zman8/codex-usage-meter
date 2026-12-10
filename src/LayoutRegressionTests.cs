@@ -149,10 +149,32 @@ namespace CodexUsageMeter
                 fixture.Layout(layout, true);
                 Require(Ancestor<Canvas>((FrameworkElement)fixture.Window.FindName("CompactAccount1PrimaryTrack")).Visibility == Visibility.Visible, "A query error incorrectly hid a quota.");
                 fixture.Accounts[0].LastSnapshot.Error = null;
+                foreach (double[] traffic in new[] { new[] { 300e6, 50e6 }, new[] { 2.5e9, 100e6 }, new[] { 0.0, 1e6 } })
+                {
+                    SystemSnapshot system = new SystemSnapshot { CpuPercent = 28, MemoryPercent = 63,
+                        NetworkReceiveBytesPerSecond = traffic[0] / 8, NetworkSendBytesPerSecond = traffic[1] / 8 };
+                    system.Gpus.Add(new GpuSnapshot { Key = "gpu:0", Name = "예시 GPU", Percent = 41 });
+                    system.Disks.Add(new DiskSnapshot { Key = "disk:0", Name = "디스크 0", Percent = 12 });
+                    DashboardController.RenderCompactSystem(fixture.Window, system);
+                    fixture.Render(460, 780);
+                    foreach (string direction in new[] { "Down", "Up" })
+                    {
+                        double bits = direction == "Down" ? traffic[0] : traffic[1];
+                        double green = Math.Min(1, bits / 100e6), giga = bits > 100e6 ? Math.Min(1, bits / 1e9) : 0;
+                        Require(Math.Abs(GaugeFill(fixture.Window, "CompactNetwork" + direction + "Fill") - green) < 0.02 &&
+                            Math.Abs(GaugeFill(fixture.Window, "CompactNetwork" + direction + "GigaFill") - giga) < 0.02,
+                            "Network gauge " + direction + " at " + bits + " bit/s did not fill green to 100 Mbps and overlay up to 1 Gbps.");
+                    }
+                    if (previewDirectory != null) fixture.Capture(Path.Combine(previewDirectory, "widget-network-" + (traffic[0] / 1e6) + "M.png"));
+                }
+                fixture.FontScale(2); fixture.Render(320, 480);
+                if (previewDirectory != null) fixture.Capture(Path.Combine(previewDirectory, "widget-network-small-200.png"));
+                fixture.FontScale(1.5);
+                report("PASS network gauges fill at 100 Mbps and overlay the gigabit layer on the same bar");
                 layout.Widget.Card("pc").SetSection("gpu", false);
                 layout.Widget.Card("pc").SetSection("network", false);
                 fixture.Layout(layout, true);
-                Require(((FrameworkElement)fixture.Window.FindName("CompactNetworkValue")).Visibility == Visibility.Collapsed, "Network hiding did not reach the real widget.");
+                Require(((FrameworkElement)fixture.Window.FindName("CompactNetworkPanel")).Visibility == Visibility.Collapsed, "Network hiding did not reach the real widget.");
                 foreach (double scale in new[] { 1.0, 1.5, 2.0 })
                 {
                     fixture.FontScale(scale);
@@ -771,6 +793,12 @@ namespace CodexUsageMeter
 
         private static T Ancestor<T>(FrameworkElement element) where T : FrameworkElement
         { while (element != null && !(element is T)) element = element.Parent as FrameworkElement; return (T)element; }
+        private static double GaugeFill(Window window, string name)
+        {
+            Grid fill = (Grid)window.FindName(name);
+            Require(fill.ActualWidth > 0, name + " was not laid out.");
+            return fill.ColumnDefinitions[0].ActualWidth / fill.ActualWidth;
+        }
         private static IEnumerable<T> Descendants<T>(DependencyObject parent) where T : DependencyObject
         {
             for (int n = 0; n < VisualTreeHelper.GetChildrenCount(parent); n++)
@@ -1904,7 +1932,8 @@ namespace CodexUsageMeter
                     Border bar = (Border)Window.FindName("Compact" + prefix + "Bar");
                     bar.Height = ((FrameworkElement)bar.Parent).Height * 0.28;
                 }
-                ((TextBlock)Window.FindName("CompactNetworkValue")).Text = "↓ 11.3 MB/s   ↑ 684 KB/s";
+                ((TextBlock)Window.FindName("CompactNetworkDownValue")).Text = "↓ 11.3 MB/s";
+                ((TextBlock)Window.FindName("CompactNetworkUpValue")).Text = "↑ 684 KB/s";
                 Window.Content = null; _surface = Surface(1280, 820); _surface.RootVisual = Root;
             }
             internal void Layout(LayoutSettings settings, bool compact)

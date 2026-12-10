@@ -19,6 +19,11 @@
       <Setter Property="BorderThickness" Value="1"/><Setter Property="CornerRadius" Value="10"/><Setter Property="Padding" Value="10"/>
     </Style>
     <Style x:Key="Muted" TargetType="TextBlock"><Setter Property="Foreground" Value="#A1A1AA"/><Setter Property="FontSize" Value="11"/></Style>
+    <Style x:Key="NetworkGaugeText" TargetType="TextBlock">
+      <Setter Property="Foreground" Value="#FFFFFF"/><Setter Property="FontSize" Value="9"/><Setter Property="FontWeight" Value="Bold"/>
+      <Setter Property="Typography.NumeralAlignment" Value="Tabular"/><Setter Property="TextTrimming" Value="CharacterEllipsis"/>
+      <Setter Property="HorizontalAlignment" Value="Center"/><Setter Property="VerticalAlignment" Value="Center"/><Setter Property="Margin" Value="6,1"/>
+    </Style>
     <Style x:Key="PcMetricName" TargetType="TextBlock">
       <Setter Property="Foreground" Value="#D4D4D8"/><Setter Property="FontSize" Value="11"/>
       <Setter Property="FontWeight" Value="SemiBold"/><Setter Property="TextAlignment" Value="Center"/>
@@ -417,7 +422,21 @@
                   <Grid Width="28" Height="104" HorizontalAlignment="Center" Margin="0,8,0,0"><Border x:Name="CompactDiskTrack" Background="#303033" CornerRadius="7"/><Border x:Name="CompactDiskBar" Background="#F472B6" CornerRadius="7" Height="0" VerticalAlignment="Bottom"/></Grid>
                 </StackPanel>
               </UniformGrid>
-              <TextBlock x:Name="CompactNetworkValue" Grid.Row="2" Text="↓ --   ↑ --" Style="{StaticResource Muted}" FontSize="9" HorizontalAlignment="Center" Margin="0,4,0,0"/>
+              <Grid x:Name="CompactNetworkPanel" Grid.Row="2" Margin="0,6,0,0">
+                <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="6"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                <Grid MinHeight="16" ToolTip="내려받기 · 100 Mbps에서 초록이 가득 차고, 넘으면 1 Gbps 기준으로 주홍이 덮습니다">
+                  <Border Background="#303033" CornerRadius="5"/>
+                  <Grid x:Name="CompactNetworkDownFill"><Grid.ColumnDefinitions><ColumnDefinition Width="0*"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions><Border Background="#22C55E" CornerRadius="5"/></Grid>
+                  <Grid x:Name="CompactNetworkDownGigaFill"><Grid.ColumnDefinitions><ColumnDefinition Width="0*"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions><Border Background="#FF5A2C" CornerRadius="5"/></Grid>
+                  <Grid IsHitTestVisible="False"><TextBlock x:Name="CompactNetworkDownValue" Text="↓ --" Style="{StaticResource NetworkGaugeText}"/></Grid>
+                </Grid>
+                <Grid Grid.Column="2" MinHeight="16" ToolTip="올리기 · 100 Mbps에서 초록이 가득 차고, 넘으면 1 Gbps 기준으로 주홍이 덮습니다">
+                  <Border Background="#303033" CornerRadius="5"/>
+                  <Grid x:Name="CompactNetworkUpFill"><Grid.ColumnDefinitions><ColumnDefinition Width="0*"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions><Border Background="#22C55E" CornerRadius="5"/></Grid>
+                  <Grid x:Name="CompactNetworkUpGigaFill"><Grid.ColumnDefinitions><ColumnDefinition Width="0*"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions><Border Background="#FF5A2C" CornerRadius="5"/></Grid>
+                  <Grid IsHitTestVisible="False"><TextBlock x:Name="CompactNetworkUpValue" Text="↑ --" Style="{StaticResource NetworkGaugeText}"/></Grid>
+                </Grid>
+              </Grid>
             </Grid>
           </Border>
         </Grid>

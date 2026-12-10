@@ -25,8 +25,8 @@ using Forms = System.Windows.Forms;
 
 [assembly: AssemblyTitle("Codex Usage Meter")]
 [assembly: AssemblyProduct("Codex Usage Meter")]
-[assembly: AssemblyVersion("1.10.3.0")]
-[assembly: AssemblyFileVersion("1.10.3.0")]
+[assembly: AssemblyVersion("1.11.0.0")]
+[assembly: AssemblyFileVersion("1.11.0.0")]
 
 namespace CodexUsageMeter
 {
@@ -566,7 +566,6 @@ namespace CodexUsageMeter
         private readonly TextBlock _compactMemoryValue;
         private readonly TextBlock _compactDiskLabel;
         private readonly TextBlock _compactDiskValue;
-        private readonly TextBlock _compactNetworkValue;
         private readonly TextBlock _compactFooterStatus;
         private readonly TextBlock _compactAccountSummaryText;
         private readonly TextBlock _accountCountBadgeText;
@@ -715,7 +714,6 @@ namespace CodexUsageMeter
             _compactMemoryValue = Find<TextBlock>("CompactMemoryValue");
             _compactDiskLabel = Find<TextBlock>("CompactDiskLabel");
             _compactDiskValue = Find<TextBlock>("CompactDiskValue");
-            _compactNetworkValue = Find<TextBlock>("CompactNetworkValue");
             _compactFooterStatus = Find<TextBlock>("CompactFooterStatus");
             _compactAccountSummaryText = Find<TextBlock>("CompactAccountSummaryText");
             _accountCountBadgeText = Find<TextBlock>("AccountCountBadgeText");
@@ -886,6 +884,8 @@ namespace CodexUsageMeter
                     throw new InvalidOperationException("UI 리소스를 읽지 못했습니다.");
                 }
                 DarkTheme.Apply(window);
+                AddTextOutline((TextBlock)window.FindName("CompactNetworkDownValue"));
+                AddTextOutline((TextBlock)window.FindName("CompactNetworkUpValue"));
                 WindowChrome.SetWindowChrome(window, new WindowChrome {
                     CaptionHeight = 0.0,
                     ResizeBorderThickness = new Thickness(0.0),
@@ -2487,8 +2487,43 @@ namespace CodexUsageMeter
             diskLabel.ToolTip = disk == null ? null : disk.Name + " · " + disk.Detail;
             ((TextBlock)window.FindName("CompactDiskValue")).ToolTip = disk == null ? null :
                 "읽기 " + FormatRate(disk.ReadBytesPerSecond) + " · 쓰기 " + FormatRate(disk.WriteBytesPerSecond);
-            ((TextBlock)window.FindName("CompactNetworkValue")).Text = "NET " + snapshot.Networks.Count + " · ↓ " +
-                FormatRate(snapshot.NetworkReceiveBytesPerSecond) + "   ↑ " + FormatRate(snapshot.NetworkSendBytesPerSecond);
+            RenderNetworkGauge(window, "Down", "↓ ", snapshot.NetworkReceiveBytesPerSecond);
+            RenderNetworkGauge(window, "Up", "↑ ", snapshot.NetworkSendBytesPerSecond);
+        }
+
+        // Gauges follow common internet plans, not adapter link speed: green fills at 100 Mbps,
+        // and above that the gigabit layer repaints the same bar from the left until 1 Gbps.
+        private const double NetworkBaseBitsPerSecond = 100000000.0;
+        private const double NetworkGigaBitsPerSecond = 1000000000.0;
+
+        private static void RenderNetworkGauge(Window window, string name, string arrow, double bytesPerSecond)
+        {
+            double bits = Math.Max(0.0, bytesPerSecond) * 8.0;
+            ((TextBlock)window.FindName("CompactNetwork" + name + "Value")).Text = arrow + FormatRate(bytesPerSecond);
+            SetGaugeFill((Grid)window.FindName("CompactNetwork" + name + "Fill"), bits / NetworkBaseBitsPerSecond);
+            SetGaugeFill((Grid)window.FindName("CompactNetwork" + name + "GigaFill"), bits > NetworkBaseBitsPerSecond ? bits / NetworkGigaBitsPerSecond : 0.0);
+        }
+
+        // WPF text has no stroke, so dark copies shifted one pixel in eight directions form the outline.
+        // They are added before font targets are captured, so font scaling resizes them with the text.
+        private static void AddTextOutline(TextBlock text)
+        {
+            Panel host = (Panel)text.Parent;
+            for (int n = 0; n < 8; n++)
+            {
+                double angle = n * Math.PI / 4.0;
+                TextBlock copy = new TextBlock { Style = text.Style, Foreground = Brushes.Black,
+                    RenderTransform = new TranslateTransform(Math.Round(Math.Cos(angle)), Math.Round(Math.Sin(angle))) };
+                copy.SetBinding(TextBlock.TextProperty, new System.Windows.Data.Binding("Text") { Source = text });
+                host.Children.Insert(0, copy);
+            }
+        }
+
+        private static void SetGaugeFill(Grid fill, double fraction)
+        {
+            fraction = Math.Max(0.0, Math.Min(1.0, fraction));
+            fill.ColumnDefinitions[0].Width = new GridLength(fraction, GridUnitType.Star);
+            fill.ColumnDefinitions[1].Width = new GridLength(1.0 - fraction, GridUnitType.Star);
         }
 
         private static List<PerformanceDisplayItem> BuildPerformanceItems(SystemSnapshot snapshot)
@@ -4218,7 +4253,6 @@ namespace CodexUsageMeter
             _compactDiskValue.ToolTip = "읽기 " + FormatRate(previewSystem.Disks[1].ReadBytesPerSecond) +
                 " · 쓰기 " + FormatRate(previewSystem.Disks[1].WriteBytesPerSecond);
             RenderCompactSystem(_window, previewSystem);
-            _compactNetworkValue.Text = "NET 2 · ↓ 11.3 MB/s   ↑ 684 KB/s";
             UpdateFooter();
         }
 
@@ -4803,7 +4837,7 @@ namespace CodexUsageMeter
                     "CompactAccount1PrimaryTrack", "CompactAccount1PrimaryRing", "CompactAccount1PrimaryTimeBar", "CompactAccount1PrimaryTimeValue", "CompactAccount1PrimaryRecommendationRing", "CompactAccount1SecondaryTrack", "CompactAccount1SecondaryValue", "CompactAccount1SecondaryRing", "CompactAccount1SecondaryTimeBar", "CompactAccount1SecondaryTimeValue", "CompactAccount1SecondaryRecommendationRing", "CompactAccount1PaceValue", "CompactAccount1ResetValue",
                     "CompactAccount2Card", "CompactAccount2TitleText", "CompactAccount2BadgeText", "CompactAccount2Identity", "CompactAccount2CodexLoginButton", "CompactAccount2PrimaryValue",
                     "CompactAccount2PrimaryTrack", "CompactAccount2PrimaryRing", "CompactAccount2PrimaryTimeBar", "CompactAccount2PrimaryTimeValue", "CompactAccount2PrimaryRecommendationRing", "CompactAccount2SecondaryTrack", "CompactAccount2SecondaryValue", "CompactAccount2SecondaryRing", "CompactAccount2SecondaryTimeBar", "CompactAccount2SecondaryTimeValue", "CompactAccount2SecondaryRecommendationRing", "CompactAccount2PaceValue", "CompactAccount2ResetValue",
-                    "CompactCpuValue", "CompactCpuTrack", "CompactCpuBar", "CompactGpuLabel", "CompactGpuValue", "CompactGpuTrack", "CompactGpuBar", "CompactMemoryValue", "CompactMemoryTrack", "CompactMemoryBar", "CompactDiskLabel", "CompactDiskValue", "CompactDiskTrack", "CompactDiskBar", "CompactNetworkValue",
+                    "CompactCpuValue", "CompactCpuTrack", "CompactCpuBar", "CompactGpuLabel", "CompactGpuValue", "CompactGpuTrack", "CompactGpuBar", "CompactMemoryValue", "CompactMemoryTrack", "CompactMemoryBar", "CompactDiskLabel", "CompactDiskValue", "CompactDiskTrack", "CompactDiskBar", "CompactNetworkPanel", "CompactNetworkDownValue", "CompactNetworkDownFill", "CompactNetworkDownGigaFill", "CompactNetworkUpValue", "CompactNetworkUpFill", "CompactNetworkUpGigaFill",
                     "ModalOverlay", "ModalScrollViewer", "ModalTitle", "ModalMessage", "ModalCodePanel", "ModalCode", "ModalPrimaryButton", "ModalSecondaryButton", "ModalCloseButton",
                     "SettingsOverlay", "SettingsCloseButton", "SettingsDoneButton", "AccountCountDecreaseButton", "AccountCountValue", "AccountCountIncreaseButton", "FontDecreaseButton", "FontResetButton", "FontIncreaseButton", "FontScaleValue", "AppVersionValue", "UpdateStatusText", "UpdateCheckButton",
                     "AccountPagePreviousButton", "AccountPageText", "AccountPageNextButton"

@@ -552,7 +552,7 @@ namespace CodexUsageMeter
             tile.KeepNaturalHeight = true;
             items.Visibility = count == 0 ? Visibility.Collapsed : Visibility.Visible;
             body.RowDefinitions[1].Height = count == 0 ? new GridLength(0) : new GridLength(1, GridUnitType.Star);
-            Find<TextBlock>("CompactNetworkValue").Visibility = tile.Settings.Shows("network") ? Visibility.Visible : Visibility.Collapsed;
+            Find<Grid>("CompactNetworkPanel").Visibility = tile.Settings.Shows("network") ? Visibility.Visible : Visibility.Collapsed;
             items.Measure(new Size(Double.PositiveInfinity, Double.PositiveInfinity));
             tile.MinimumHeight = (50 + (tile.Settings.Shows("network") ? 25 : 0)) * Math.Max(1, fontScale / 1.5) +
                 (count == 0 ? 0 : items.DesiredSize.Height);
