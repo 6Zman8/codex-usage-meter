@@ -89,8 +89,11 @@ jobs:
         shell: pwsh
         run: |
           $test = Start-Process -FilePath '.\bin\CodexUsageMeter.exe' -ArgumentList '--layout-self-test layout-self-test.txt' -WindowStyle Hidden -PassThru
-          if (-not $test.WaitForExit(180000)) {
-            throw 'Layout verification timed out'
+          # CI runners vary a lot in speed: this check took 100-181 s there (111 s locally), so 180 s failed v1.10.2 and v1.11.2.
+          if (-not $test.WaitForExit(300000)) {
+            Stop-Process -Id $test.Id -Force -ErrorAction SilentlyContinue
+            if (Test-Path -LiteralPath '.\layout-self-test.txt') { Get-Content -LiteralPath '.\layout-self-test.txt' }
+            throw 'Layout verification timed out after 300 seconds'
           }
           Get-Content -LiteralPath '.\layout-self-test.txt'
           if ($test.ExitCode -ne 0) {
