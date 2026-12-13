@@ -1,1 +1,1 @@
-GPT accounts now sign in through the browser like the Codex app.
+The card for Codex's signed-in account now uses Codex's own sign-in.

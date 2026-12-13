@@ -118,6 +118,10 @@ namespace CodexUsageMeter
         private readonly SemaphoreSlim _startGate;
         private readonly Queue<string> _stderrLines;
         private readonly Dictionary<string, TaskCompletionSource<bool>> _logins = new Dictionary<string, TaskCompletionSource<bool>>();
+        private readonly Func<string> _sharedHomeResolver;
+        private string _runningHome;
+        // The sign-in location the running app-server reports for itself.
+        internal string ServerHome { get; private set; }
         private Process _process;
         private Task _readerTask;
         private Task _stderrTask;
@@ -134,11 +138,18 @@ namespace CodexUsageMeter
         }
 
         public CodexRpcClient(Func<string> codexPathResolver, string profileRoot)
+            : this(codexPathResolver, profileRoot, null)
+        {
+        }
+
+        // sharedHomeResolver: Codex's own home when this slot's account is the one Codex is signed into, else null.
+        public CodexRpcClient(Func<string> codexPathResolver, string profileRoot, Func<string> sharedHomeResolver)
         {
             if (codexPathResolver == null) throw new ArgumentNullException("codexPathResolver");
             _codexPathResolver = codexPathResolver;
             _profileRoot = profileRoot;
-            _subscriptionReader = new AccountSubscriptionReader(profileRoot);
+            _sharedHomeResolver = sharedHomeResolver;
+            _subscriptionReader = new AccountSubscriptionReader(profileRoot, delegate { return _runningHome ?? ReadHome(); });
             _json = new JavaScriptSerializer();
             _pending = new Dictionary<int, TaskCompletionSource<Dictionary<string, object>>>();
             _pendingLock = new object();
@@ -244,10 +255,10 @@ namespace CodexUsageMeter
             return snapshot;
         }
 
-        // Same browser sign-in as the Codex app; the device-code flow makes OpenAI demand a new phone number.
+        // Same browser sign-in as the Codex app. Always in the slot's own home, never Codex's.
         public async Task<BrowserLoginInfo> StartBrowserLoginAsync()
         {
-            await EnsureStartedAsync();
+            await EnsureStartedAsync(true);
             Dictionary<string, object> result = await RequestRawAsync(
                 "account/login/start",
                 new Dictionary<string, object> { { "type", "chatgpt" } });
@@ -292,20 +303,41 @@ namespace CodexUsageMeter
             foreach (string id in ids) CompleteLogin(id, false, null);
         }
 
+        // Signs out of the slot's own home only; Codex's sign-in is untouched.
         public async Task LogoutAsync()
         {
-            await EnsureStartedAsync();
+            await EnsureStartedAsync(true);
             await RequestRawAsync("account/logout", new Dictionary<string, object>());
         }
 
-        private async Task EnsureStartedAsync()
+        private string ReadHome()
+        {
+            string shared = _sharedHomeResolver == null ? null : _sharedHomeResolver();
+            return String.IsNullOrWhiteSpace(shared) ? _profileRoot : shared;
+        }
+
+        private string DesiredHome(bool slotOnly)
+        {
+            bool loginPending;
+            lock (_logins) loginPending = _logins.Count > 0;
+            return slotOnly || loginPending ? _profileRoot : ReadHome();
+        }
+
+        private bool IsRunningIn(string home)
+        {
+            return _initialized && _process != null && !_process.HasExited &&
+                String.Equals(_runningHome, home, StringComparison.OrdinalIgnoreCase);
+        }
+
+        private async Task EnsureStartedAsync(bool slotOnly = false)
         {
             if (_disposed)
             {
                 throw new ObjectDisposedException("CodexRpcClient");
             }
 
-            if (_initialized && _process != null && !_process.HasExited)
+            string home = DesiredHome(slotOnly);
+            if (IsRunningIn(home))
             {
                 return;
             }
@@ -313,11 +345,13 @@ namespace CodexUsageMeter
             await _startGate.WaitAsync();
             try
             {
-                if (_initialized && _process != null && !_process.HasExited)
+                home = DesiredHome(slotOnly);
+                if (IsRunningIn(home))
                 {
                     return;
                 }
 
+                if (_process != null) FailPending(new IOException("미터기 연결의 로그인 위치를 바꾸는 중입니다."));
                 StopProcess();
                 Directory.CreateDirectory(_profileRoot);
                 string codexPath = _codexPathResolver();
@@ -335,7 +369,8 @@ namespace CodexUsageMeter
                 start.RedirectStandardOutput = true;
                 start.RedirectStandardError = true;
                 start.WorkingDirectory = _profileRoot;
-                start.EnvironmentVariables["CODEX_HOME"] = _profileRoot;
+                start.EnvironmentVariables["CODEX_HOME"] = home;
+                _runningHome = home;
 
                 _process = new Process();
                 _process.StartInfo = start;
@@ -356,7 +391,7 @@ namespace CodexUsageMeter
                 Dictionary<string, object> parameters = new Dictionary<string, object>();
                 parameters["clientInfo"] = clientInfo;
 
-                await RequestRawAsync("initialize", parameters);
+                ServerHome = JsonValue.AsString(JsonValue.Get(await RequestRawAsync("initialize", parameters), "codexHome"));
                 SendNotification("initialized", new Dictionary<string, object>());
                 _initialized = true;
             }
@@ -769,8 +804,10 @@ namespace CodexUsageMeter
         private void StopProcess()
         {
             _initialized = false;
+            _runningHome = null;
             Process process = _process;
             _process = null;
+            FailAllLogins();
             if (process == null)
             {
                 return;
@@ -931,6 +968,11 @@ namespace CodexUsageMeter
 
     internal static class CodexLocator
     {
+        internal static string DefaultHome
+        {
+            get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".codex"); }
+        }
+
         public static string Find()
         {
             string pathValue = Environment.GetEnvironmentVariable("PATH") ?? String.Empty;

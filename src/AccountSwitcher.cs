@@ -358,6 +358,19 @@ namespace CodexUsageMeter
         }
 
         internal bool IsCodexSlot(int number) { return number > 0 && _isCodexSlot(number); }
+
+        // The account Codex is signed into keeps one refresh-token chain, in Codex's own home; a slot copy of it
+        // goes stale as soon as either side renews. Returns that home when the slot holds the same account.
+        internal static string SharedHomeFor(string slotRoot, string defaultCodexHome)
+        {
+            try
+            {
+                CodexAuthFileStore store = new CodexAuthFileStore(defaultCodexHome, slotRoot);
+                CodexAuthRecord slot = store.ReadValidated(Path.Combine(slotRoot, "auth.json"));
+                return String.Equals(slot.AccountId, store.ReadDefault().AccountId, StringComparison.Ordinal) ? defaultCodexHome : null;
+            }
+            catch (Exception) { return null; }
+        }
         public bool DefaultExists { get { return File.Exists(_defaultAuthPath); } }
 
         public CodexAuthRecord ReadDefault() { return ReadValidated(_defaultAuthPath); }

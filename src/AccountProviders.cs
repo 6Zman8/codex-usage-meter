@@ -73,7 +73,8 @@ namespace CodexUsageMeter
             AccountCapabilities.UsageExtras | AccountCapabilities.SubscriptionDate;
         internal static readonly AccountProvider Codex = new AccountProvider("codex", "GPT/Codex", "◎",
             AllCapabilities, (root, number) => Path.Combine(root, "account-" + number),
-            path => new CodexUsageAccount(new CodexRpcClient(new Func<string>(CodexLocator.Find), path)), "auth.json",
+            path => new CodexUsageAccount(new CodexRpcClient(new Func<string>(CodexLocator.Find), path,
+                () => CodexAuthFileStore.SharedHomeFor(path, CodexLocator.DefaultHome))), "auth.json",
             "Codex", "ChatGPT", "https://chatgpt.com/settings/billing");
         internal static readonly AccountProvider Claude = new AccountProvider("claude", "Claude", "✳",
             AllCapabilities, (root, number) => Path.Combine(root, "claude", "account-" + number),

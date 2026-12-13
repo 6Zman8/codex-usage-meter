@@ -174,7 +174,11 @@ namespace CodexUsageMeter
         private const string AccountUrl = "https://chatgpt.com/backend-api/accounts/check/v4-2023-04-27";
 
         public AccountSubscriptionReader(string profileRoot)
-            : this(delegate { return AccountSubscription.ReadAuthJson(profileRoot); }, SendAsync, delegate { return DateTime.UtcNow; }) { _profileRoot = profileRoot; }
+            : this(profileRoot, delegate { return profileRoot; }) { }
+
+        // authHome: where the slot's live sign-in is stored; the slot itself, or Codex's home for its signed-in account.
+        public AccountSubscriptionReader(string profileRoot, Func<string> authHome)
+            : this(delegate { return AccountSubscription.ReadAuthJson(authHome()); }, SendAsync, delegate { return DateTime.UtcNow; }) { _profileRoot = profileRoot; }
 
         internal AccountSubscriptionReader(Func<string> readAuth, Func<HttpWebRequest, Task<AccountSubscriptionResponse>> transport, Func<DateTime> utcNow)
         {

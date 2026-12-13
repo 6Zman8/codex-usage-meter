@@ -25,8 +25,8 @@ using Forms = System.Windows.Forms;
 
 [assembly: AssemblyTitle("Codex Usage Meter")]
 [assembly: AssemblyProduct("Codex Usage Meter")]
-[assembly: AssemblyVersion("1.11.3.0")]
-[assembly: AssemblyFileVersion("1.11.3.0")]
+[assembly: AssemblyVersion("1.11.4.0")]
+[assembly: AssemblyFileVersion("1.11.4.0")]
 
 namespace CodexUsageMeter
 {
@@ -656,7 +656,7 @@ namespace CodexUsageMeter
             string localData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
             _accountsRoot = Path.Combine(localData, "CodexUsageMeter", "accounts");
             _usageHistory = new UsageHistoryStore(Path.Combine(localData, "CodexUsageMeter", "usage-history"));
-            string defaultCodexHome = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".codex");
+            string defaultCodexHome = CodexLocator.DefaultHome;
             _accounts = new List<AccountState>();
             IAccountSwitchJournal switchJournal = new FileAccountSwitchJournal();
             _accountSwitcher = new AccountSwitcher(defaultCodexHome, _accountsRoot,
@@ -4951,6 +4951,10 @@ namespace CodexUsageMeter
                     throw new InvalidOperationException("Codex 업데이트 후 재연결할 때 최신 실행파일을 다시 찾지 않았습니다.");
                 }
                 lines.Add("PASS app-server suspend: isolated meter connection stops and reconnects independently");
+                client.Dispose();
+                client = null;
+                TestSharedCodexLogin(temporaryProfile);
+                lines.Add("PASS shared login: the slot of Codex's signed-in account reads Codex's sign-in; sign-in stays in the slot and Codex's file is untouched");
                 lines.Add("PASS self-test completed " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
                 WriteResult(resultPath, lines);
                 return 0;
@@ -4969,6 +4973,41 @@ namespace CodexUsageMeter
                 }
                 SafeDeleteTemporaryProfile(temporaryProfile);
             }
+        }
+
+        private static void TestSharedCodexLogin(string root)
+        {
+            string codexHome = Path.Combine(root, "shared-codex-home"), slot = Path.Combine(root, "shared-slot");
+            File.WriteAllText(Path.Combine(Directory.CreateDirectory(codexHome).FullName, "auth.json"), FixtureAuth("codex-home@example.invalid"));
+            File.WriteAllText(Path.Combine(Directory.CreateDirectory(slot).FullName, "auth.json"), FixtureAuth("stale-slot@example.invalid"));
+            byte[] codexAuth = File.ReadAllBytes(Path.Combine(codexHome, "auth.json"));
+            using (CodexRpcClient shared = new CodexRpcClient(CodexLocator.Find, slot, () => CodexAuthFileStore.SharedHomeFor(slot, codexHome)))
+            {
+                Func<string, bool> servedFrom = delegate(string expected) {
+                    shared.ProbeAsync().GetAwaiter().GetResult();
+                    return String.Equals(Path.GetFullPath(shared.ServerHome ?? "?").TrimEnd('\\'), Path.GetFullPath(expected).TrimEnd('\\'), StringComparison.OrdinalIgnoreCase);
+                };
+                if (!servedFrom(codexHome)) throw new InvalidOperationException("Codex의 현재 계정 칸이 칸의 낡은 사본을 읽었습니다.");
+                BrowserLoginInfo login = shared.StartBrowserLoginAsync().GetAwaiter().GetResult();
+                if (!servedFrom(slot)) throw new InvalidOperationException("로그인이 칸이 아닌 Codex 쪽에서 진행됐습니다.");
+                shared.CancelLoginAsync(login.LoginId).GetAwaiter().GetResult();
+                try { if (!login.Completion.Wait(10000)) throw new InvalidOperationException("취소한 로그인이 끝나지 않았습니다."); }
+                catch (AggregateException) { }
+                if (!servedFrom(codexHome)) throw new InvalidOperationException("로그인 취소 후 Codex의 로그인으로 돌아가지 않았습니다.");
+                File.Delete(Path.Combine(slot, "auth.json"));
+                if (!servedFrom(slot)) throw new InvalidOperationException("다른 계정 칸이 Codex의 로그인을 읽었습니다.");
+            }
+            if (!File.ReadAllBytes(Path.Combine(codexHome, "auth.json")).SequenceEqual(codexAuth))
+                throw new InvalidOperationException("미터기가 Codex의 로그인 파일을 바꿨습니다.");
+        }
+
+        private static string FixtureAuth(string email)
+        {
+            Func<string, string> part = text => Convert.ToBase64String(Encoding.UTF8.GetBytes(text)).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+            string token = part("{\"alg\":\"none\",\"typ\":\"JWT\"}") + "." + part("{\"email\":\"" + email + "\",\"exp\":4102444800," +
+                "\"https://api.openai.com/auth\":{\"chatgpt_account_id\":\"fixture-shared\",\"chatgpt_plan_type\":\"plus\",\"chatgpt_user_id\":\"user-fixture\"}}") + ".fixture";
+            return "{\"auth_mode\":\"chatgpt\",\"last_refresh\":\"2099-01-01T00:00:00Z\",\"tokens\":{\"account_id\":\"fixture-shared\",\"id_token\":\"" + token +
+                "\",\"access_token\":\"" + token + "\",\"refresh_token\":\"fixture-refresh\"}}";
         }
 
         private static void WriteResult(string resultPath, List<string> lines)
