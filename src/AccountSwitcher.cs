@@ -123,6 +123,7 @@ namespace CodexUsageMeter
         private readonly CodexAuthFileStore _store;
         private readonly ICodexDesktopLifecycle _lifecycle;
         private readonly IAccountSwitchJournal _journal;
+        private const int MaxSlots = 4;
         private int _switching;
 
         public AccountSwitcher(string defaultCodexHome, string accountsRoot, ICodexDesktopLifecycle lifecycle)
@@ -188,6 +189,16 @@ namespace CodexUsageMeter
                 _journal.Write("target-validated", "target-account=" + targetAccountNumber.ToString());
                 int? detected = _store.DetectActiveAccountNumber(Math.Max(targetAccountNumber,
                     currentAccountNumber.HasValue ? currentAccountNumber.Value : 0));
+                // Codex keeps only one sign-in; overwriting one that no slot holds loses it for good.
+                CodexAuthRecord signedIn = null;
+                try { if (_store.DefaultExists) signedIn = _store.ReadDefault(); }
+                catch (Exception) { }
+                if (signedIn != null && !_store.DetectActiveAccountNumber(MaxSlots).HasValue)
+                {
+                    _journal.Write("unregistered-login-kept", "target-account=" + targetAccountNumber.ToString());
+                    return AccountSwitchResult.Failed(false,
+                        "Codex에 로그인된 계정이 미터기의 어느 칸에도 없어 전환하지 않았습니다. 전환하면 그 로그인이 지워집니다. 먼저 그 계정을 빈 칸에 연결해 주세요.");
+                }
                 string stopError;
                 stopAttempted = true;
                 if (!_lifecycle.TryStop(TimeSpan.FromSeconds(20), out stopError))

@@ -214,6 +214,13 @@ namespace CodexUsageMeter
                 Require(File.ReadAllText(registered).Contains("id-newer"), "Old desktop auth must not overwrite newer meter auth.");
             });
             WithFiles(delegate(string home, string accounts, string auth) {
+                WriteAuth(auth, "unregistered", "only-copy", "2026-09-13T04:00:00Z");
+                Recorder recorder = new Recorder(auth);
+                Require(!new AccountSwitcher(home, accounts, recorder).SwitchTo(2, 1).Success &&
+                    File.ReadAllText(auth).Contains("id-only-copy") && recorder.Events.Count == 0,
+                    "A Codex sign-in held by no slot must not be overwritten or have Codex stopped.");
+            });
+            WithFiles(delegate(string home, string accounts, string auth) {
                 Recorder recorder = new Recorder(auth);
                 recorder.BeforeStop = delegate { WriteAuth(auth, "old", "on-exit", "2026-09-13T03:00:00Z"); };
                 Require(new AccountSwitcher(home, accounts, recorder).SwitchTo(1, 1).Success, "Same-account restart.");
