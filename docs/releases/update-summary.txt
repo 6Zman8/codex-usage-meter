@@ -1,1 +1,1 @@
-Thicker, lighter network speed bars.
+GPT accounts now sign in through the browser like the Codex app.

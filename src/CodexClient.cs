@@ -94,11 +94,11 @@ namespace CodexUsageMeter
         public double Percent { get; set; }
     }
 
-    internal sealed class DeviceLoginInfo
+    internal sealed class BrowserLoginInfo
     {
         public string LoginId { get; set; }
-        public string VerificationUrl { get; set; }
-        public string UserCode { get; set; }
+        public string AuthUrl { get; set; }
+        public Task Completion { get; set; }
     }
 
     internal sealed class RpcException : Exception
@@ -117,6 +117,7 @@ namespace CodexUsageMeter
         private readonly object _writeLock;
         private readonly SemaphoreSlim _startGate;
         private readonly Queue<string> _stderrLines;
+        private readonly Dictionary<string, TaskCompletionSource<bool>> _logins = new Dictionary<string, TaskCompletionSource<bool>>();
         private Process _process;
         private Task _readerTask;
         private Task _stderrTask;
@@ -243,24 +244,52 @@ namespace CodexUsageMeter
             return snapshot;
         }
 
-        public async Task<DeviceLoginInfo> StartDeviceLoginAsync()
+        // Same browser sign-in as the Codex app; the device-code flow makes OpenAI demand a new phone number.
+        public async Task<BrowserLoginInfo> StartBrowserLoginAsync()
         {
             await EnsureStartedAsync();
             Dictionary<string, object> result = await RequestRawAsync(
                 "account/login/start",
-                new Dictionary<string, object> { { "type", "chatgptDeviceCode" } });
+                new Dictionary<string, object> { { "type", "chatgpt" } });
 
-            DeviceLoginInfo info = new DeviceLoginInfo();
+            BrowserLoginInfo info = new BrowserLoginInfo();
             info.LoginId = JsonValue.AsString(JsonValue.Get(result, "loginId"));
-            info.VerificationUrl = JsonValue.AsString(JsonValue.Get(result, "verificationUrl"));
-            info.UserCode = JsonValue.AsString(JsonValue.Get(result, "userCode"));
-
-            if (String.IsNullOrWhiteSpace(info.VerificationUrl) || String.IsNullOrWhiteSpace(info.UserCode))
+            info.AuthUrl = JsonValue.AsString(JsonValue.Get(result, "authUrl"));
+            if (String.IsNullOrWhiteSpace(info.LoginId) || String.IsNullOrWhiteSpace(info.AuthUrl))
             {
-                throw new InvalidOperationException("기기 로그인 주소나 코드를 받지 못했습니다.");
+                throw new InvalidOperationException("로그인 주소를 받지 못했습니다.");
             }
 
+            TaskCompletionSource<bool> completion = new TaskCompletionSource<bool>();
+            lock (_logins) _logins[info.LoginId] = completion;
+            info.Completion = completion.Task;
             return info;
+        }
+
+        public async Task CancelLoginAsync(string loginId)
+        {
+            try { await RequestRawAsync("account/login/cancel", new Dictionary<string, object> { { "loginId", loginId } }); }
+            catch { CompleteLogin(loginId, false, null); }
+        }
+
+        private void CompleteLogin(string loginId, bool success, string error)
+        {
+            TaskCompletionSource<bool> completion;
+            lock (_logins)
+            {
+                if (loginId == null || !_logins.TryGetValue(loginId, out completion)) return;
+                _logins.Remove(loginId);
+            }
+            if (success) completion.TrySetResult(true);
+            else completion.TrySetException(new AccountProviderException(AccountErrorKind.Canceled,
+                "로그인을 마치지 못했습니다. 다시 연결해 주세요." + (String.IsNullOrWhiteSpace(error) ? String.Empty : "\n(" + error + ")")));
+        }
+
+        private void FailAllLogins()
+        {
+            List<string> ids;
+            lock (_logins) ids = _logins.Keys.ToList();
+            foreach (string id in ids) CompleteLogin(id, false, null);
         }
 
         public async Task LogoutAsync()
@@ -503,6 +532,13 @@ namespace CodexUsageMeter
                     }
 
                     string method = JsonValue.AsString(JsonValue.Get(message, "method"));
+                    if (method == "account/login/completed")
+                    {
+                        Dictionary<string, object> parameters = JsonValue.AsObject(JsonValue.Get(message, "params"));
+                        CompleteLogin(JsonValue.AsString(JsonValue.Get(parameters, "loginId")),
+                            Object.Equals(JsonValue.Get(parameters, "success"), true),
+                            JsonValue.AsString(JsonValue.Get(parameters, "error")));
+                    }
                     if (method == "account/login/completed" ||
                         method == "account/updated" ||
                         method == "account/rateLimits/updated")
@@ -527,6 +563,7 @@ namespace CodexUsageMeter
                 if (Object.ReferenceEquals(_process, process))
                 {
                     _initialized = false;
+                    FailAllLogins();
                 }
                 if (!_disposed && Object.ReferenceEquals(_process, process))
                 {

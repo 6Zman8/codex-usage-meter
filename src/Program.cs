@@ -25,8 +25,8 @@ using Forms = System.Windows.Forms;
 
 [assembly: AssemblyTitle("Codex Usage Meter")]
 [assembly: AssemblyProduct("Codex Usage Meter")]
-[assembly: AssemblyVersion("1.11.2.0")]
-[assembly: AssemblyFileVersion("1.11.2.0")]
+[assembly: AssemblyVersion("1.11.3.0")]
+[assembly: AssemblyFileVersion("1.11.3.0")]
 
 namespace CodexUsageMeter
 {
@@ -618,9 +618,6 @@ namespace CodexUsageMeter
         private UpdateCheckResult _pendingAutoInstall;
         private string _stagedAutoInstallPath, _stagedAutoInstallVersion;
         private int _externalLoginsPending;
-        // The Codex device code is polled by the slot's app-server with no completion signal; it expires after 15 minutes.
-        private static readonly TimeSpan DeviceLoginWindow = TimeSpan.FromMinutes(15);
-        private DateTime _deviceLoginStartedAt;
         private string _updateIdleStatus = "자동 확인 대기 중";
         private bool _notificationRefreshPending;
         private bool _switchingAccount;
@@ -1941,7 +1938,7 @@ namespace CodexUsageMeter
         private bool UserMidInteraction()
         {
             return _modalOverlay.Visibility == Visibility.Visible || _settingsOverlay.Visibility == Visibility.Visible ||
-                Mouse.Captured != null || _externalLoginsPending > 0 || DateTime.UtcNow - _deviceLoginStartedAt < DeviceLoginWindow || _refreshing;
+                Mouse.Captured != null || _externalLoginsPending > 0 || _refreshing;
         }
 
         private async void InstallUpdateQuietlyAsync(UpdateCheckResult known)
@@ -2779,51 +2776,16 @@ namespace CodexUsageMeter
             try
             {
                 AccountLoginPrompt login = await targetClient.StartLoginAsync();
-                if (login.Completion != null)
-                {
-                    // Claude: the person's default browser signs in; the meter's loopback address receives the result.
-                    bool opened = false;
-                    try { Process.Start(new ProcessStartInfo(login.VerificationUrl) { UseShellExecute = true }); opened = true; }
-                    catch { }
-                    if (Object.ReferenceEquals(view.Client, targetClient))
-                        view.Status.Text = opened ? "브라우저에서 인증을 마치면 자동으로 갱신됩니다." : "아래 주소를 사용해 브라우저에서 인증해 주세요.";
-                    ShowModal(targetLabel + " 연결", opened ? login.Message :
-                        "브라우저를 자동으로 열지 못했습니다. 아래 주소를 브라우저에서 열어 로그인해 주세요.\n\n" + login.VerificationUrl,
-                        null, "확인", "로그인 취소", null, login.Cancel, targetClient.Provider.Symbol);
-                    ObserveExternalLoginAsync(view, targetClient, login.Completion);
-                    return;
-                }
-                bool copied = TrySetClipboardText(login.UserCode);
-                bool browserOpened = false;
-                try
-                {
-                    ProcessStartInfo browser = new ProcessStartInfo();
-                    browser.FileName = login.VerificationUrl;
-                    browser.UseShellExecute = true;
-                    Process.Start(browser);
-                    browserOpened = true;
-                }
-                catch
-                {
-                    browserOpened = false;
-                }
+                // The person's default browser signs in; a loopback address receives the result.
+                bool opened = false;
+                try { Process.Start(new ProcessStartInfo(login.VerificationUrl) { UseShellExecute = true }); opened = true; }
+                catch { }
                 if (Object.ReferenceEquals(view.Client, targetClient))
-                {
-                    view.Status.Text = browserOpened
-                        ? "브라우저에서 인증을 마치면 자동으로 갱신됩니다."
-                        : "아래 주소와 코드를 사용해 브라우저에서 인증해 주세요.";
-                }
-                string copiedCode = login.UserCode;
-                string loginMessage = browserOpened
-                    ? copied
-                        ? "인증 코드를 복사하고 OpenAI 인증 페이지를 열었습니다. 페이지에서 계정을 선택한 뒤 코드를 붙여 넣어 주세요."
-                        : "OpenAI 인증 페이지를 열었습니다. 클립보드가 사용 중이라 자동 복사는 건너뛰었으니 아래 코드를 직접 입력해 주세요."
-                    : "브라우저를 자동으로 열지 못했습니다. 아래 주소를 브라우저에서 연 다음 표시된 코드를 입력해 주세요.\n\n" + login.VerificationUrl;
-                ShowModal(targetLabel + " 연결",
-                    loginMessage,
-                    copiedCode, "확인", "코드 복사", null,
-                    delegate { CopyLoginCode(view, copiedCode); }, targetClient.Provider.Symbol);
-                _deviceLoginStartedAt = DateTime.UtcNow;
+                    view.Status.Text = opened ? "브라우저에서 인증을 마치면 자동으로 갱신됩니다." : "아래 주소를 사용해 브라우저에서 인증해 주세요.";
+                ShowModal(targetLabel + " 연결", opened ? login.Message :
+                    "브라우저를 자동으로 열지 못했습니다. 아래 주소를 브라우저에서 열어 로그인해 주세요.\n\n" + login.VerificationUrl,
+                    null, "확인", "로그인 취소", null, login.Cancel, targetClient.Provider.Symbol);
+                ObserveExternalLoginAsync(view, targetClient, login.Completion);
             }
             catch (Exception ex)
             {
@@ -3062,19 +3024,6 @@ namespace CodexUsageMeter
                 }
             }
             return false;
-        }
-
-        private void CopyLoginCode(AccountView view, string code)
-        {
-            if (TrySetClipboardText(code))
-            {
-                view.Status.Text = "인증 코드를 클립보드에 복사했습니다.";
-                return;
-            }
-            view.Status.Text = "클립보드가 사용 중입니다. 코드를 직접 입력해 주세요.";
-            ShowModal("코드 복사 실패",
-                "다른 프로그램이 Windows 클립보드를 사용 중입니다. 잠시 후 다시 시도하거나 아래 코드를 직접 입력해 주세요.",
-                code, "확인", null, null, null);
         }
 
         private void ConfirmLogout(AccountView view)

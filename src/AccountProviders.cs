@@ -38,7 +38,7 @@ namespace CodexUsageMeter
 
     internal sealed class AccountLoginPrompt
     {
-        internal string VerificationUrl, UserCode, Message;
+        internal string VerificationUrl, Message;
         // Browser login returns immediately; only this task waits for the person.
         internal Task Completion;
         internal Action Cancel;
@@ -188,8 +188,11 @@ namespace CodexUsageMeter
         public Task<AccountSnapshot> RefreshAsync() { return Rpc.RefreshAsync(); }
         public async Task<AccountLoginPrompt> StartLoginAsync()
         {
-            DeviceLoginInfo login = await Rpc.StartDeviceLoginAsync();
-            return new AccountLoginPrompt { VerificationUrl = login.VerificationUrl, UserCode = login.UserCode };
+            BrowserLoginInfo login = await Rpc.StartBrowserLoginAsync();
+            string loginId = login.LoginId;
+            return new AccountLoginPrompt { VerificationUrl = login.AuthUrl, Completion = login.Completion,
+                Cancel = () => { var ignored = Rpc.CancelLoginAsync(loginId); },
+                Message = "브라우저에서 ChatGPT 계정으로 로그인해 주세요. Chrome에 이미 로그인돼 있으면 계정만 고르면 됩니다. 로그인이 끝나면 브라우저를 닫아도 자동으로 갱신됩니다." };
         }
         public Task LogoutAsync() { return Rpc.LogoutAsync(); }
         public void Dispose() { Rpc.Dispose(); }
