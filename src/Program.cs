@@ -25,8 +25,8 @@ using Forms = System.Windows.Forms;
 
 [assembly: AssemblyTitle("Codex Usage Meter")]
 [assembly: AssemblyProduct("Codex Usage Meter")]
-[assembly: AssemblyVersion("1.11.7.0")]
-[assembly: AssemblyFileVersion("1.11.7.0")]
+[assembly: AssemblyVersion("1.11.8.0")]
+[assembly: AssemblyFileVersion("1.11.8.0")]
 
 namespace CodexUsageMeter
 {
@@ -3430,36 +3430,32 @@ namespace CodexUsageMeter
                         any ? Visibility.Hidden : Visibility.Collapsed;
         }
 
-        // Model-scoped weekly limits (Claude Max's Fable): a small line under the weekly reset in the full card, and in the
-        // widget a last, smaller row of the countdown box like its weekly/5-hour rows. Never another gauge; an account
-        // without them shows nothing. The widget row counts down, so it is rendered with the countdown.
+        // Model-scoped weekly limits (Claude Max's Fable): a self-contained remaining-% bar outside the countdown box
+        // in widget mode and below the weekly reset in full mode; hidden on accounts without one.
         internal static void RenderScopedLimits(Window window, string prefix, AccountSnapshot snapshot, bool compact)
         {
             FrameworkElement host = (FrameworkElement)window.FindName(prefix + "ScopedLimit");
-            TextBlock text = (TextBlock)window.FindName(prefix + "ScopedLimitValue");
+            TextBlock name = (TextBlock)window.FindName(prefix + "ScopedLimitName");
+            TextBlock value = (TextBlock)window.FindName(prefix + "ScopedLimitValue");
+            TextBlock time = (TextBlock)window.FindName(prefix + "ScopedLimitTime");
+            ProgressBar bar = (ProgressBar)window.FindName(prefix + "ScopedLimitBar");
             List<RateWindow> limits = HasScopedLimits(snapshot) ? snapshot.ScopedLimits : new List<RateWindow>();
             host.Visibility = limits.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
             string detail = limits.Count == 0 ? null : String.Join("\n", limits.Select(limit => limit.Name + " 주간 한도 " +
-                Math.Round(limit.UsedPercent).ToString("0") + "% 사용 · " + (limit.ResetsAt.HasValue
+                RemainingPercentText(limit) + " 남음 · " + (limit.ResetsAt.HasValue
                     ? "초기화 " + FormatReset(limit.ResetsAt.Value) + " (" + FormatRemaining(limit.ResetsAt.Value) + ")" : "초기화 정보 없음")));
-            if (!compact)
-            {
-                text.Text = String.Join("  ·  ", limits.Select(limit => UsedText(limit) + " · " +
-                    (limit.ResetsAt.HasValue ? "초기화 " + FormatReset(limit.ResetsAt.Value) : "초기화 정보 없음")));
-                text.ToolTip = detail;
-                return;
-            }
-            // One row: the first limit, with every limit in the tooltip.
+            // Show the first limit in the component, with every limit in the tooltip.
             RateWindow first = limits.FirstOrDefault();
-            text.Text = first == null ? String.Empty : UsedText(first);
-            ((TextBlock)window.FindName(prefix + "ScopedLimitTime")).Text = first == null ? "--" :
+            name.Text = first == null ? "Fable" : first.Name;
+            value.Text = first == null ? String.Empty : RemainingPercentText(first);
+            time.Text = first == null ? (compact ? "--" : String.Empty) :
                 first.ResetsAt.HasValue ? FormatCompactRemaining(first.ResetsAt.Value) : "정보 없음";
-            ((ProgressBar)window.FindName(prefix + "ScopedLimitBar")).Value = first != null && first.ResetsAt.HasValue ? 100.0 - GetElapsedPercent(first) : 0.0;
+            bar.Value = first == null ? 0.0 : Math.Max(0.0, Math.Min(100.0, first.RemainingPercent));
             host.ToolTip = detail;
         }
 
-        private static string UsedText(RateWindow limit)
-        { return limit.Name + " " + Math.Round(limit.UsedPercent).ToString("0") + "% 사용"; }
+        private static string RemainingPercentText(RateWindow limit)
+        { return Math.Round(Math.Max(0.0, Math.Min(100.0, limit.RemainingPercent))).ToString("0") + "%"; }
 
         private static void UpdateSubscription(AccountView view, AccountSnapshot snapshot)
         {
@@ -4023,6 +4019,8 @@ namespace CodexUsageMeter
                 view.SecondaryRemaining.Text = FormatRemaining(snapshot.Secondary.ResetsAt.Value);
                 UpdatePace(view.SecondaryPaceBar, view.SecondaryPace, snapshot.Secondary);
             }
+            if (HasScopedLimits(snapshot))
+                RenderScopedLimits(_window, Object.ReferenceEquals(view, _account1) ? "Account1" : "Account2", snapshot, false);
             UpdateResetCredits(view, snapshot);
             UpdateCompactAccount(view, snapshot);
         }
@@ -4827,13 +4825,13 @@ namespace CodexUsageMeter
                     "Account1Card", "Account1TitleText", "Account1BadgeText", "Account1PrimaryName", "Account1PrimaryValue", "Account1PrimaryBar", "Account1PrimaryTimeBar", "Account1PrimaryReset", "Account1PrimaryRemaining",
                     "Account1SecondaryName", "Account1SecondaryValue", "Account1SecondaryBar", "Account1SecondaryTimeBar", "Account1SecondaryReset", "Account1SecondaryRemaining",
                     "Account1ResetCreditsValue", "Account1ResetCreditsDetail", "Account1SubscriptionValue", "CompactAccount1SubscriptionValue", "Account1LifetimeValue", "Account1PeakValue",
-                    "Account1ScopedLimit", "Account1ScopedLimitValue", "CompactAccount1ScopedLimit", "CompactAccount1ScopedLimitValue", "CompactAccount1ScopedLimitTime", "CompactAccount1ScopedLimitBar",
+                    "Account1ScopedLimit", "Account1ScopedLimitName", "Account1ScopedLimitValue", "Account1ScopedLimitTime", "Account1ScopedLimitBar", "CompactAccount1ScopedLimit", "CompactAccount1ScopedLimitName", "CompactAccount1ScopedLimitValue", "CompactAccount1ScopedLimitTime", "CompactAccount1ScopedLimitBar",
                     "Account1StreakValue", "Account1LongestTurnValue", "Account1CalendarTitle", "Account1CalendarPreviousButton", "Account1CalendarNextButton", "Account1WeeklyUsageValue", "Account1WeeklyUsageGrid", "Account1WeekdayHeader", "Account1UsageGrid", "Account1UsageEmpty", "Account1Status",
                     "Account2Identity", "Account2LoginButton", "Account2CodexLoginButton", "Account2LogoutButton",
                     "Account2Card", "Account2TitleText", "Account2BadgeText", "Account2PrimaryName", "Account2PrimaryValue", "Account2PrimaryBar", "Account2PrimaryTimeBar", "Account2PrimaryReset", "Account2PrimaryRemaining",
                     "Account2SecondaryName", "Account2SecondaryValue", "Account2SecondaryBar", "Account2SecondaryTimeBar", "Account2SecondaryReset", "Account2SecondaryRemaining",
                     "Account2ResetCreditsValue", "Account2ResetCreditsDetail", "Account2SubscriptionValue", "CompactAccount2SubscriptionValue", "Account2LifetimeValue", "Account2PeakValue",
-                    "Account2ScopedLimit", "Account2ScopedLimitValue", "CompactAccount2ScopedLimit", "CompactAccount2ScopedLimitValue", "CompactAccount2ScopedLimitTime", "CompactAccount2ScopedLimitBar",
+                    "Account2ScopedLimit", "Account2ScopedLimitName", "Account2ScopedLimitValue", "Account2ScopedLimitTime", "Account2ScopedLimitBar", "CompactAccount2ScopedLimit", "CompactAccount2ScopedLimitName", "CompactAccount2ScopedLimitValue", "CompactAccount2ScopedLimitTime", "CompactAccount2ScopedLimitBar",
                     "Account2StreakValue", "Account2LongestTurnValue", "Account2CalendarTitle", "Account2CalendarPreviousButton", "Account2CalendarNextButton", "Account2WeeklyUsageValue", "Account2WeeklyUsageGrid", "Account2WeekdayHeader", "Account2UsageGrid", "Account2UsageEmpty", "Account2Status",
                     "PerformanceItemsPanel", "PerformanceCountText", "SystemStatus",
                     "CompactAccountSummaryText", "CompactAccountPageButton", "CompactAccount1Card", "CompactAccount1TitleText", "CompactAccount1BadgeText", "CompactAccount1Identity", "CompactAccount1CodexLoginButton", "CompactAccount1PrimaryValue",
