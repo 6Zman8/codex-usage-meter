@@ -1915,6 +1915,8 @@ namespace CodexUsageMeter
                         .Invoke(null, new object[] { "예시 계정 " + n, n == 1 ? "prolite" : "plus", 75.0, 98.0, 2, 0 });
                     if (n == 1) snapshot.Primary = null;
                     if (n <= 2) snapshot.Subscription = new AccountSubscriptionInfo { Date = DateTime.Today.AddDays(n == 1 ? 25 : 9), Kind = n == 1 ? "change" : "renewal", NextPlan = n == 1 ? "plus" : null, CheckedAt = DateTime.Now };
+                    // A Claude Max model limit line, so narrow windows and 100-200% fonts are checked with it shown.
+                    if (n == 2) snapshot.ScopedLimits = new List<RateWindow> { new RateWindow { Name = "Fable", UsedPercent = 2, RemainingPercent = 98, DurationMinutes = 10080, ResetsAt = DateTime.Now.AddDays(3).AddHours(2) } };
                     Accounts.Add(new AccountState { Number = n, Label = "계정 " + n,
                         Client = new UnsupportedUsageAccount(AccountProviders.Codex), LastSnapshot = snapshot });
                 }

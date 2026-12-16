@@ -30,6 +30,8 @@ namespace CodexUsageMeter
         public bool IsAuthenticated { get; set; }
         public string Email { get; set; }
         public string PlanType { get; set; }
+        // Level within the plan when the provider names one (Claude Max "5x"/"20x"); null otherwise.
+        public string PlanTier { get; set; }
         public RateWindow Primary { get; set; }
         public RateWindow Secondary { get; set; }
         public int? ResetCreditCount { get; set; }
@@ -47,6 +49,8 @@ namespace CodexUsageMeter
         public string UsageUnit { get; set; }
         public string ResetCreditsNote { get; set; }
         public List<ModelUsageShare> ModelShares { get; set; }
+        // Weekly limits of a single model beside Secondary (Claude Max's Fable); null or empty when the account has none.
+        public List<RateWindow> ScopedLimits { get; set; }
         // Model families with their own limits (Antigravity); Primary/Secondary stay the default family's.
         public List<QuotaGroup> QuotaGroups { get; set; }
         // Which family Primary/Secondary show; only a card's display copy differs from 0.

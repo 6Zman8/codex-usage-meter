@@ -1,1 +1,1 @@
-Switching no longer erases a Codex sign-in that no card holds.
+Claude cards show the current plan (e.g. Max 5x) and the Fable weekly limit.

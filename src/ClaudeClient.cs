@@ -191,8 +191,10 @@ namespace CodexUsageMeter
         internal static readonly TimeSpan BusyPollInterval = TimeSpan.FromSeconds(170), BusyPeriod = TimeSpan.FromMinutes(30);
         // A shared reading older than this is not used; the meter's own poll is then due anyway.
         private static readonly TimeSpan SharedMaximumAge = TimeSpan.FromMinutes(10);
-        // Shared readings replace own polls for at most this long, so identity, plan and extras are read again.
+        // Shared readings replace own polls for at most this long, so the own reading and its extras are read again.
         internal static readonly TimeSpan OwnRefreshInterval = TimeSpan.FromMinutes(10);
+        // The plan can change under the same sign-in (an upgrade keeps the token); the profile is read again this often.
+        internal static readonly TimeSpan PlanRefreshInterval = TimeSpan.FromHours(1);
         // Reset instants identify an account only approximately (weekly resets are hour-aligned, with jitter).
         private static readonly TimeSpan ResetTolerance = TimeSpan.FromMinutes(2), AgreementWindow = TimeSpan.FromMinutes(2);
         private static readonly TimeSpan FiveHours = TimeSpan.FromHours(5);
@@ -239,7 +241,9 @@ namespace CodexUsageMeter
 
         private sealed class Identity
         {
-            internal string Account, Organization, Email, Plan;
+            internal string Account, Organization, Email, Plan, Tier;
+            // When the profile last showed Plan/Tier; null when the binding predates plan tracking.
+            internal DateTime? PlanChecked;
             internal bool Same(Identity other) { return other != null && Account == other.Account && Organization == other.Organization; }
         }
 
@@ -304,9 +308,9 @@ namespace CodexUsageMeter
             AccountSnapshot own = _ownGood;
             return new AccountSnapshot {
                 ProviderId = Provider.Id, UpdatedAt = _now().ToLocalTime(), IsAuthenticated = true, IdentityVerified = true,
-                Email = own.Email, PlanType = own.PlanType, RemoteAccountId = own.RemoteAccountId,
+                Email = own.Email, PlanType = own.PlanType, PlanTier = own.PlanTier, RemoteAccountId = own.RemoteAccountId,
                 RemoteOrganizationId = own.RemoteOrganizationId, HistoryKey = own.HistoryKey, ModelShares = own.ModelShares,
-                ResetCredits = own.ResetCredits, ResetCreditCount = own.ResetCreditCount, ResetCreditsNote = own.ResetCreditsNote,
+                ScopedLimits = own.ScopedLimits, ResetCredits = own.ResetCredits, ResetCreditCount = own.ResetCreditCount, ResetCreditsNote = own.ResetCreditsNote,
                 RateLimitsObservedAtUtc = reading.ObservedUtc,
                 Primary = reading.FiveUsed.HasValue ? new RateWindow { Name = "5시간 한도", UsedPercent = reading.FiveUsed.Value,
                     RemainingPercent = 100 - reading.FiveUsed.Value, DurationMinutes = 300, ResetsAt = reading.FiveReset } : null,
@@ -383,9 +387,15 @@ namespace CodexUsageMeter
                 if (credentials.Expires <= _now().AddMinutes(1))
                     credentials = await RenewAsync(credentials, _lifetime.Token).ConfigureAwait(false);
                 raw = credentials.Raw;
-                // A token belongs to one account: its identity is read once per credential and kept in the binding.
-                Identity bound = BoundIdentity(credentials.Raw);
-                Identity after = bound ?? await ReadIdentityAsync(credentials.Access, _lifetime.Token).ConfigureAwait(false);
+                // A token belongs to one account: its owner is read once per credential and kept in the binding. The plan
+                // shown is the profile's, read again hourly and on a manual refresh; subscriptionType is only the login's.
+                Identity bound = BoundIdentity(credentials.Raw), after = bound;
+                if (bound == null || manual || !bound.PlanChecked.HasValue || _now() >= bound.PlanChecked.Value + PlanRefreshInterval)
+                {
+                    after = await ReadIdentityAsync(credentials.Access, _lifetime.Token).ConfigureAwait(false);
+                    if (bound != null && !bound.Same(after))
+                        throw Fault(AccountErrorKind.IdentityMismatch, "Claude 프로필의 계정이 연결된 계정과 달라 사용량을 저장하지 않았습니다. 연결에서 다시 로그인해 주세요.");
+                }
                 ClaudeResponse usage = await RequestAsync(new ClaudeRequest { Url = UsageEndpoint, AccessToken = credentials.Access }, _lifetime.Token).ConfigureAwait(false);
                 DateTime observed = _now();
                 if (ReadOptional(CredentialPath) != credentials.Raw)
@@ -394,10 +404,12 @@ namespace CodexUsageMeter
                 snapshot.Primary = ParseWindow(JsonValue.AsObject(JsonValue.Get(body, "five_hour")), 300, "5시간 한도");
                 snapshot.Secondary = ParseWindow(JsonValue.AsObject(JsonValue.Get(body, "seven_day")), 10080, "주간 한도");
                 snapshot.ModelShares = ParseModelShares(body);
+                snapshot.ScopedLimits = ParseScopedLimits(body);
                 ApplyResetCredits(snapshot, body, observed);
-                if (bound == null) SaveBinding(credentials, after);
+                if (!Object.ReferenceEquals(after, bound)) SaveBinding(credentials, after);
                 snapshot.Email = after.Email;
-                snapshot.PlanType = credentials.Plan;
+                snapshot.PlanType = after.Plan ?? credentials.Plan;
+                snapshot.PlanTier = snapshot.PlanType == "max" ? after.Tier : null;
                 snapshot.RemoteAccountId = after.Account;
                 snapshot.RemoteOrganizationId = after.Organization;
                 snapshot.IdentityVerified = true;
@@ -429,12 +441,12 @@ namespace CodexUsageMeter
                 else if (_lastGood != null)
                 {
                     // Throttling does not make the last verified reading wrong; keep showing it with its own time.
-                    snapshot.IsAuthenticated = true; snapshot.Email = _lastGood.Email; snapshot.PlanType = _lastGood.PlanType;
+                    snapshot.IsAuthenticated = true; snapshot.Email = _lastGood.Email; snapshot.PlanType = _lastGood.PlanType; snapshot.PlanTier = _lastGood.PlanTier;
                     snapshot.Primary = _lastGood.Primary; snapshot.Secondary = _lastGood.Secondary;
                     snapshot.RateLimitsObservedAtUtc = _lastGood.RateLimitsObservedAtUtc;
                     // Same credential, so the verified owner still identifies statistics and the web connection; no new history is written.
                     snapshot.RemoteAccountId = _lastGood.RemoteAccountId; snapshot.RemoteOrganizationId = _lastGood.RemoteOrganizationId;
-                    snapshot.ModelShares = _lastGood.ModelShares;
+                    snapshot.ModelShares = _lastGood.ModelShares; snapshot.ScopedLimits = _lastGood.ScopedLimits;
                     snapshot.ResetCredits = _lastGood.ResetCredits; snapshot.ResetCreditCount = _lastGood.ResetCreditCount;
                     snapshot.ResetCreditsNote = _lastGood.ResetCreditsNote;
                     snapshot.Error = "Claude 요청 제한으로 " + _lastGood.RateLimitsObservedAtUtc.ToLocalTime().ToString("HH:mm") +
@@ -555,6 +567,8 @@ namespace CodexUsageMeter
             old.OAuth["accessToken"] = access;
             old.OAuth["refreshToken"] = String.IsNullOrEmpty(refresh) ? old.Refresh : refresh;
             old.OAuth["expiresAt"] = (_now().AddSeconds(seconds) - Epoch).TotalMilliseconds;
+            // The stored plan follows the profile, so a Claude Code switch does not hand over the plan of the login day.
+            if (actual.Plan != null) old.OAuth["subscriptionType"] = actual.Plan;
             // OAuth allows scope to be omitted when unchanged. If returned, honor scope reduction.
             string scope = Text(token, "scope");
             if (scope != null) old.OAuth["scopes"] = scope.Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
@@ -569,14 +583,18 @@ namespace CodexUsageMeter
         }
 
         private void SaveBinding(Credentials credentials, Identity identity)
-        { WriteBinding(ProfileRoot, credentials.Raw, identity.Account, identity.Organization, identity.Email); }
+        { WriteBinding(ProfileRoot, credentials.Raw, identity.Account, identity.Organization, identity.Email, identity.Plan, identity.Tier, identity.PlanChecked); }
 
-        // The binding ties the slot's exact credential text to its verified owner; Claude Code switching reuses it.
-        internal static void WriteBinding(string profileRoot, string raw, string account, string organization, string email)
+        // The binding ties the slot's exact credential text to its verified owner and the plan the profile last showed;
+        // Claude Code switching reuses it. Without planChecked the plan is read from the profile on the next poll.
+        internal static void WriteBinding(string profileRoot, string raw, string account, string organization, string email,
+            string plan = null, string tier = null, DateTime? planChecked = null)
         {
-            AtomicWrite(Path.Combine(profileRoot, "meter-identity.json"), new JavaScriptSerializer().Serialize(new Dictionary<string, object> {
-                { "credentialHash", Hash(raw) }, { "account", account }, { "organization", organization },
-                { "email", email ?? "" } }));
+            Dictionary<string, object> binding = new Dictionary<string, object> {
+                { "credentialHash", Hash(raw) }, { "account", account }, { "organization", organization }, { "email", email ?? "" } };
+            if (planChecked.HasValue)
+            { binding["plan"] = plan; binding["tier"] = tier; binding["planCheckedAt"] = (planChecked.Value - Epoch).TotalMilliseconds; }
+            AtomicWrite(Path.Combine(profileRoot, "meter-identity.json"), new JavaScriptSerializer().Serialize(binding));
         }
 
         // Verified owner (account, organization, email) of the slot's current credential text, or null.
@@ -647,7 +665,10 @@ namespace CodexUsageMeter
         private Identity BoundIdentity(string raw)
         {
             Dictionary<string, object> binding = ParseObject(ReadOptional(BindingPath) ?? "{}");
-            Identity identity = new Identity { Account = Text(binding, "account"), Organization = Text(binding, "organization"), Email = Text(binding, "email") };
+            Identity identity = new Identity { Account = Text(binding, "account"), Organization = Text(binding, "organization"), Email = Text(binding, "email"),
+                Plan = Text(binding, "plan"), Tier = Text(binding, "tier") };
+            double checkedAt = Number(JsonValue.Get(binding, "planCheckedAt"));
+            if (Finite(checkedAt) && checkedAt > 0 && checkedAt < (DateTime.MaxValue - Epoch).TotalMilliseconds) identity.PlanChecked = Epoch.AddMilliseconds(checkedAt);
             // Bindings from older versions carry no email, or an empty one saved while the profile field name was wrong; re-read them once.
             return Text(binding, "credentialHash") == Hash(raw) && !String.IsNullOrEmpty(identity.Account) &&
                 !String.IsNullOrEmpty(identity.Organization) && !String.IsNullOrWhiteSpace(identity.Email) ? identity : null;
@@ -681,7 +702,7 @@ namespace CodexUsageMeter
                 !Guid.TryParse(Text(organization, "uuid"), out organizationId) || organizationId == Guid.Empty)
                 throw Fault(AccountErrorKind.IdentityUnavailable, "Claude 계정·조직 식별을 확인하지 못해 사용량을 저장하지 않았습니다.");
             return new Identity { Account = accountId.ToString("D"), Organization = organizationId.ToString("D"),
-                Email = Text(account, "email"), Plan = PlanOf(account, organization) }; // /api/oauth/profile names it "email" (claude.ai /api/account uses "email_address").
+                Email = Text(account, "email"), Plan = PlanOf(account, organization), Tier = TierOf(organization), PlanChecked = _now() }; // /api/oauth/profile names it "email" (claude.ai /api/account uses "email_address").
         }
 
         // The token response carries no plan; Claude Code derives it from the profile the same way.
@@ -699,9 +720,17 @@ namespace CodexUsageMeter
             return null;
         }
 
-        internal static RateWindow ParseWindow(Dictionary<string, object> body, int minutes, string name)
+        // The Max usage level from the profile's rate_limit_tier, e.g. "default_claude_max_5x" -> "5x".
+        internal static string TierOf(Dictionary<string, object> organization)
         {
-            double used = Number(JsonValue.Get(body, "utilization"));
+            System.Text.RegularExpressions.Match tier = System.Text.RegularExpressions.Regex.Match(
+                Text(organization, "rate_limit_tier") ?? "", @"^default_claude_max_(\d{1,3}x)$");
+            return tier.Success ? tier.Groups[1].Value : null;
+        }
+
+        internal static RateWindow ParseWindow(Dictionary<string, object> body, int minutes, string name, string usedKey = "utilization")
+        {
+            double used = Number(JsonValue.Get(body, usedKey));
             if (!Finite(used) || used < 0 || used > 100) return null;
             DateTimeOffset reset;
             string raw = Text(body, "resets_at");
@@ -727,6 +756,24 @@ namespace CodexUsageMeter
                     shares.Add(new ModelUsageShare { Name = name.Trim(), Percent = percent });
             }
             return shares.OrderByDescending(share => share.Percent).ToList();
+        }
+
+        // Weekly limits of one model (Claude Max's Fable) from the limits list of the same usage response; the 5-hour and
+        // weekly entries of that list duplicate five_hour/seven_day, and limits scoped otherwise than by model are left out.
+        internal static List<RateWindow> ParseScopedLimits(Dictionary<string, object> body)
+        {
+            List<RateWindow> limits = new List<RateWindow>();
+            foreach (object item in JsonValue.AsItems(JsonValue.Get(body, "limits")))
+            {
+                Dictionary<string, object> limit = JsonValue.AsObject(item);
+                Dictionary<string, object> model = JsonValue.AsObject(JsonValue.Get(JsonValue.AsObject(JsonValue.Get(limit, "scope")), "model"));
+                string name = Text(model, "display_name");
+                if (String.IsNullOrWhiteSpace(name)) name = Text(limit, "scope_key");
+                if (Text(limit, "kind") != "weekly_scoped" || model == null || String.IsNullOrWhiteSpace(name)) continue;
+                RateWindow window = ParseWindow(limit, 10080, name.Trim(), "percent");
+                if (window != null) limits.Add(window);
+            }
+            return limits;
         }
 
         private async Task<ClaudeResponse> RequestAsync(ClaudeRequest request, CancellationToken cancellation)

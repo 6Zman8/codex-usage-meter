@@ -38,6 +38,7 @@
 - 폰 리모컨은 원격 접속 없이 같은 와이파이에서 쓰는 Android 앱(`android/`, 규격 `docs/PHONE_APP.md`)입니다. 최신 Android Chrome은 '근처 기기' 권한 없이 같은 와이파이 주소를 막아(`ERR_TOO_MANY_RETRIES`) 사용자가 Chrome 페이지 대신 앱을 골랐습니다. PC 여러 대 등록, 'PC를 고른 뒤 큰 버튼' 화면, 화면 끄기·절전과 연결 상태만 넣고 사용량 표시는 빼기로 했습니다. APK는 같은 GitHub Release에 올리고 앱이 업데이트를 알립니다. 서명 키는 GitHub 비밀값과 Git 제외 폴더에 있으며, 잃으면 앱을 지우고 다시 설치해야 합니다. 미터기 쪽은 기본 꺼짐, 포트 43130, 비밀 경로 `/r/<토큰>/`(레지스트리 `PhoneRemoteToken`·`PhoneRemoteId`·`PhoneRemoteName`). 외부 접속과 절전된 PC 깨우기(Wake-on-LAN)는 사용자가 빼기로 했습니다. 이 PC는 방화벽 '수신 대기 알림'이 꺼져 있어 허용 창이 뜨지 않으므로, 앱이 규칙을 직접 확인하고 관리자 승인으로 규칙을 추가합니다. 숨김 검사는 루프백에만 바인딩해 방화벽 창을 띄우지 않습니다.
 
 - Antigravity 공급자(`src/AntigravityClient.cs`)는 소비자용 OAuth 클라이언트(프로젝트 `1071006060591`)를 씁니다. GitHub 푸시 보호가 클라이언트 ID·secret을 막아 사용자가 'Codex처럼 설치된 앱에서 읽기'를 골랐습니다. 로그인할 때 설치된 Antigravity 앱 파일(`resources\bin\language_server.exe`, `app.asar`)에서 읽고, 후보 secret은 가짜 갱신 토큰 요청이 `invalid_grant`(클라이언트 인증 통과)가 되는 것으로 고르며, 고른 값은 칸별 `credentials.json`에 보관합니다. 저장소에 실제 값이나 그 형태의 문자열을 넣지 않습니다. 호스트는 `daily-cloudcode-pa` 호스트, UA `antigravity/hub/2.19.1 windows/amd64`를 씁니다. `884354919052` 클라이언트는 가짜 100% 응답을 주므로 쓰지 않습니다. 사용자가 계정 전환은 빼고, 한도 칸 기본값은 Gemini, 카드 안 화살표로 모델군을 넘기기로 했습니다. 구독 갱신일은 Google이 주지 않아 직접 입력(`subscription-manual.json`, 계정별)합니다. Mixdog 캐시 연동은 하지 않았습니다.
+- Claude Max의 모델별 주간 한도(Fable)는 사용자가 원형 게이지가 아니라 초기화 시각 근처의 작은 줄(사용 %·초기화 시각)로 보기로 했습니다. 같은 사용량 응답의 `limits`(`weekly_scoped`, `scope.model`)에서만 읽고, 그런 한도가 없는 계정은 아무것도 바뀌지 않습니다. Claude 요금제 표시는 인증 파일의 `subscriptionType`(로그인 때 값)이 아니라 프로필(`organization_type`, `rate_limit_tier`)에서 읽습니다.
 
 ### 반복된 함정과 해결
 

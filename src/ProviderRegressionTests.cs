@@ -47,6 +47,7 @@ namespace CodexUsageMeter
             IdentityAndHistory(root); report("PASS providers: verified identity, replacement, token rotation, isolation and truthful observations");
             EmptyBindingEmail(root); report("PASS providers: a binding saved with an empty email re-reads the profile once, then polls send only usage");
             Renewal(root); report("PASS providers: encoded OAuth refresh contract, isolated atomic persistence and renewal blockers");
+            ClaudePlanAndScopedLimits(root); report("PASS providers: Claude plan and Max level from the profile (hourly, manual, pre-plan binding, restart, renewal) and model-scoped weekly limits");
             Errors(root); report("PASS providers: per-account failure isolation, 401, scope denial, 429 backoff with usage-only minute polling and kept last reading, timeout, cancellation and safe errors");
             RefreshRetry(root); report("PASS providers: parsed quota recovery, five-second Codex-only delay, per-invocation cap, concurrent accounts and preserved credentials/exclusions");
             LoginAndEnvironment(root); report("PASS providers: browser PKCE login, forged callback rejection, code exchange, plan detection, logout and nonblocking login");
@@ -505,6 +506,110 @@ namespace CodexUsageMeter
             }
         }
 
+        // Shape of the live usage response of a Max account (values replaced): limits repeats the 5-hour and weekly windows
+        // and adds the weekly limit scoped to one model.
+        private const string ClaudeMaxUsage = @"{""five_hour"":{""utilization"":10.0,""resets_at"":""2030-01-02T14:40:00.402165+00:00""}," +
+            @"""seven_day"":{""utilization"":2.0,""resets_at"":""2030-01-05T04:00:00.402184+00:00""},""seven_day_opus"":null," +
+            @"""limits"":[{""kind"":""session"",""group"":""session"",""percent"":10,""resets_at"":""2030-01-02T14:40:00.402165+00:00"",""scope"":null}," +
+            @"{""kind"":""weekly_all"",""group"":""weekly"",""percent"":2,""resets_at"":""2030-01-05T04:00:00.402184+00:00"",""scope"":null}," +
+            @"{""kind"":""weekly_scoped"",""group"":""weekly"",""percent"":2,""severity"":""normal"",""resets_at"":""2030-01-05T04:00:00.402317+00:00""," +
+            @"""scope"":{""model"":{""id"":null,""display_name"":""Fable""},""surface"":null},""is_active"":false,""percent_precise"":2.0,""scope_key"":""fable""}]," +
+            @"""weekly_scoped_shares"":[{""limit_index"":2,""used_percent_of_weekly"":1,""allowance_percent_of_weekly"":50}]}";
+        private const string ClaudeProUsage = @"{""five_hour"":{""utilization"":25,""resets_at"":""2030-01-02T16:00:00Z""}," +
+            @"""seven_day"":{""utilization"":40,""resets_at"":""2030-01-09T12:00:00Z""},""limits"":[{""kind"":""weekly_all"",""percent"":40," +
+            @"""resets_at"":""2030-01-09T12:00:00Z"",""scope"":null}]}";
+
+        private static string ClaudeProfile(string organizationType, string tier)
+        {
+            return "{\"account\":{\"uuid\":\"" + AccountA + "\",\"email\":\"private@example.test\"},\"organization\":{\"uuid\":\"" + Organization +
+                "\",\"organization_type\":\"" + organizationType + "\",\"rate_limit_tier\":\"" + tier + "\"}}";
+        }
+
+        // The plan shown is the profile's: an upgrade keeps the sign-in, whose subscriptionType stays the login day's.
+        private static void ClaudePlanAndScopedLimits(string root)
+        {
+            Require(ClaudeUsageAccount.TierOf(Object("{\"rate_limit_tier\":\"default_claude_max_5x\"}")) == "5x" &&
+                ClaudeUsageAccount.TierOf(Object("{\"rate_limit_tier\":\"default_claude_max_20x\"}")) == "20x" &&
+                ClaudeUsageAccount.TierOf(Object("{\"rate_limit_tier\":\"default_claude_ai\"}")) == null && ClaudeUsageAccount.TierOf(null) == null,
+                "The Max level was not read from rate_limit_tier.");
+            List<RateWindow> scoped = ClaudeUsageAccount.ParseScopedLimits(Object(ClaudeMaxUsage));
+            Require(scoped.Count == 1 && scoped[0].Name == "Fable" && scoped[0].UsedPercent == 2 && scoped[0].RemainingPercent == 98 &&
+                scoped[0].DurationMinutes == 10080 && scoped[0].ResetsAt.HasValue && scoped[0].ResetsAt.Value.Kind == DateTimeKind.Local &&
+                Math.Abs((scoped[0].ResetsAt.Value.ToUniversalTime() - new DateTime(2030, 1, 5, 4, 0, 0, DateTimeKind.Utc)).TotalSeconds) < 1,
+                "The model-scoped weekly limit was not read from the limits list, or the 5-hour/weekly entries were repeated.");
+            scoped = ClaudeUsageAccount.ParseScopedLimits(Object(@"{""limits"":[1,{""kind"":""weekly_scoped"",""percent"":5,""scope"":null,""scope_key"":""x""}," +
+                @"{""kind"":""weekly_scoped"",""percent"":101,""scope"":{""model"":{""display_name"":""Over""}}}," +
+                @"{""kind"":""weekly_scoped"",""percent"":7,""resets_at"":""2030-01-05T04:00:00"",""scope"":{""model"":{""display_name"":null}},""scope_key"":""opus""}," +
+                @"{""kind"":""weekly_all"",""percent"":3,""scope"":{""model"":{""display_name"":""All""}}}]}"));
+            Require(scoped.Count == 1 && scoped[0].Name == "opus" && scoped[0].UsedPercent == 7 && !scoped[0].ResetsAt.HasValue,
+                "A malformed, unscoped or out-of-range limit was shown, or a model limit without a display name was dropped.");
+            Require(ClaudeUsageAccount.ParseScopedLimits(Object("{\"limits\":null}")).Count == 0 && ClaudeUsageAccount.ParseScopedLimits(Object(ClaudeProUsage)).Count == 0,
+                "An account without a model limit got one.");
+
+            Fixture fixture = new Fixture(Path.Combine(root, "plan-upgrade")); fixture.Save("token-p", Initial.AddHours(8));
+            fixture.Profile = ClaudeProfile("claude_pro", "default_claude_ai"); fixture.Usage = ClaudeProUsage;
+            using (ClaudeUsageAccount account = fixture.Create())
+            {
+                AccountSnapshot pro = account.RefreshAsync().GetAwaiter().GetResult();
+                Require(pro.IdentityVerified && pro.PlanType == "pro" && pro.PlanTier == null && pro.ScopedLimits.Count == 0, "A Pro account changed.");
+                fixture.Profile = ClaudeProfile("claude_max", "default_claude_max_20x"); fixture.Usage = ClaudeMaxUsage;
+                fixture.Now = Initial.AddMinutes(30);
+                AccountSnapshot within = account.RefreshAsync().GetAwaiter().GetResult();
+                Require(within.PlanType == "pro" && within.ScopedLimits.Count == 1 && fixture.Requests.Last().Url == ClaudeUsageAccount.UsageEndpoint &&
+                    fixture.Requests.Count(r => r.Url == ClaudeUsageAccount.ProfileEndpoint) == 1, "A regular poll inside the hour read the profile again.");
+                fixture.Now = Initial.AddMinutes(61);
+                AccountSnapshot upgraded = account.RefreshAsync().GetAwaiter().GetResult();
+                Require(upgraded.IdentityVerified && upgraded.PlanType == "max" && upgraded.PlanTier == "20x" &&
+                    fixture.Requests.Count(r => r.Url == ClaudeUsageAccount.ProfileEndpoint) == 2, "An upgrade under the same sign-in was not shown within the hour.");
+                fixture.Now = Initial.AddMinutes(62); fixture.Status = 429;
+                AccountSnapshot limited = account.RefreshAsync().GetAwaiter().GetResult();
+                Require(limited.ErrorKind == AccountErrorKind.RateLimited && limited.PlanType == "max" && limited.PlanTier == "20x" && limited.ScopedLimits.Count == 1,
+                    "Throttling dropped the plan level or the model limit of the last reading.");
+                fixture.Status = 200;
+            }
+            using (ClaudeUsageAccount restart = fixture.Create())
+            {
+                int profiles = fixture.Requests.Count(r => r.Url == ClaudeUsageAccount.ProfileEndpoint);
+                AccountSnapshot again = restart.RefreshAsync().GetAwaiter().GetResult();
+                Require(again.PlanType == "max" && again.PlanTier == "20x" && fixture.Requests.Count(r => r.Url == ClaudeUsageAccount.ProfileEndpoint) == profiles,
+                    "After a restart the plan saved with the binding was not used, or the profile was read again.");
+                fixture.Profile = ClaudeProfile("claude_pro", "default_claude_ai"); fixture.Usage = ClaudeProUsage;
+                fixture.Now = Initial.AddMinutes(63); restart.ExpireCachedReading();
+                AccountSnapshot manual = restart.RefreshAsync().GetAwaiter().GetResult();
+                Require(manual.PlanType == "pro" && manual.PlanTier == null && manual.ScopedLimits.Count == 0, "A manual refresh kept the previous plan or model limit.");
+            }
+
+            // A binding saved before plan tracking (the meter's slots before this version) reads the profile once.
+            Fixture legacy = new Fixture(Path.Combine(root, "plan-legacy-binding")); legacy.Save("token-l", Initial.AddHours(8));
+            ClaudeUsageAccount.WriteBinding(legacy.Root, File.ReadAllText(legacy.CredentialPath), AccountA, Organization, "private@example.test");
+            legacy.Profile = ClaudeProfile("claude_max", "default_claude_max_5x"); legacy.Usage = ClaudeMaxUsage;
+            using (ClaudeUsageAccount account = legacy.Create())
+            {
+                AccountSnapshot value = account.RefreshAsync().GetAwaiter().GetResult();
+                Require(value.PlanType == "max" && value.PlanTier == "5x" && value.ScopedLimits.Single().Name == "Fable" &&
+                    legacy.Requests.Select(r => r.Url).SequenceEqual(new[] { ClaudeUsageAccount.ProfileEndpoint, ClaudeUsageAccount.UsageEndpoint }),
+                    "A binding saved before plan tracking kept the login-day plan.");
+                legacy.Now = Initial.AddMinutes(1);
+                account.RefreshAsync().GetAwaiter().GetResult();
+                Require(legacy.Requests.Count == 3 && legacy.Requests.Last().Url == ClaudeUsageAccount.UsageEndpoint, "The repaired binding read the profile again.");
+                legacy.Account = AccountB; legacy.Profile = null; legacy.Now = Initial.AddMinutes(62);
+                Require(account.RefreshAsync().GetAwaiter().GetResult().ErrorKind == AccountErrorKind.IdentityMismatch,
+                    "A profile of another account was accepted for the bound sign-in.");
+            }
+
+            Fixture renewal = new Fixture(Path.Combine(root, "plan-renewal")); renewal.Save("old", Initial.AddMinutes(3));
+            renewal.Profile = ClaudeProfile("claude_max", "default_claude_max_5x");
+            using (ClaudeUsageAccount account = renewal.Create())
+            {
+                account.RefreshAsync().GetAwaiter().GetResult();
+                renewal.Now = Initial.AddMinutes(5);
+                AccountSnapshot renewed = account.RefreshAsync().GetAwaiter().GetResult();
+                Dictionary<string, object> oauth = JsonValue.AsObject(Object(File.ReadAllText(renewal.CredentialPath))["claudeAiOauth"]);
+                Require(renewed.PlanType == "max" && renewed.PlanTier == "5x" && (string)oauth["subscriptionType"] == "max" && (string)oauth["accessToken"] == "renewed-access",
+                    "Renewal kept the login-day subscriptionType that a Claude Code switch hands over.");
+            }
+        }
+
         private static void Errors(string root)
         {
             foreach (int status in new[] { 401, 403, 429, 500 })
@@ -765,11 +870,12 @@ namespace CodexUsageMeter
             dashboard.GetField("_account1", Private).SetValue(controller, first);
             dashboard.GetField("_account2", Private).SetValue(controller, second);
             AccountSnapshot snapshot = new AccountSnapshot { ProviderId = "claude", IsAuthenticated = true, Email = "private@example.test",
-                PlanType = "max", Primary = new RateWindow { Name = "5시간 한도", DurationMinutes = 300, RemainingPercent = 75 },
+                PlanType = "max", PlanTier = "5x", Primary = new RateWindow { Name = "5시간 한도", DurationMinutes = 300, RemainingPercent = 75 },
                 Secondary = new RateWindow { Name = "주간 한도", DurationMinutes = 10080, RemainingPercent = 60 }, UpdatedAt = Initial,
                 ResetCreditCount = 2, ResetCredits = new List<ResetCreditInfo> { new ResetCreditInfo { ExpiresAt = DateTime.Now.AddDays(3) }, new ResetCreditInfo { ExpiresAt = DateTime.Now.AddDays(3) } },
                 Subscription = new AccountSubscriptionInfo { Date = DateTime.Today.AddDays(10), Kind = "renewal", CheckedAt = DateTime.UtcNow },
                 ModelShares = new List<ModelUsageShare> { new ModelUsageShare { Name = "Sonnet", Percent = 62 }, new ModelUsageShare { Name = "Opus", Percent = 30 }, new ModelUsageShare { Name = "Haiku", Percent = 8 } },
+                ScopedLimits = new List<RateWindow> { new RateWindow { Name = "Fable", UsedPercent = 2, RemainingPercent = 98, DurationMinutes = 10080, ResetsAt = DateTime.Now.AddDays(3).AddHours(2) } },
                 UsageUnit = UsageHistoryStats.WeeklyPercentUnit,
                 Usage = new UsageSummary { LifetimePercent = 30, PeakDailyPercent = 20, CurrentStreakDays = 2, LongestStreakDays = 2, RecordedSince = DateTime.Today.AddDays(-1) },
                 DailyUsage = new List<DailyUsageBucket> { new DailyUsageBucket { Date = DateTime.Today.AddDays(-1), Percent = 10 }, new DailyUsageBucket { Date = DateTime.Today, Percent = 20 } } };
@@ -812,6 +918,14 @@ namespace CodexUsageMeter
                         "Widget mode hides the connection entry of an unconnected account or shows it on a connected one.");
                 }
             }
+            TextBlock scopedFull = (TextBlock)window.FindName("Account2ScopedLimitValue"), scopedCompact = (TextBlock)window.FindName("CompactAccount2ScopedLimitValue");
+            Require(((TextBlock)window.FindName("Account2Identity")).Text.EndsWith("·  Max 5x") && ((TextBlock)window.FindName("CompactAccount2Identity")).Text.EndsWith("· Max 5x"),
+                "The Claude plan label lacks the Max level.");
+            Require(((FrameworkElement)window.FindName("Account2ScopedLimit")).Visibility == Visibility.Visible && scopedFull.Text.StartsWith("Fable 2% 사용 · 초기화 ") &&
+                ((FrameworkElement)window.FindName("CompactAccount2ScopedLimit")).Visibility == Visibility.Visible && scopedCompact.Text.StartsWith("Fable 2% 사용\n3일 ") &&
+                ((string)scopedFull.ToolTip).StartsWith("Fable 주간 한도 2% 사용 · 초기화 ") && ((FrameworkElement)window.FindName("Account1ScopedLimit")).Visibility == Visibility.Hidden &&
+                ((FrameworkElement)window.FindName("CompactAccount1ScopedLimit")).Visibility == Visibility.Collapsed,
+                "The Fable limit is not a small line by the reset times, shows on an account without it, or the card beside it lost row alignment.");
             TextBlock pace = new TextBlock();
             DashboardController.SetPaceText(pace, 40.0, 62.4);
             Require(pace.Text == "권장 62% · -22%p 과속" && ((System.Windows.Media.SolidColorBrush)pace.Foreground).Color == System.Windows.Media.Color.FromRgb(0xFC, 0xD3, 0x4D) && pace.Visibility == Visibility.Visible,
@@ -826,6 +940,10 @@ namespace CodexUsageMeter
                 ((ProgressBar)window.FindName("Account2PrimaryBar")).Value == 20.0 &&
                 ((TextBlock)window.FindName("Account2PrimaryPace")).Text == "권장 50% · -30%p 과속" && ((TextBlock)window.FindName("Account2SecondaryPace")).Text == "권장 50% · 여유",
                 "Expanded limit bars do not layer the recommended remaining amount under the real remaining amount.");
+            Require(((FrameworkElement)window.FindName("Account2ScopedLimit")).Visibility == Visibility.Collapsed && scopedFull.Text.Length == 0 &&
+                ((FrameworkElement)window.FindName("CompactAccount2ScopedLimit")).Visibility == Visibility.Collapsed && scopedCompact.ToolTip == null &&
+                ((FrameworkElement)window.FindName("Account1ScopedLimit")).Visibility == Visibility.Collapsed,
+                "An account without a model limit kept the previous Fable line, or its neighbour kept the reserved line.");
             primaryPace.Value = 0.0; ((TextBlock)window.FindName("Account2PrimaryPace")).Text = String.Empty;
             dashboard.GetMethod("UpdateAccountCountdown", Private).Invoke(controller, new[] { second });
             Require(Math.Abs(primaryPace.Value - 50.0) < 0.5 && ((TextBlock)window.FindName("Account2PrimaryPace")).Text == "권장 50% · -30%p 과속",
