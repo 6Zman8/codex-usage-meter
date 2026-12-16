@@ -1,1 +1,1 @@
-Claude cards show the current plan (e.g. Max 5x) and the Fable weekly limit.
+The widget shows the Claude Fable limit as a small last row under the weekly and 5-hour rows.

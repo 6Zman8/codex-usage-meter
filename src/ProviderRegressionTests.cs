@@ -919,13 +919,23 @@ namespace CodexUsageMeter
                 }
             }
             TextBlock scopedFull = (TextBlock)window.FindName("Account2ScopedLimitValue"), scopedCompact = (TextBlock)window.FindName("CompactAccount2ScopedLimitValue");
+            FrameworkElement scopedRow = (FrameworkElement)window.FindName("CompactAccount2ScopedLimit");
             Require(((TextBlock)window.FindName("Account2Identity")).Text.EndsWith("·  Max 5x") && ((TextBlock)window.FindName("CompactAccount2Identity")).Text.EndsWith("· Max 5x"),
                 "The Claude plan label lacks the Max level.");
             Require(((FrameworkElement)window.FindName("Account2ScopedLimit")).Visibility == Visibility.Visible && scopedFull.Text.StartsWith("Fable 2% 사용 · 초기화 ") &&
-                ((FrameworkElement)window.FindName("CompactAccount2ScopedLimit")).Visibility == Visibility.Visible && scopedCompact.Text.StartsWith("Fable 2% 사용\n3일 ") &&
                 ((string)scopedFull.ToolTip).StartsWith("Fable 주간 한도 2% 사용 · 초기화 ") && ((FrameworkElement)window.FindName("Account1ScopedLimit")).Visibility == Visibility.Hidden &&
                 ((FrameworkElement)window.FindName("CompactAccount1ScopedLimit")).Visibility == Visibility.Collapsed,
                 "The Fable limit is not a small line by the reset times, shows on an account without it, or the card beside it lost row alignment.");
+            // In the widget's countdown box Fable is the last row, built like the weekly/5-hour rows but smaller.
+            FrameworkElement shortRow = (FrameworkElement)((FrameworkElement)window.FindName("CompactAccount2PrimaryTimeBar")).Parent;
+            ProgressBar scopedBar = (ProgressBar)window.FindName("CompactAccount2ScopedLimitBar");
+            foreach (FrameworkElement row in new[] { scopedRow, shortRow }) row.Measure(new Size(200, Double.PositiveInfinity));
+            Require(scopedRow.Visibility == Visibility.Visible && Grid.GetRow(scopedRow) == 3 && scopedCompact.Text == "Fable 2% 사용" &&
+                ((TextBlock)window.FindName("CompactAccount2ScopedLimitTime")).Text.StartsWith("3일 ") && Math.Abs(scopedBar.Value - 100.0 * 74 / 168) < 1 &&
+                scopedBar.Height < ((ProgressBar)window.FindName("CompactAccount2PrimaryTimeBar")).Height &&
+                scopedCompact.FontSize < ((TextBlock)window.FindName("CompactAccount2PrimaryTimeName")).FontSize &&
+                scopedRow.DesiredSize.Height < shortRow.DesiredSize.Height && ((string)scopedRow.ToolTip).StartsWith("Fable 주간 한도 2% 사용"),
+                "The widget's Fable row is not a last, smaller one-line row with a time bar like the weekly/5-hour rows.");
             TextBlock pace = new TextBlock();
             DashboardController.SetPaceText(pace, 40.0, 62.4);
             Require(pace.Text == "권장 62% · -22%p 과속" && ((System.Windows.Media.SolidColorBrush)pace.Foreground).Color == System.Windows.Media.Color.FromRgb(0xFC, 0xD3, 0x4D) && pace.Visibility == Visibility.Visible,
@@ -941,7 +951,7 @@ namespace CodexUsageMeter
                 ((TextBlock)window.FindName("Account2PrimaryPace")).Text == "권장 50% · -30%p 과속" && ((TextBlock)window.FindName("Account2SecondaryPace")).Text == "권장 50% · 여유",
                 "Expanded limit bars do not layer the recommended remaining amount under the real remaining amount.");
             Require(((FrameworkElement)window.FindName("Account2ScopedLimit")).Visibility == Visibility.Collapsed && scopedFull.Text.Length == 0 &&
-                ((FrameworkElement)window.FindName("CompactAccount2ScopedLimit")).Visibility == Visibility.Collapsed && scopedCompact.ToolTip == null &&
+                ((FrameworkElement)window.FindName("CompactAccount2ScopedLimit")).Visibility == Visibility.Collapsed && scopedRow.ToolTip == null &&
                 ((FrameworkElement)window.FindName("Account1ScopedLimit")).Visibility == Visibility.Collapsed,
                 "An account without a model limit kept the previous Fable line, or its neighbour kept the reserved line.");
             primaryPace.Value = 0.0; ((TextBlock)window.FindName("Account2PrimaryPace")).Text = String.Empty;
