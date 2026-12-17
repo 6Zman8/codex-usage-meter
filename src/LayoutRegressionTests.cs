@@ -738,6 +738,18 @@ namespace CodexUsageMeter
                                         failures.Add("A card hides overflowing text: " + text.Name + ", " + compact + ", " + size[0] + ", " + scale);
                                 }
                             }
+                            if (compact)
+                            {
+                                FrameworkElement scoped = (FrameworkElement)fixture.Window.FindName("CompactAccount2ScopedLimit");
+                                FrameworkElement footer = (FrameworkElement)fixture.Window.FindName("CompactAccount2ResetValue");
+                                if (scoped.IsVisible && footer.IsVisible)
+                                {
+                                    Rect scopedBounds = scoped.TransformToAncestor(fixture.Root).TransformBounds(new Rect(scoped.RenderSize));
+                                    Rect footerBounds = footer.TransformToAncestor(fixture.Root).TransformBounds(new Rect(footer.RenderSize));
+                                    if (scopedBounds.Bottom > footerBounds.Top + 1)
+                                        failures.Add("Compact Fable label overlaps the footer: " + size[0] + "x" + size[1] + ", " + scale);
+                                }
+                            }
                             if (!compact)
                                 foreach (string suffix in new[] { "PrimaryValue", "SecondaryValue", "ResetCreditsValue", "SubscriptionValue", "LifetimeValue", "CalendarTitle" })
                                 {

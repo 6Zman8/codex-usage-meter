@@ -919,37 +919,31 @@ namespace CodexUsageMeter
                 }
             }
             FrameworkElement scopedFullHost = (FrameworkElement)window.FindName("Account2ScopedLimit"), scopedCompactHost = (FrameworkElement)window.FindName("CompactAccount2ScopedLimit");
-            TextBlock scopedFullName = (TextBlock)window.FindName("Account2ScopedLimitName"), scopedFullValue = (TextBlock)window.FindName("Account2ScopedLimitValue"), scopedFullTime = (TextBlock)window.FindName("Account2ScopedLimitTime");
-            TextBlock scopedCompactName = (TextBlock)window.FindName("CompactAccount2ScopedLimitName"), scopedCompactValue = (TextBlock)window.FindName("CompactAccount2ScopedLimitValue"), scopedCompactTime = (TextBlock)window.FindName("CompactAccount2ScopedLimitTime");
-            ProgressBar scopedFullBar = (ProgressBar)window.FindName("Account2ScopedLimitBar"), scopedCompactBar = (ProgressBar)window.FindName("CompactAccount2ScopedLimitBar");
+            TextBlock scopedFullValue = (TextBlock)window.FindName("Account2ScopedLimitValue"), scopedCompactValue = (TextBlock)window.FindName("CompactAccount2ScopedLimitValue");
+            Canvas weeklyGauge = (Canvas)window.FindName("CompactAccount2SecondaryGauge");
             Require(((TextBlock)window.FindName("Account2Identity")).Text.EndsWith("·  Max 5x") && ((TextBlock)window.FindName("CompactAccount2Identity")).Text.EndsWith("· Max 5x"),
                 "The Claude plan label lacks the Max level.");
-            string fullTip = (string)scopedFullHost.ToolTip, compactTip = (string)scopedCompactHost.ToolTip;
-            Require(scopedFullHost.Visibility == Visibility.Visible && scopedFullName.Text == "Fable" && scopedFullValue.Text == "98%" &&
-                scopedFullTime.Text.StartsWith("3일 ") && Math.Abs(scopedFullBar.Value - 98.0) < 0.01 &&
-                fullTip != null && fullTip.StartsWith("Fable 주간 한도 98% 남음 · 초기화 ") && !fullTip.Contains("사용") &&
+            string fullTip = (string)scopedFullHost.ToolTip, compactTip = (string)scopedCompactHost.ToolTip, gaugeTip = (string)weeklyGauge.ToolTip;
+            Require(scopedFullHost.Visibility == Visibility.Visible && !(scopedFullHost is Border) && scopedFullValue.Text == "Fable 98%" &&
+                !scopedFullValue.Text.Contains("사용") && fullTip != null && fullTip.StartsWith("Fable 주간 한도 98% 남음 · 초기화 ") && !fullTip.Contains("사용") &&
+                window.FindName("Account2ScopedLimitBar") == null && window.FindName("CompactAccount2ScopedLimitBar") == null &&
                 ((FrameworkElement)window.FindName("Account1ScopedLimit")).Visibility == Visibility.Hidden &&
                 ((FrameworkElement)window.FindName("CompactAccount1ScopedLimit")).Visibility == Visibility.Collapsed,
-                "The full-mode Fable component did not show remaining %, bar and reset time, showed on an account without it, or broke row alignment.");
-            // In widget mode Fable sits outside the countdown box as its own compact remaining-% component, readable yet smaller than the 5-hour gauge.
+                "The full-mode Fable label did not show remaining %, kept the old chip/bar, showed on an account without it, or broke row alignment.");
+            // In widget mode Fable sits directly beneath the untouched single weekly ring with no arc/bar, no separate reset time and no separate layout item.
             FrameworkElement countdownGrid = (FrameworkElement)((FrameworkElement)((FrameworkElement)window.FindName("CompactAccount2PrimaryTimeBar")).Parent).Parent;
             FrameworkElement countdownBox = (FrameworkElement)countdownGrid.Parent;
-            FrameworkElement shortGauge = (FrameworkElement)((FrameworkElement)window.FindName("CompactAccount2PrimaryTrack")).Parent;
             double boxLabelSize = ((TextBlock)window.FindName("CompactAccount2PrimaryTimeName")).FontSize;
-            double boxBarHeight = ((ProgressBar)window.FindName("CompactAccount2PrimaryTimeBar")).Height;
-            foreach (FrameworkElement item in new[] { scopedCompactHost, shortGauge }) item.Measure(new Size(400, Double.PositiveInfinity));
-            double scopedArea = scopedCompactHost.DesiredSize.Width * scopedCompactHost.DesiredSize.Height;
-            double shortArea = shortGauge.DesiredSize.Width * shortGauge.DesiredSize.Height;
-            Require(scopedCompactHost.Visibility == Visibility.Visible && !countdownBox.IsAncestorOf(scopedCompactHost) &&
-                ((Grid)countdownGrid).RowDefinitions.Count == 3 &&
-                scopedCompactName.Text == "Fable" && scopedCompactValue.Text == "98%" && !scopedCompactValue.Text.Contains("사용") &&
-                scopedCompactTime.Text.StartsWith("3일 ") && Math.Abs(scopedCompactBar.Value - 98.0) < 0.01 &&
-                scopedCompactBar.Height >= boxBarHeight &&
-                scopedCompactName.FontSize >= boxLabelSize && scopedCompactValue.FontSize >= boxLabelSize && scopedCompactTime.FontSize >= boxLabelSize &&
+            Require(scopedCompactHost.Visibility == Visibility.Visible && !(scopedCompactHost is Border) &&
+                ReferenceEquals(scopedCompactHost.Parent, weeklyGauge.Parent) &&
+                !countdownBox.IsAncestorOf(scopedCompactHost) && ((Grid)countdownGrid).RowDefinitions.Count == 3 &&
+                weeklyGauge.Children.Count == 4 &&
+                scopedCompactValue.Text == "Fable 98%" && !scopedCompactValue.Text.Contains("사용") &&
+                scopedCompactValue.FontSize >= boxLabelSize &&
                 scopedCompactValue.FontSize < ((TextBlock)window.FindName("CompactAccount2PrimaryValue")).FontSize &&
-                scopedCompactHost.DesiredSize.Height < shortGauge.DesiredSize.Height && scopedArea < shortArea &&
-                compactTip != null && compactTip.StartsWith("Fable 주간 한도 98% 남음 · 초기화 ") && !compactTip.Contains("사용"),
-                "The widget Fable component must sit outside the countdown box, show remaining % and bar, stay readable (>=8pt, >=4px bar) and smaller than the 5-hour gauge.");
+                compactTip != null && compactTip.StartsWith("Fable 주간 한도 98% 남음 · 초기화 ") && !compactTip.Contains("사용") &&
+                gaugeTip != null && gaugeTip.Contains("Fable 주간 한도 98% 남음 · 초기화 ") && !gaugeTip.Contains("사용"),
+                "The widget Fable label must sit beneath the single weekly ring with remaining %, readable >=8pt text, no arc/bar, and shared reset time in the weekly tooltip.");
             TextBlock pace = new TextBlock();
             DashboardController.SetPaceText(pace, 40.0, 62.4);
             Require(pace.Text == "권장 62% · -22%p 과속" && ((System.Windows.Media.SolidColorBrush)pace.Foreground).Color == System.Windows.Media.Color.FromRgb(0xFC, 0xD3, 0x4D) && pace.Visibility == Visibility.Visible,
@@ -964,10 +958,11 @@ namespace CodexUsageMeter
                 ((ProgressBar)window.FindName("Account2PrimaryBar")).Value == 20.0 &&
                 ((TextBlock)window.FindName("Account2PrimaryPace")).Text == "권장 50% · -30%p 과속" && ((TextBlock)window.FindName("Account2SecondaryPace")).Text == "권장 50% · 여유",
                 "Expanded limit bars do not layer the recommended remaining amount under the real remaining amount.");
-            Require(scopedFullHost.Visibility == Visibility.Collapsed && scopedFullValue.Text.Length == 0 && scopedFullBar.Value == 0.0 && scopedFullHost.ToolTip == null &&
-                scopedCompactHost.Visibility == Visibility.Collapsed && scopedCompactValue.Text.Length == 0 && scopedCompactBar.Value == 0.0 && scopedCompactHost.ToolTip == null &&
+            Require(scopedFullHost.Visibility == Visibility.Collapsed && scopedFullValue.Text.Length == 0 && scopedFullHost.ToolTip == null &&
+                scopedCompactHost.Visibility == Visibility.Collapsed && scopedCompactValue.Text.Length == 0 && scopedCompactHost.ToolTip == null &&
+                !Convert.ToString(weeklyGauge.ToolTip).Contains("Fable") &&
                 ((FrameworkElement)window.FindName("Account1ScopedLimit")).Visibility == Visibility.Collapsed,
-                "An account without a model limit kept the previous Fable component, or its neighbour kept the reserved space.");
+                "An account without a model limit kept the previous Fable label/tooltip, or its neighbour kept the reserved space.");
             primaryPace.Value = 0.0; ((TextBlock)window.FindName("Account2PrimaryPace")).Text = String.Empty;
             dashboard.GetMethod("UpdateAccountCountdown", Private).Invoke(controller, new[] { second });
             Require(Math.Abs(primaryPace.Value - 50.0) < 0.5 && ((TextBlock)window.FindName("Account2PrimaryPace")).Text == "권장 50% · -30%p 과속",
@@ -1003,6 +998,8 @@ namespace CodexUsageMeter
                     "Layout hid Claude reset credits or subscription.");
                 Require(((TextBlock)window.FindName("CompactAccount1ResetValue")).Visibility == Visibility.Visible,
                     "Claude capability filtering also hid supported Codex content.");
+                Require(((DashboardLayoutView)layout).Tiles(true).All(tile => tile.ContentItems().All(item => item.Id != "scoped")),
+                    "A separate scoped layout item remained in the widget card.");
             }
             // The layout editor's per-item toggles still apply to the Claude card.
             LayoutSettings hidden = LayoutSettings.Defaults();

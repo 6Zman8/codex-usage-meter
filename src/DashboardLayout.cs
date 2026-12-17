@@ -347,10 +347,10 @@ namespace CodexUsageMeter
             for (int slot = 0; slot < 2; slot++)
             {
                 Grid card = _tiles[1, slot].Content;
-                Grid quota = card.Children.OfType<Grid>().Single(item => Grid.GetRow(item) == 2);
+                Grid quota = card.Children.OfType<Grid>().Single(item => Grid.GetRow(item) == 1);
                 card.Children.Remove(quota);
                 Viewbox host = new Viewbox { Child = quota, Stretch = Stretch.Uniform, StretchDirection = StretchDirection.DownOnly };
-                Grid.SetRow(host, 2); card.Children.Add(host);
+                Grid.SetRow(host, 1); card.Children.Add(host);
                 _compactQuotas[slot] = quota; _compactQuotaHosts[slot] = host;
                 quota.SetBinding(FrameworkElement.WidthProperty, new System.Windows.Data.Binding("Width") { Source = card });
             }
@@ -396,10 +396,6 @@ namespace CodexUsageMeter
                     add(column == 0 ? "weekly" : column == 2 ? "short" : "countdown", column == 0 ? "주간 원형 게이지" : column == 2 ? "5시간 원형 게이지" : "갱신까지", child);
                 }
                 string prefix = "CompactAccount" + (slot + 1);
-                FrameworkElement scoped = Find<FrameworkElement>(prefix + "ScopedLimit");
-                bool scopedHidden = tile.Settings != null && !tile.Settings.ShowsItem("scoped");
-                if (scoped != null && (scoped.Visibility == Visibility.Visible || tile.SuppressedItems.ContainsKey(scoped) || scopedHidden))
-                    add("scoped", "모델별 주간 한도", scoped);
                 add("credits", "초기화권", Find<TextBlock>(prefix + "ResetValue"));
                 add("subscription", "구독 날짜", Find<TextBlock>(prefix + "SubscriptionValue"));
             }
@@ -500,10 +496,12 @@ namespace CodexUsageMeter
             quota.MinWidth = quota.ColumnDefinitions[0].MinWidth + quota.ColumnDefinitions[1].Width.Value +
                 quota.ColumnDefinitions[2].MinWidth + quota.ColumnDefinitions[3].Width.Value + quota.ColumnDefinitions[4].MinWidth;
             quota.Height = 136 * Math.Max(1, fontScale / 1.5);
-            foreach (Canvas canvas in quota.Children.OfType<Canvas>())
+            foreach (FrameworkElement child in quota.Children.OfType<FrameworkElement>())
             {
-                double ringScale = single ? 132 / canvas.Width : 1;
-                canvas.LayoutTransform = new ScaleTransform(ringScale, ringScale);
+                int column = Grid.GetColumn(child);
+                if (column != 0 && column != 2) continue;
+                double ringScale = single ? 132.0 / (column == 0 ? 120.0 : 96.0) : 1.0;
+                child.LayoutTransform = new ScaleTransform(ringScale, ringScale);
             }
             _compactQuotaHosts[slot].Visibility = hasQuota ? Visibility.Visible : Visibility.Collapsed;
             string prefix = "CompactAccount" + (slot + 1);
@@ -514,7 +512,7 @@ namespace CodexUsageMeter
             bool subscription = provider.Supports(AccountCapabilities.SubscriptionDate);
             Find<TextBlock>(prefix + "SubscriptionValue").Visibility = subscription ? Visibility.Visible : Visibility.Collapsed;
             Grid body = tile.Content;
-            body.RowDefinitions[2].Height = hasQuota ? new GridLength(1, GridUnitType.Star) : new GridLength(0);
+            body.RowDefinitions[1].Height = hasQuota ? new GridLength(1, GridUnitType.Star) : new GridLength(0);
             // The subscription line sits under the credits line; without its height the default layout clips it.
             tile.MinimumHeight = (85 + (credits ? 23 : 0) + (subscription ? 16 : 0)) * Math.Max(1, fontScale / 1.5) + (hasQuota ? 132 : 0);
         }

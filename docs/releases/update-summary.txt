@@ -1,1 +1,1 @@
-Redesign the Claude Fable limit as a separate remaining-percent bar outside the countdown box.
+Show the Claude Fable remaining percent as a small label directly under the weekly ring.

@@ -25,8 +25,8 @@ using Forms = System.Windows.Forms;
 
 [assembly: AssemblyTitle("Codex Usage Meter")]
 [assembly: AssemblyProduct("Codex Usage Meter")]
-[assembly: AssemblyVersion("1.11.8.0")]
-[assembly: AssemblyFileVersion("1.11.8.0")]
+[assembly: AssemblyVersion("1.11.9.0")]
+[assembly: AssemblyFileVersion("1.11.9.0")]
 
 namespace CodexUsageMeter
 {
@@ -3430,28 +3430,27 @@ namespace CodexUsageMeter
                         any ? Visibility.Hidden : Visibility.Collapsed;
         }
 
-        // Model-scoped weekly limits (Claude Max's Fable): a self-contained remaining-% bar outside the countdown box
-        // in widget mode and below the weekly reset in full mode; hidden on accounts without one.
+        private const string WeeklyGaugeToolTip = "주간: 진한 보라는 현재 값, 아래의 연한 보라는 권장량";
+
+        // Model-scoped weekly limits (Claude Max's Fable): a small remaining-% label directly under the weekly ring
+        // in widget mode and under the weekly display in full mode, sharing the weekly reset time; hidden when absent.
         internal static void RenderScopedLimits(Window window, string prefix, AccountSnapshot snapshot, bool compact)
         {
             FrameworkElement host = (FrameworkElement)window.FindName(prefix + "ScopedLimit");
-            TextBlock name = (TextBlock)window.FindName(prefix + "ScopedLimitName");
             TextBlock value = (TextBlock)window.FindName(prefix + "ScopedLimitValue");
-            TextBlock time = (TextBlock)window.FindName(prefix + "ScopedLimitTime");
-            ProgressBar bar = (ProgressBar)window.FindName(prefix + "ScopedLimitBar");
             List<RateWindow> limits = HasScopedLimits(snapshot) ? snapshot.ScopedLimits : new List<RateWindow>();
             host.Visibility = limits.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
             string detail = limits.Count == 0 ? null : String.Join("\n", limits.Select(limit => limit.Name + " 주간 한도 " +
                 RemainingPercentText(limit) + " 남음 · " + (limit.ResetsAt.HasValue
                     ? "초기화 " + FormatReset(limit.ResetsAt.Value) + " (" + FormatRemaining(limit.ResetsAt.Value) + ")" : "초기화 정보 없음")));
-            // Show the first limit in the component, with every limit in the tooltip.
             RateWindow first = limits.FirstOrDefault();
-            name.Text = first == null ? "Fable" : first.Name;
-            value.Text = first == null ? String.Empty : RemainingPercentText(first);
-            time.Text = first == null ? (compact ? "--" : String.Empty) :
-                first.ResetsAt.HasValue ? FormatCompactRemaining(first.ResetsAt.Value) : "정보 없음";
-            bar.Value = first == null ? 0.0 : Math.Max(0.0, Math.Min(100.0, first.RemainingPercent));
+            value.Text = first == null ? String.Empty : first.Name + " " + RemainingPercentText(first);
             host.ToolTip = detail;
+            if (compact)
+            {
+                FrameworkElement gauge = (FrameworkElement)window.FindName(prefix + "SecondaryGauge");
+                gauge.ToolTip = detail == null ? WeeklyGaugeToolTip : WeeklyGaugeToolTip + "\n" + detail;
+            }
         }
 
         private static string RemainingPercentText(RateWindow limit)
@@ -4825,13 +4824,13 @@ namespace CodexUsageMeter
                     "Account1Card", "Account1TitleText", "Account1BadgeText", "Account1PrimaryName", "Account1PrimaryValue", "Account1PrimaryBar", "Account1PrimaryTimeBar", "Account1PrimaryReset", "Account1PrimaryRemaining",
                     "Account1SecondaryName", "Account1SecondaryValue", "Account1SecondaryBar", "Account1SecondaryTimeBar", "Account1SecondaryReset", "Account1SecondaryRemaining",
                     "Account1ResetCreditsValue", "Account1ResetCreditsDetail", "Account1SubscriptionValue", "CompactAccount1SubscriptionValue", "Account1LifetimeValue", "Account1PeakValue",
-                    "Account1ScopedLimit", "Account1ScopedLimitName", "Account1ScopedLimitValue", "Account1ScopedLimitTime", "Account1ScopedLimitBar", "CompactAccount1ScopedLimit", "CompactAccount1ScopedLimitName", "CompactAccount1ScopedLimitValue", "CompactAccount1ScopedLimitTime", "CompactAccount1ScopedLimitBar",
+                    "Account1ScopedLimit", "Account1ScopedLimitValue", "CompactAccount1SecondaryGauge", "CompactAccount1ScopedLimit", "CompactAccount1ScopedLimitValue",
                     "Account1StreakValue", "Account1LongestTurnValue", "Account1CalendarTitle", "Account1CalendarPreviousButton", "Account1CalendarNextButton", "Account1WeeklyUsageValue", "Account1WeeklyUsageGrid", "Account1WeekdayHeader", "Account1UsageGrid", "Account1UsageEmpty", "Account1Status",
                     "Account2Identity", "Account2LoginButton", "Account2CodexLoginButton", "Account2LogoutButton",
                     "Account2Card", "Account2TitleText", "Account2BadgeText", "Account2PrimaryName", "Account2PrimaryValue", "Account2PrimaryBar", "Account2PrimaryTimeBar", "Account2PrimaryReset", "Account2PrimaryRemaining",
                     "Account2SecondaryName", "Account2SecondaryValue", "Account2SecondaryBar", "Account2SecondaryTimeBar", "Account2SecondaryReset", "Account2SecondaryRemaining",
                     "Account2ResetCreditsValue", "Account2ResetCreditsDetail", "Account2SubscriptionValue", "CompactAccount2SubscriptionValue", "Account2LifetimeValue", "Account2PeakValue",
-                    "Account2ScopedLimit", "Account2ScopedLimitName", "Account2ScopedLimitValue", "Account2ScopedLimitTime", "Account2ScopedLimitBar", "CompactAccount2ScopedLimit", "CompactAccount2ScopedLimitName", "CompactAccount2ScopedLimitValue", "CompactAccount2ScopedLimitTime", "CompactAccount2ScopedLimitBar",
+                    "Account2ScopedLimit", "Account2ScopedLimitValue", "CompactAccount2SecondaryGauge", "CompactAccount2ScopedLimit", "CompactAccount2ScopedLimitValue",
                     "Account2StreakValue", "Account2LongestTurnValue", "Account2CalendarTitle", "Account2CalendarPreviousButton", "Account2CalendarNextButton", "Account2WeeklyUsageValue", "Account2WeeklyUsageGrid", "Account2WeekdayHeader", "Account2UsageGrid", "Account2UsageEmpty", "Account2Status",
                     "PerformanceItemsPanel", "PerformanceCountText", "SystemStatus",
                     "CompactAccountSummaryText", "CompactAccountPageButton", "CompactAccount1Card", "CompactAccount1TitleText", "CompactAccount1BadgeText", "CompactAccount1Identity", "CompactAccount1CodexLoginButton", "CompactAccount1PrimaryValue",
