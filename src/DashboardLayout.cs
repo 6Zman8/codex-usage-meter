@@ -85,18 +85,16 @@ namespace CodexUsageMeter
     }
 
     // Keep finite fitting constraints even though ScrollViewer measures its content
-    // with infinite height. Reserve the scrollbar gutter in both states.
+    // with infinite height. Decide at the full width; only a shown scrollbar takes width.
     internal sealed class CardPanelScrollViewer : ScrollViewer
     {
         protected override Size MeasureOverride(Size constraint)
         {
             CardLayoutPanel panel = (CardLayoutPanel)Content;
-            bool image = panel.Tiles.Count > 0 && panel.Tiles.All(tile => tile.FitNaturalContent);
-            double gutter = image ? 0 : SystemParameters.VerticalScrollBarWidth;
             panel.ViewportHeight = constraint.Height;
-            panel.Measure(new Size(Math.Max(1, constraint.Width - gutter), constraint.Height));
+            panel.LayoutWidth = constraint.Width;
+            panel.Measure(new Size(Math.Max(1, constraint.Width), constraint.Height));
             VerticalScrollBarVisibility = panel.EmergencyScroll ? ScrollBarVisibility.Visible : ScrollBarVisibility.Disabled;
-            Padding = new Thickness(0, 0, panel.EmergencyScroll ? 0 : gutter, 0);
             return base.MeasureOverride(constraint);
         }
     }
@@ -108,6 +106,9 @@ namespace CodexUsageMeter
         internal int Columns = 1;
         internal double MinimumCardWidth = 360;
         internal double ViewportHeight = Double.PositiveInfinity;
+        // Width without a scrollbar. A shown scrollbar narrows the measure; the cards keep
+        // this layout and are scaled to the narrower width instead of reflowing their contents.
+        internal double LayoutWidth = Double.NaN;
         internal bool EmergencyScroll;
         private const double Gap = 10;
 
@@ -150,6 +151,8 @@ namespace CodexUsageMeter
         protected override Size MeasureOverride(Size available)
         {
             double width = Double.IsInfinity(available.Width) ? MinimumCardWidth : Math.Max(1, available.Width);
+            double shrink = LayoutWidth > width && !Double.IsInfinity(LayoutWidth) ? width / LayoutWidth : 1;
+            width /= shrink;
             List<LayoutTile> visible = Tiles.Where(tile => tile.Settings != null && tile.Settings.Visible && tile.Card.Visibility == Visibility.Visible).ToList();
             int columns = Math.Max(1, Columns);
             columns = Math.Max(1, Math.Min(columns, visible.Sum(tile => Math.Min(columns, tile.Settings.Span))));
@@ -201,7 +204,12 @@ namespace CodexUsageMeter
             });
             double ordinaryFit = naturalHeight == 0 ? 1 : Math.Min(1,
                 Math.Max(1, availableHeight - gap * Math.Max(0, rows.Count - 1)) / naturalHeight);
+            bool scrolled = EmergencyScroll;
             EmergencyScroll = visible.Any(tile => !tile.FitNaturalContent && tile.Bounds.Height * ordinaryFit < minimums[tile]);
+            // The viewer owns the scrollbar decision, and a re-measure of this panel alone
+            // reports a viewport-clipped desired size that never reaches it.
+            UIElement viewer = Parent as UIElement;
+            if (EmergencyScroll != scrolled && viewer != null) viewer.InvalidateMeasure();
             if (EmergencyScroll)
             {
                 foreach (LayoutTile tile in visible)
@@ -241,12 +249,13 @@ namespace CodexUsageMeter
                     tile.Surface.Height = tile.ShowingHistory ? Math.Max(170, innerHeight) : tile.FitNaturalContent && !custom ? Math.Max(innerHeight, tile.Content.Height + headerHeight) : innerHeight;
                     tile.Surface.ClipToBounds = custom;
                     tile.Host.Visibility = Visibility.Visible;
+                    tile.Bounds.Scale(shrink, shrink);
                     tile.Host.Measure(tile.Bounds.Size);
                 }
                 top += height + gap;
             }
             foreach (LayoutTile tile in Tiles.Except(visible)) { tile.Host.Visibility = Visibility.Collapsed; tile.Host.Measure(new Size(0, 0)); }
-            return new Size(width, Math.Max(0, top - (rows.Count > 0 ? gap : 0)));
+            return new Size(width * shrink, Math.Max(0, top - (rows.Count > 0 ? gap : 0)) * shrink);
         }
         protected override Size ArrangeOverride(Size finalSize)
         {

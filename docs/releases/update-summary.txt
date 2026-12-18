@@ -1,1 +1,1 @@
-Show the Claude Fable remaining percent as a small label directly under the weekly ring.
+Widget-mode cards now span the full width of the power buttons; a scrollbar only takes space while shown.

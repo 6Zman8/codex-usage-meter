@@ -34,6 +34,7 @@ namespace CodexUsageMeter
             LayoutSettings itemLayout = LayoutSettings.Parse("{\"Version\":1,\"Widget\":{\"Columns\":1,\"Cards\":[{\"Id\":\"account1\",\"Visible\":true,\"Span\":1,\"Size\":1,\"ItemLayouts\":[{\"Id\":\"weekly\",\"X\":0.2,\"Y\":0.3,\"Width\":0.4,\"Height\":0.5}]}]}}");
             VerifyVerticalShrink(report);
             VerifySavedLowHeader(report);
+            VerifyCardEdges(report);
             VerifyPowerButtons(report, previewDirectory);
             Require(itemLayout.Copy().ToJson().Contains("\"X\":0.2"), "individual item positions and sizes did not survive save/reload");
             VerifyEditorZoom(report, previewDirectory);
@@ -991,6 +992,57 @@ namespace CodexUsageMeter
                 }
             }
             report("PASS compact 460px/200% saved header Y=.8 Height=.02, 820-to-380 and boundary sweep, intrinsic button bounds and scrolled center hits, unchanged JSON");
+        }
+
+        // Cards span the widget power strip; a scrollbar takes width only while it is shown.
+        private static void VerifyCardEdges(Action<string> report)
+        {
+            using (Fixture fixture = new Fixture())
+            {
+                Func<FrameworkElement, Rect> bounds = element => element.TransformToAncestor(fixture.Root).TransformBounds(new Rect(element.RenderSize));
+                Func<double, double, bool> near = (actual, expected) => Math.Abs(actual - expected) < .5;
+                FrameworkElement compactOff = (FrameworkElement)fixture.Window.FindName("CompactScreenOffButton"), compactSleep = (FrameworkElement)fixture.Window.FindName("CompactSleepButton");
+                FrameworkElement off = (FrameworkElement)fixture.Window.FindName("ScreenOffButton");
+                foreach (double font in new[] { 1.0, 1.5, 2.0 })
+                {
+                    fixture.FontScale(font);
+                    foreach (int[] size in new[] { new[] { 460, 780 }, new[] { 320, 480 }, new[] { 460, 320 }, new[] { 320, 320 }, new[] { 460, 780 } })
+                    {
+                        fixture.Layout(LayoutSettings.Defaults(), true); fixture.Render(size[0], size[1]);
+                        CardPanelScrollViewer outer = Descendants<CardPanelScrollViewer>(fixture.Root).Single(viewer => viewer.IsVisible);
+                        Rect strip = Rect.Union(bounds(compactOff), bounds(compactSleep));
+                        Rect[] cards = Descendants<CardLayoutPanel>(fixture.Root).Single(panel => panel.IsVisible).Tiles
+                            .Where(tile => tile.Card.IsVisible).Select(tile => bounds(tile.Card)).ToArray();
+                        bool scrolling = outer.ComputedVerticalScrollBarVisibility == Visibility.Visible;
+                        double scrollbar = outer.ActualWidth - outer.ViewportWidth;
+                        string where = size[0] + "x" + size[1] + " font=" + font + " strip=" + strip + " scrollbar=" + scrollbar + " cards=" + String.Join(" ", cards.Select(card => card.Left.ToString("0.##") + "-" + card.Right.ToString("0.##")));
+                        Require(near(strip.Left, size[0] - strip.Right), "widget power strip margins are unequal: " + where);
+                        if (size[1] != 320 || size[0] == 460)
+                            Require(scrolling == (size[1] == 320), "widget outer scrollbar state is wrong: " + where);
+                        Require(cards.Length == 3 && cards.All(card => near(card.Left, strip.Left) &&
+                            near(card.Right, strip.Right - (scrolling ? scrollbar : 0))), "widget cards do not span the power strip width: " + where);
+                        if (scrolling)
+                        {
+                            Require(scrollbar > 1 && outer.ScrollableHeight > 0, "widget overflow is not scrollable: " + where);
+                            outer.ScrollToEnd(); fixture.Root.UpdateLayout();
+                            double bottom = Descendants<CardLayoutPanel>(fixture.Root).Single(panel => panel.IsVisible).Tiles
+                                .Where(tile => tile.Card.IsVisible).Max(tile => bounds(tile.Card).Bottom);
+                            Require(outer.VerticalOffset > 0 && bottom <= bounds(outer).Bottom + .5, "scrolling did not reach the last widget card: " + where);
+                            outer.ScrollToHome();
+                        }
+                        else Require(near(scrollbar, 0), "a hidden scrollbar still takes card width: " + where);
+                    }
+                    foreach (int[] size in new[] { new[] { 1280, 820 }, new[] { 900, 620 } })
+                    {
+                        fixture.Layout(LayoutSettings.Defaults(), false); fixture.Render(size[0], size[1]);
+                        Rect[] cards = Descendants<CardLayoutPanel>(fixture.Root).Single(panel => panel.IsVisible).Tiles
+                            .Where(tile => tile.Card.IsVisible).Select(tile => bounds(tile.Card)).ToArray();
+                        double left = cards.Min(card => card.Left), gap = bounds(off).Left - cards.Max(card => card.Right);
+                        Require(near(gap, left), "full-mode cards leave a gutter before the power column: " + size[0] + "x" + size[1] + " font=" + font + " left=" + left + " gap=" + gap);
+                    }
+                }
+            }
+            report("PASS card edges: widget cards span the power strip with equal margins at 320/460 widths and 100-200% fonts, overflow scrolls with the scrollbar taking width only while shown, full-mode cards keep the outer margin before the power column");
         }
 
         // JavaScriptSerializer follows reflection property order, which .NET does not guarantee between runs.
