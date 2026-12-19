@@ -138,6 +138,27 @@ namespace CodexUsageMeter
         {
             return new LayoutSettings { Expanded = DefaultMode(false), Widget = DefaultMode(true) };
         }
+        // A meter without a saved layout starts here. Accounts 3-4 and the full dashboard keep the automatic arrangement.
+        public static LayoutSettings Initial()
+        {
+            LayoutSettings settings = Defaults();
+            Arrange(settings.Widget.Card("account1"), Item("header", 0, 0, 1, .2196), Item("weekly", 0, .3292, .3256, .5714), Item("short", .3223, .3108, .3041, .608),
+                Item("countdown", .6264, .346, .3736, .5377), Item("subscription", .0796, .9005, .4919, .0995), Item("credits", .6867, .9005, .253, .0995));
+            Arrange(settings.Widget.Card("account2"), Item("header", 0, 0, 1, .1852), Item("weekly", 0, .2415, .3097, .5434), Item("short", .3097, .2415, .3097, .5434),
+                Item("countdown", .6132, .2557, .3868, .4886), Item("subscription", .0514, .8544, .5165, .1044), Item("credits", .6633, .8544, .2866, .1127));
+            Arrange(settings.Widget.Card("pc"), Item("header", 0, 0, 1, .1517), Item("cpu", .1092, .1498, .1675, .7089), Item("gpu", .3398, .1498, .1675, .7089),
+                Item("ram", .5704, .1498, .1675, .7089), Item("disk", .801, .1498, .1675, .7089), Item("network", .0893, .9242, .836, .0758));
+            return settings;
+        }
+        private static void Arrange(LayoutCardSettings card, params LayoutItemSettings[] items)
+        {
+            card.Size = 0;
+            card.ItemLayouts = items.Where(item => item.Normalize()).ToList();
+        }
+        private static LayoutItemSettings Item(string id, double x, double y, double width, double height)
+        {
+            return new LayoutItemSettings { Id = id, X = x, Y = y, Width = width, Height = height };
+        }
         public static LayoutModeSettings DefaultMode(bool compact)
         {
             LayoutModeSettings mode = new LayoutModeSettings { Columns = compact ? 1 : 3, PcBarLayout = compact };
@@ -156,7 +177,7 @@ namespace CodexUsageMeter
                 try { parsed = new JavaScriptSerializer().Deserialize<LayoutSettings>(json); }
                 catch (Exception) { }
             }
-            if (parsed == null || parsed.Version != 1) return Defaults();
+            if (parsed == null || parsed.Version != 1) return Initial();
             parsed.Expanded = Normalize(parsed.Expanded, false);
             parsed.Widget = Normalize(parsed.Widget, true);
             parsed.Subscriptions = SubscriptionEntry.Normalize(parsed.Subscriptions);

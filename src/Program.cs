@@ -25,8 +25,8 @@ using Forms = System.Windows.Forms;
 
 [assembly: AssemblyTitle("Codex Usage Meter")]
 [assembly: AssemblyProduct("Codex Usage Meter")]
-[assembly: AssemblyVersion("1.11.12.0")]
-[assembly: AssemblyFileVersion("1.11.12.0")]
+[assembly: AssemblyVersion("1.11.13.0")]
+[assembly: AssemblyFileVersion("1.11.13.0")]
 
 namespace CodexUsageMeter
 {
@@ -624,8 +624,9 @@ namespace CodexUsageMeter
         private bool _disposed;
         private bool _compactMode;
         private bool _displayModeInitialized;
-        private double _compactWidth = 460.0;
-        private double _compactHeight = 780.0;
+        internal const double DefaultCompactWidth = 476.0, DefaultCompactHeight = 1032.0;
+        private double _compactWidth = DefaultCompactWidth;
+        private double _compactHeight = DefaultCompactHeight;
         private double _expandedWidth;
         private double _expandedHeight;
         private Rect? _compactBounds, _expandedBounds;
@@ -4585,6 +4586,7 @@ namespace CodexUsageMeter
         private const string TopmostValue = "Topmost";
         private const string FontScaleValue = "FontScalePercent";
         private const string AccountCountValue = "AccountCount";
+        internal const int DefaultAccountCount = 4;
 
         internal static string LoadAccountProvider(int number)
         {
@@ -4740,9 +4742,9 @@ namespace CodexUsageMeter
         {
             using (RegistryKey key = Registry.CurrentUser.OpenSubKey(SettingsKey, false))
             {
-                if (key == null) return 2;
+                if (key == null) return DefaultAccountCount;
                 int count;
-                if (!Int32.TryParse(Convert.ToString(key.GetValue(AccountCountValue)), out count)) return 2;
+                if (!Int32.TryParse(Convert.ToString(key.GetValue(AccountCountValue)), out count)) return DefaultAccountCount;
                 return Math.Max(1, Math.Min(4, count));
             }
         }

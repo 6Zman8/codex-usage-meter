@@ -1,1 +1,1 @@
-Update checks no longer call the GitHub API, so they stop failing with "GitHub response 403" on shared connections such as phone tethering.
+A meter without saved settings now starts with the tall widget layout: short account 1-2 and PC cards, four account slots and a 476x1032 window. Saved layouts are unchanged.

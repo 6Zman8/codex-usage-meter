@@ -51,6 +51,7 @@ namespace CodexUsageMeter
             VerifyEditorAffordances(report, previewDirectory);
             VerifySnapping(report, previewDirectory);
             VerifyUpgradeLayout(report);
+            VerifyInitialLayout(report, previewDirectory);
             VerifyDiskDriveLabels(report);
             VerifyPcBarLayout(report, evidenceDirectory);
             CheckAccountAlignmentAndFit(report, previewDirectory);
@@ -1671,6 +1672,88 @@ namespace CodexUsageMeter
             report("PASS upgrade preservation: LayoutV1 off-grid positions, sizes, order, sections and hidden items survive render, editor open/save, widget render and reload unchanged");
         }
 
+        [DllImport("advapi32.dll")] private static extern int RegOverridePredefKey(IntPtr key, IntPtr replacement);
+
+        private static void VerifyInitialLayout(Action<string> report, string previewDirectory)
+        {
+            // The real start-up loaders read an empty HKCU, so the PC's own saved settings are neither read nor changed.
+            IntPtr currentUser = new IntPtr(unchecked((int)0x80000001));
+            string emptyPath = "Software\\CodexUsageMeter-InitialLayoutTests-" + Guid.NewGuid().ToString("N");
+            LayoutSettings layout; int count; int[] order; double font; bool topmost; Rect? saved; string[] providers;
+            try
+            {
+                using (Microsoft.Win32.RegistryKey empty = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(emptyPath))
+                {
+                    Require(RegOverridePredefKey(currentUser, empty.Handle.DangerousGetHandle()) == 0, "HKCU could not be mapped to an empty key");
+                    try
+                    {
+                        using (Microsoft.Win32.RegistryKey software = Microsoft.Win32.Registry.CurrentUser.OpenSubKey("Software"))
+                            Require(software == null, "the empty settings location still sees this PC's registry");
+                        layout = LayoutSettingsStore.Load(); count = UserSettings.LoadAccountCount(); order = AccountOrder.Parse(UserSettings.LoadAccountOrder());
+                        font = UserSettings.LoadFontScale(); topmost = UserSettings.LoadTopmost(); saved = UserSettings.LoadWindowBounds(true);
+                        providers = Enumerable.Range(1, 4).Select(UserSettings.LoadAccountProvider).ToArray();
+                    }
+                    finally { RegOverridePredefKey(currentUser, IntPtr.Zero); }
+                }
+            }
+            finally { Microsoft.Win32.Registry.CurrentUser.DeleteSubKeyTree(emptyPath, false); }
+            Require(CanonicalJson(layout.ToJson()) == CanonicalJson(LayoutSettings.Initial().ToJson()) && count == 4 && order.SequenceEqual(new[] { 1, 2, 3, 4 }) &&
+                font == 1.5 && !topmost && !saved.HasValue && providers.All(id => id == "codex"),
+                "a meter without saved settings does not start from the initial layout, 4 account slots, 150% text, topmost off and Codex slots");
+            LayoutModeSettings widget = layout.Widget;
+            Require(widget.Columns == 1 && widget.PcBarLayout && widget.Cards.All(card => card.Visible && card.Span == 1 && card.HiddenItems.Count == 0) &&
+                widget.Cards.Select(card => card.Id + ":" + card.Size + ":" + card.ItemLayouts.Count).SequenceEqual(new[] { "account1:0:6", "account2:0:6", "account3:1:0", "account4:1:0", "pc:0:6" }) &&
+                CanonicalJson(new LayoutSettings { Expanded = layout.Expanded }.ToJson()) == CanonicalJson(new LayoutSettings { Expanded = LayoutSettings.Defaults().Expanded }.ToJson()),
+                "the initial layout lost its widget order, short cards, item positions or the automatic full dashboard");
+            Require(CanonicalJson(LayoutSettings.Parse(layout.ToJson()).ToJson()) == CanonicalJson(layout.ToJson()), "the initial layout changed after save and reload");
+            string automatic = LayoutSettings.Defaults().ToJson();
+            Require(CanonicalJson(LayoutSettings.Parse(automatic).ToJson()) == CanonicalJson(automatic), "a saved automatic layout was replaced by the initial layout");
+            using (Fixture fixture = new Fixture())
+            {
+                // Like the reference screenshot, the first card shows both quotas and the Fable line.
+                AccountSnapshot first = fixture.Accounts[0].LastSnapshot, second = fixture.Accounts[1].LastSnapshot;
+                first.Primary = new RateWindow { Name = "5시간 한도", RemainingPercent = 89, UsedPercent = 11, DurationMinutes = 300, ResetsAt = DateTime.Now.AddMinutes(15) };
+                first.ScopedLimits = second.ScopedLimits; second.ScopedLimits = null;
+                foreach (AccountState state in fixture.Accounts) state.Position = AccountOrder.Position(order, state.Number);
+                fixture.Set("_accountCount", count); fixture.FontScale(font); fixture.Layout(layout, true);
+                int width = (int)DashboardController.DefaultCompactWidth, height = (int)DashboardController.DefaultCompactHeight;
+                fixture.Render(width, height);
+                List<LayoutTile> shown = Descendants<CardLayoutPanel>(fixture.Root).Single(item => item.IsVisible).Tiles.Where(tile => tile.Card.IsVisible).ToList();
+                Button page = (Button)fixture.Window.FindName("CompactAccountPageButton");
+                TextBlock summary = (TextBlock)fixture.Window.FindName("CompactAccountSummaryText");
+                Require(shown.Select(tile => tile.Settings.Id).SequenceEqual(new[] { "account1", "account2", "pc" }) && fixture.First.State.Number == 1 && fixture.Second.State.Number == 2 &&
+                    Convert.ToString(page.Content) == "1, 2 · 1/2" && page.IsEnabled && summary.Text == "계정 4개 표시 · PC 상태",
+                    "the initial widget does not show accounts 1-2 and the PC with the 1/2 page button: " + page.Content + " / " + summary.Text);
+                Require(!Descendants<ScrollViewer>(fixture.Root).Any(item => item.IsVisible && item.Content is CardLayoutPanel && item.ScrollableHeight > .1), "the initial widget scrolls at its default size");
+                List<string> cards = new List<string>();
+                foreach (LayoutTile tile in shown)
+                {
+                    Rect card = tile.Card.TransformToAncestor(fixture.Root).TransformBounds(new Rect(tile.Card.RenderSize));
+                    foreach (TextBlock text in Descendants<TextBlock>(tile.Card).Where(item => item.IsVisible && item.ActualWidth > 0 && item.ActualHeight > 0))
+                    {
+                        Rect textBounds = text.TransformToAncestor(fixture.Root).TransformBounds(new Rect(text.RenderSize));
+                        Require(textBounds.Top >= card.Top - 1 && textBounds.Bottom <= card.Bottom + 1, "initial layout text leaves its card: " + tile.Settings.Id + " " + text.Name);
+                    }
+                    if (tile.Settings.Id != "pc")
+                    {
+                        Func<string, double> center = id => {
+                            FrameworkElement element = tile.ContentItems().Single(item => item.Id == id).Element;
+                            Rect bounds = element.TransformToAncestor(tile.Card).TransformBounds(new Rect(element.RenderSize));
+                            return bounds.Left + bounds.Width / 2;
+                        };
+                        Require(center("weekly") < center("short") && center("short") < center("countdown"), "initial account items are not weekly, 5-hour, countdown from left: " + tile.Settings.Id);
+                    }
+                    cards.Add(tile.Settings.Id + " " + Math.Round(card.Top) + "-" + Math.Round(card.Bottom));
+                }
+                if (previewDirectory != null) fixture.Capture(Path.Combine(previewDirectory, "initial-widget.png"));
+                fixture.Page(1); fixture.Render(width, height);
+                Require(fixture.First.State.Number == 3 && fixture.Second.State.Number == 4 && Convert.ToString(page.Content) == "3, 4 · 2/2", "the initial widget's second page does not show accounts 3-4");
+                if (previewDirectory != null) fixture.Capture(Path.Combine(previewDirectory, "initial-widget-page2.png"));
+                report("PASS initial layout: an empty settings location starts the " + width + "x" + height + " widget with short account 1-2 and PC cards at preset item positions (" +
+                    String.Join(", ", cards) + "), 4 account slots paged 1, 2 · 1/2 and 150% text; saved automatic layouts stay automatic");
+            }
+        }
+
         private static void VerifyItemVisibility(Action<string> report)
         {
             using (Fixture fixture = new Fixture())
@@ -1805,8 +1888,10 @@ namespace CodexUsageMeter
                     editor.ResizeCard("account1", 2, 1);
                     requireButton("기본 배치", false, "context change"); Require(span() == 2, "changing the card must disarm the confirmation");
                     reset.RaiseEvent(new RoutedEventArgs(Button.ClickEvent)); reset.RaiseEvent(new RoutedEventArgs(Button.ClickEvent)); root.UpdateLayout();
-                    requireButton("기본 배치", false, "after the second click"); Require(span() == 1, "the second click did not restore the default layout");
-                    requireBadge("[자동 맞춤]", "#203B33", "#8DE0C4", "default layout is automatic");
+                    requireButton("기본 배치", false, "after the second click");
+                    Require(span() == 1 && CanonicalJson(new LayoutSettings { Widget = editor.Draft.Widget }.ToJson()) == CanonicalJson(new LayoutSettings { Widget = LayoutSettings.Initial().Widget }.ToJson()),
+                        "the second click did not restore the default layout");
+                    requireBadge("[직접 배치 중]", "#342B18", "#FCD34D", "the default layout places the first account's items");
                     if (previewDirectory != null) Capture(root, 1220, 860, Path.Combine(previewDirectory, "editor-affordances.png"));
                 }, null);
                 editor.Close();

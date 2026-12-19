@@ -328,7 +328,7 @@ namespace CodexUsageMeter
                 return;
             }
             DisarmReset();
-            if (_compact) _draft.Widget = LayoutSettings.DefaultMode(true); else _draft.Expanded = LayoutSettings.DefaultMode(false);
+            if (_compact) _draft.Widget = LayoutSettings.Initial().Widget; else _draft.Expanded = LayoutSettings.Initial().Expanded;
             RefreshInspector(); Preview();
         }
         private void DisarmReset()
