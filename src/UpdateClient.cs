@@ -1,5 +1,4 @@
 using System;
-using System.Collections;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -7,6 +6,7 @@ using System.Net;
 using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 
@@ -37,6 +37,11 @@ namespace CodexUsageMeter
         public const string RepositoryOwner = "6Zman8";
         public const string RepositoryName = "codex-usage-meter";
         public const string ReleaseAssetName = "CodexUsageMeter.exe";
+        // Every release carries this list of its assets' sizes and SHA-256 hashes, written by release.yml.
+        internal const string ManifestAssetName = "CodexUsageMeter.json";
+        // Release files on github.com rather than the REST API: unauthenticated API calls are limited to 60 an hour
+        // per IP address, which a shared address such as phone tethering uses up ("GitHub 응답 403").
+        private const string ReleasesUrl = "https://github.com/" + RepositoryOwner + "/" + RepositoryName + "/releases/";
         private const string UpdaterResourceName = "CodexUsageMeter.Updater.exe";
 
         public static string CurrentVersionText
@@ -56,92 +61,82 @@ namespace CodexUsageMeter
 
         private static UpdateCheckResult CheckLatest(Version assumedCurrentVersion)
         {
+            UpdateReleaseInfo release = ReadRelease(null, ReleaseAssetName);
+            Version current = assumedCurrentVersion ?? GetCurrentVersion();
+            return new UpdateCheckResult {
+                CurrentVersionText = FormatVersion(current),
+                LatestVersionText = release.VersionText,
+                UpdateAvailable = release.Version > current,
+                Release = release
+            };
+        }
+
+        // The latest release when tag is null, otherwise that tag's release; assetName is the file to download.
+        internal static UpdateReleaseInfo ReadRelease(string tag, string assetName)
+        {
             EnableTls12();
-            string endpoint = "https://api.github.com/repos/" + RepositoryOwner + "/" + RepositoryName + "/releases/latest";
             string json;
             try
             {
                 using (WebClient client = CreateWebClient())
                 {
-                    json = client.DownloadString(endpoint);
+                    json = client.DownloadString(ReleasesUrl + (tag == null ? "latest/download/" : "download/" + tag + "/") + ManifestAssetName);
                 }
             }
             catch (WebException ex)
             {
                 HttpWebResponse response = ex.Response as HttpWebResponse;
-                if (response != null && response.StatusCode == HttpStatusCode.NotFound)
+                if (tag == null && response != null && response.StatusCode == HttpStatusCode.NotFound)
                 {
                     throw new InvalidOperationException("아직 공개된 정식 버전이 없습니다.");
                 }
-                throw new InvalidOperationException("GitHub에서 최신 버전을 확인하지 못했습니다. " + FriendlyWebError(ex));
+                throw new InvalidOperationException((tag == null ? "GitHub에서 최신 버전을" : "GitHub에서 " + tag + " 릴리스를") +
+                    " 확인하지 못했습니다. " + FriendlyWebError(ex));
             }
-
-            JavaScriptSerializer serializer = new JavaScriptSerializer();
-            Dictionary<string, object> root = serializer.DeserializeObject(json) as Dictionary<string, object>;
-            if (root == null)
-            {
-                throw new InvalidOperationException("GitHub의 릴리스 응답 형식을 읽지 못했습니다.");
-            }
-
-            string tag = StringValue(root, "tag_name");
-            Version latest = ParseVersion(tag);
-            Version current = assumedCurrentVersion ?? GetCurrentVersion();
-            UpdateReleaseInfo release = ParseRelease(root, latest, tag);
-            return new UpdateCheckResult {
-                CurrentVersionText = FormatVersion(current),
-                LatestVersionText = FormatVersion(latest),
-                UpdateAvailable = latest > current,
-                Release = release
-            };
+            return ParseManifest(json, assetName);
         }
 
-        private static UpdateReleaseInfo ParseRelease(Dictionary<string, object> root, Version version, string tag)
+        internal static UpdateReleaseInfo ParseManifest(string json, string assetName)
         {
-            object rawAssets;
-            if (!root.TryGetValue("assets", out rawAssets))
+            Dictionary<string, object> root = null;
+            try { root = new JavaScriptSerializer().DeserializeObject(json) as Dictionary<string, object>; }
+            catch (ArgumentException) { }
+            if (root == null)
             {
-                throw new InvalidOperationException("최신 릴리스에 실행 파일이 없습니다.");
+                throw new InvalidOperationException("GitHub의 릴리스 정보 형식을 읽지 못했습니다.");
             }
 
-            Dictionary<string, object> selected = null;
-            IEnumerable assets = rawAssets as IEnumerable;
-            if (assets != null)
+            string tag = StringValue(root, "tag");
+            if (!Regex.IsMatch(tag, "^v[0-9]+\\.[0-9]+\\.[0-9]+$"))
             {
-                foreach (object rawAsset in assets)
-                {
-                    Dictionary<string, object> asset = rawAsset as Dictionary<string, object>;
-                    if (asset != null && String.Equals(StringValue(asset, "name"), ReleaseAssetName, StringComparison.OrdinalIgnoreCase))
-                    {
-                        selected = asset;
-                        break;
-                    }
-                }
+                throw new InvalidOperationException("릴리스 버전을 해석하지 못했습니다: " + tag);
             }
-            if (selected == null)
+            Version version = ParseVersion(tag);
+            Dictionary<string, object> asset = ObjectValue(ObjectValue(root, "assets"), assetName);
+            if (asset == null)
             {
-                throw new InvalidOperationException("최신 릴리스에서 " + ReleaseAssetName + " 파일을 찾지 못했습니다.");
+                throw new InvalidOperationException("GitHub 릴리스에서 " + assetName + " 파일을 찾지 못했습니다.");
             }
-
-            string digest = StringValue(selected, "digest");
-            if (String.IsNullOrWhiteSpace(digest) || !digest.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase))
+            string sha256 = StringValue(asset, "sha256").Trim().ToLowerInvariant();
+            if (!Regex.IsMatch(sha256, "^[0-9a-f]{64}$"))
             {
-                throw new InvalidOperationException("최신 릴리스에 SHA-256 검증 정보가 없습니다.");
+                throw new InvalidOperationException("GitHub 릴리스에 SHA-256 검증 정보가 없습니다.");
             }
-            string downloadUrl = StringValue(selected, "browser_download_url");
-            if (String.IsNullOrWhiteSpace(downloadUrl))
+            long size = LongValue(asset, "size");
+            if (size <= 0)
             {
-                throw new InvalidOperationException("최신 릴리스의 다운로드 주소가 비어 있습니다.");
+                throw new InvalidOperationException("GitHub 릴리스에 " + assetName + " 크기 정보가 없습니다.");
             }
 
             return new UpdateReleaseInfo {
                 Version = version,
                 VersionText = FormatVersion(version),
                 TagName = tag,
-                DownloadUrl = downloadUrl,
-                Sha256 = digest.Substring("sha256:".Length).Trim().ToLowerInvariant(),
-                Size = LongValue(selected, "size"),
-                Notes = StringValue(root, "body"),
-                ReleaseUrl = StringValue(root, "html_url")
+                DownloadUrl = ReleasesUrl + "download/" + tag + "/" + assetName,
+                Sha256 = sha256,
+                Size = size,
+                Notes = StringValue(root, "notes"),
+                ReleaseUrl = ReleasesUrl + "tag/" + tag
             };
         }
 
@@ -290,8 +285,6 @@ namespace CodexUsageMeter
             WebClient client = new WebClient();
             client.Encoding = Encoding.UTF8;
             client.Headers[HttpRequestHeader.UserAgent] = "CodexUsageMeter/" + CurrentVersionText;
-            client.Headers[HttpRequestHeader.Accept] = "application/vnd.github+json";
-            client.Headers["X-GitHub-Api-Version"] = "2026-03-10";
             return client;
         }
 
@@ -342,6 +335,12 @@ namespace CodexUsageMeter
             object value;
             if (source == null || !source.TryGetValue(key, out value) || value == null) return 0L;
             try { return Convert.ToInt64(value); } catch { return 0L; }
+        }
+
+        private static Dictionary<string, object> ObjectValue(Dictionary<string, object> source, string key)
+        {
+            object value;
+            return source != null && source.TryGetValue(key, out value) ? value as Dictionary<string, object> : null;
         }
 
         private static string FriendlyWebError(WebException error)

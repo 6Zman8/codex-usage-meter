@@ -38,6 +38,32 @@ namespace CodexUsageMeter
             report("PASS resize grip sits in the window corner without overlapping the footer page buttons, and hides while maximized");
             CheckUtf8Response();
             report("PASS Korean release notes decode correctly from a UTF-8 HTTP response without charset");
+            CheckReleaseManifest();
+            report("PASS release manifest: assets resolve to fixed github.com download URLs with size and SHA-256; malformed manifests are rejected");
+        }
+
+        private static void CheckReleaseManifest()
+        {
+            string hash = new string('a', 64);
+            string json = "{\"tag\":\"v1.2.3\",\"notes\":\"Fix update checks\",\"assets\":{\"CodexUsageMeter.exe\":{\"size\":2594304,\"sha256\":\"" +
+                hash.ToUpperInvariant() + "\"},\"CodexUsageMeter.WindowsWidget.zip\":{\"size\":42,\"sha256\":\"" + new string('b', 64) + "\"}}}";
+            UpdateReleaseInfo release = UpdateClient.ParseManifest(json, UpdateClient.ReleaseAssetName);
+            Require(release.VersionText == "1.2.3" && release.TagName == "v1.2.3" && release.Size == 2594304 && release.Sha256 == hash &&
+                release.Notes == "Fix update checks" &&
+                release.DownloadUrl == "https://github.com/6Zman8/codex-usage-meter/releases/download/v1.2.3/CodexUsageMeter.exe",
+                "Release manifest was not read correctly: " + release.DownloadUrl);
+            UpdateReleaseInfo widget = UpdateClient.ParseManifest(json, WindowsWidgetInstaller.AssetName);
+            Require(widget.Size == 42 && widget.Sha256 == new string('b', 64) &&
+                widget.DownloadUrl == "https://github.com/6Zman8/codex-usage-meter/releases/download/v1.2.3/CodexUsageMeter.WindowsWidget.zip",
+                "Widget asset was not read from the release manifest.");
+            foreach (string broken in new[] { json.Replace(hash.ToUpperInvariant(), "abc"), json.Replace("2594304", "0"),
+                json.Replace("\"v1.2.3\"", "\"v1.2.3/../x\""), json.Replace("\"CodexUsageMeter.exe\"", "\"Other.exe\""), "not json", "[]" })
+            {
+                bool rejected = false;
+                try { UpdateClient.ParseManifest(broken, UpdateClient.ReleaseAssetName); }
+                catch (InvalidOperationException) { rejected = true; }
+                Require(rejected, "A malformed release manifest was accepted: " + broken);
+            }
         }
 
         private static void CheckLayout(int width, int height, double scale, string notes, string previews)

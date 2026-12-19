@@ -153,4 +153,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create $env:GITHUB_REF_NAME '.\bin\CodexUsageMeter.exe#CodexUsageMeter.exe' '.\bin\windows-widget\CodexUsageMeter.WindowsWidget.zip#CodexUsageMeter.WindowsWidget.zip' '.\android\app\build\release-assets\CodexMeterRemote.apk#CodexMeterRemote.apk' '.\android\app\build\release-assets\CodexMeterRemote.json#CodexMeterRemote.json' --verify-tag --notes-file '.\docs\releases\update-summary.txt' --title "Codex Usage Meter $env:GITHUB_REF_NAME"
+          # The meter's update check and widget install read this file instead of the GitHub API (src/UpdateClient.cs).
+          $assets = [ordered]@{}
+          foreach ($file in Get-Item -LiteralPath '.\bin\CodexUsageMeter.exe', '.\bin\windows-widget\CodexUsageMeter.WindowsWidget.zip') {
+            $assets[$file.Name] = [ordered]@{ size = $file.Length; sha256 = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant() }
+          }
+          $notes = (Get-Content -LiteralPath '.\docs\releases\update-summary.txt' -Raw).Trim()
+          [ordered]@{ tag = $env:GITHUB_REF_NAME; notes = $notes; assets = $assets } | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath '.\bin\CodexUsageMeter.json' -Encoding utf8NoBOM
+          Get-Content -LiteralPath '.\bin\CodexUsageMeter.json'
+          gh release create $env:GITHUB_REF_NAME '.\bin\CodexUsageMeter.exe#CodexUsageMeter.exe' '.\bin\CodexUsageMeter.json#CodexUsageMeter.json' '.\bin\windows-widget\CodexUsageMeter.WindowsWidget.zip#CodexUsageMeter.WindowsWidget.zip' '.\android\app\build\release-assets\CodexMeterRemote.apk#CodexMeterRemote.apk' '.\android\app\build\release-assets\CodexMeterRemote.json#CodexMeterRemote.json' --verify-tag --notes-file '.\docs\releases\update-summary.txt' --title "Codex Usage Meter $env:GITHUB_REF_NAME"

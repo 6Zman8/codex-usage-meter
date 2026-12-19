@@ -1,5 +1,4 @@
 using System;
-using System.Collections;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -201,30 +200,14 @@ namespace CodexUsageMeter
         {
             string version = UpdateClient.CurrentVersionText;
             string tag = "v" + version;
-            string repository = UpdateClient.RepositoryOwner + "/" + UpdateClient.RepositoryName;
-            ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072;
-            Dictionary<string, object> release;
-            using (WebClient client = NewClient())
-                release = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(
-                    client.DownloadString("https://api.github.com/repos/" + repository + "/releases/tags/" + tag));
-            if (Convert.ToString(release["tag_name"]) != tag || Convert.ToBoolean(release["draft"]) || Convert.ToBoolean(release["prerelease"]))
+            UpdateReleaseInfo release = UpdateClient.ReadRelease(tag, AssetName);
+            if (release.TagName != tag)
                 throw new InvalidOperationException("현재 앱 버전의 정식 위젯 패키지를 확인하지 못했습니다.");
-            Dictionary<string, object> asset = null;
-            foreach (object value in (IEnumerable)release["assets"])
-            {
-                Dictionary<string, object> candidate = value as Dictionary<string, object>;
-                if (candidate != null && Convert.ToString(candidate["name"]) == AssetName) { asset = candidate; break; }
-            }
-            if (asset == null) throw new InvalidOperationException("정식 릴리스에 Windows 위젯 구성요소가 없습니다.");
-            string expectedUrl = "https://github.com/" + repository + "/releases/download/" + tag + "/" + AssetName;
-            string digest = asset.ContainsKey("digest") ? Convert.ToString(asset["digest"]) : String.Empty;
-            if (Convert.ToString(asset["browser_download_url"]) != expectedUrl || !digest.StartsWith("sha256:") || digest.Length != 71)
-                throw new InvalidOperationException("위젯 다운로드 주소 또는 SHA-256 검증 정보가 올바르지 않습니다.");
             string folder = Path.Combine(Path.GetFullPath(parent), version + "-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(folder);
             string zip = Path.Combine(folder, "package.zip");
-            using (WebClient client = NewClient()) client.DownloadFile(expectedUrl, zip);
-            VerifyDownload(zip, Convert.ToInt64(asset["size"]), digest.Substring(7));
+            using (WebClient client = NewClient()) client.DownloadFile(release.DownloadUrl, zip);
+            VerifyDownload(zip, release.Size, release.Sha256);
             string payload = Path.Combine(folder, "app");
             ExtractPackage(zip, payload);
             ValidateManifest(payload, version + ".0");
@@ -311,9 +294,7 @@ namespace CodexUsageMeter
         private static WebClient NewClient()
         {
             WebClient client = new TimedWebClient();
-            client.Encoding = Encoding.UTF8;
             client.Headers[HttpRequestHeader.UserAgent] = "CodexUsageMeter/" + UpdateClient.CurrentVersionText;
-            client.Headers[HttpRequestHeader.Accept] = "application/vnd.github+json";
             return client;
         }
 
