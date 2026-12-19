@@ -25,7 +25,7 @@ android {
     }
 
     defaultConfig {
-        applicationId = "io.github.sixzman8.codexremote"
+        applicationId = "io.github.sixzman8.codexremote.limited"
         minSdk = 26
         targetSdk = 37
         versionCode = appVersionCode

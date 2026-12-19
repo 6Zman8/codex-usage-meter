@@ -1,1 +1,1 @@
-Widget-mode cards now span the full width of the power buttons; a scrollbar only takes space while shown.
+The phone remote app 1.1.3 installs as a new app (package io.github.sixzman8.codexremote.limited); the meter is unchanged.
