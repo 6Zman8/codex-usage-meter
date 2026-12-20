@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Security.Cryptography;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
@@ -124,6 +125,7 @@ namespace CodexUsageMeter
         private readonly Dictionary<string, TaskCompletionSource<bool>> _logins = new Dictionary<string, TaskCompletionSource<bool>>();
         private readonly Func<string> _sharedHomeResolver;
         private string _runningHome;
+        private string _runningAuthFingerprint;
         // The sign-in location the running app-server reports for itself.
         internal string ServerHome { get; private set; }
         private Process _process;
@@ -320,11 +322,18 @@ namespace CodexUsageMeter
             return String.IsNullOrWhiteSpace(shared) ? _profileRoot : shared;
         }
 
-        private string DesiredHome(bool slotOnly)
+        private static string AuthFingerprint(string home)
         {
-            bool loginPending;
-            lock (_logins) loginPending = _logins.Count > 0;
-            return slotOnly || loginPending ? _profileRoot : ReadHome();
+            try
+            {
+                using (FileStream file = File.Open(Path.Combine(home, "auth.json"), FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                using (SHA256 hash = SHA256.Create())
+                    return Convert.ToBase64String(hash.ComputeHash(file));
+            }
+            catch (FileNotFoundException) { return null; }
+            catch (DirectoryNotFoundException) { return null; }
+            catch (IOException) { throw new IOException("Codex 로그인 정보를 읽을 수 없습니다."); }
+            catch (UnauthorizedAccessException) { throw new UnauthorizedAccessException("Codex 로그인 정보에 접근할 수 없습니다."); }
         }
 
         private bool IsRunningIn(string home)
@@ -340,17 +349,15 @@ namespace CodexUsageMeter
                 throw new ObjectDisposedException("CodexRpcClient");
             }
 
-            string home = DesiredHome(slotOnly);
-            if (IsRunningIn(home))
-            {
-                return;
-            }
-
             await _startGate.WaitAsync();
             try
             {
-                home = DesiredHome(slotOnly);
-                if (IsRunningIn(home))
+                bool loginPending;
+                lock (_logins) loginPending = _logins.Count > 0;
+                string home = slotOnly || loginPending ? _profileRoot : ReadHome();
+                // The helper caches its startup credentials. A pending browser login owns its helper until completion.
+                string fingerprint = loginPending ? null : AuthFingerprint(home);
+                if (IsRunningIn(home) && (loginPending || _runningAuthFingerprint == fingerprint))
                 {
                     return;
                 }
@@ -375,6 +382,7 @@ namespace CodexUsageMeter
                 start.WorkingDirectory = _profileRoot;
                 start.EnvironmentVariables["CODEX_HOME"] = home;
                 _runningHome = home;
+                _runningAuthFingerprint = fingerprint;
 
                 _process = new Process();
                 _process.StartInfo = start;
@@ -809,6 +817,8 @@ namespace CodexUsageMeter
         {
             _initialized = false;
             _runningHome = null;
+            _runningAuthFingerprint = null;
+            ServerHome = null;
             Process process = _process;
             _process = null;
             FailAllLogins();

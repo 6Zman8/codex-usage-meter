@@ -38,6 +38,8 @@ namespace CodexUsageMeter
             report("PASS transient inventory and activation failures recover in one bounded operation");
             TestReadRetry();
             report("PASS read-only transport retry is bounded and authentication errors are not retried");
+            TestReaderReload();
+            report("PASS changed credentials reload only the selected reader, recover after failed startup and preserve a pending slot login");
             TestCloseDuringSwitch();
             report("PASS closing the meter during a switch is cancelled before any cleanup");
             TestAuth();
@@ -284,6 +286,87 @@ namespace CodexUsageMeter
                 throw new InvalidOperationException("Authentication failure was ignored");
             }
             catch (RpcException) { Require(reads == 1 && reconnects == 0, "Authentication failure must not retry tokens"); }
+        }
+
+        internal const string ReaderFixture = "CODEX_METER_READER_FIXTURE";
+
+        internal static int RunReaderFixture()
+        {
+            string mode = Environment.GetEnvironmentVariable(ReaderFixture);
+            var json = new System.Web.Script.Serialization.JavaScriptSerializer();
+            string line;
+            while ((line = Console.ReadLine()) != null)
+            {
+                var request = json.Deserialize<Dictionary<string, object>>(line);
+                if (!request.ContainsKey("id")) continue;
+                object result = new object();
+                string error = null;
+                switch ((string)request["method"])
+                {
+                    case "initialize":
+                        if (mode == "broken") error = "fixture startup failed";
+                        result = new { codexHome = Environment.GetEnvironmentVariable("CODEX_HOME") };
+                        break;
+                    case "account/read":
+                        result = new { account = new { type = "chatgpt", email = "reader@example.invalid", planType = "free" } };
+                        break;
+                    case "account/rateLimits/read":
+                        if (mode == "stale") error = "token_expired";
+                        result = new { rateLimits = new { planType = "prolite", primary = new { usedPercent = 4, windowDurationMins = 10080 } } };
+                        break;
+                    case "account/login/start":
+                        result = new { loginId = "fixture", authUrl = "https://example.invalid/" };
+                        break;
+                }
+                Console.WriteLine(json.Serialize(new { id = request["id"], result, error = error == null ? null : new { message = error } }));
+            }
+            return 0;
+        }
+
+        private static void TestReaderReload()
+        {
+            WithFiles(delegate(string home, string accounts, string auth) {
+                string slot = Path.Combine(accounts, "account-1"), slotAuth = Path.Combine(slot, "auth.json");
+                string previous = Environment.GetEnvironmentVariable(ReaderFixture);
+                int starts = 0;
+                try
+                {
+                    Environment.SetEnvironmentVariable(ReaderFixture, "stale");
+                    using (var reader = new CodexRpcClient(delegate { starts++; return Assembly.GetExecutingAssembly().Location; },
+                        slot, () => CodexAuthFileStore.SharedHomeFor(slot, home)))
+                    {
+                        AccountSnapshot old = reader.RefreshAsync().GetAwaiter().GetResult();
+                        Require(old.PlanType == "free" && old.Error == "token_expired" && reader.ServerHome == home,
+                            "Expected an expired shared reader with a cached Free plan.");
+                        DateTime stamp = File.GetLastWriteTimeUtc(auth);
+                        WriteAuth(auth, "old", "new", "2026-09-12T01:00:00Z");
+                        File.SetLastWriteTimeUtc(auth, stamp);
+                        Environment.SetEnvironmentVariable(ReaderFixture, "fresh");
+                        AccountSnapshot fresh = reader.RefreshAsync().GetAwaiter().GetResult();
+                        Require(fresh.Error == null && fresh.PlanType == "prolite" && fresh.Primary == null &&
+                            fresh.Secondary != null && fresh.Secondary.RemainingPercent == 96 && reader.ServerHome == home,
+                            "Same-home, same-account credential replacement left the reader on Free without its weekly quota.");
+                        WriteAuth(slotAuth, "old", "slot", "2026-09-12T02:00:00Z");
+                        reader.ProbeAsync().GetAwaiter().GetResult();
+                        Require(starts == 2, "An unchanged active sign-in must reuse its helper even if the slot changes.");
+
+                        Environment.SetEnvironmentVariable(ReaderFixture, "broken");
+                        WriteAuth(auth, "old", "renewed", "2026-09-12T03:00:00Z");
+                        try { reader.ProbeAsync().GetAwaiter().GetResult(); throw new InvalidOperationException("Failed startup went unnoticed."); }
+                        catch (RpcException ex) { Require(ex.Message == "fixture startup failed", "Unexpected startup failure."); }
+                        Environment.SetEnvironmentVariable(ReaderFixture, "fresh");
+                        reader.ProbeAsync().GetAwaiter().GetResult();
+                        Require(starts == 4 && reader.ServerHome == home, "A failed replacement must not pin the broken helper.");
+
+                        BrowserLoginInfo login = reader.StartBrowserLoginAsync().GetAwaiter().GetResult();
+                        WriteAuth(slotAuth, "old", "pending", "2026-09-12T04:00:00Z");
+                        reader.ProbeAsync().GetAwaiter().GetResult();
+                        Require(starts == 5 && reader.ServerHome == slot && !login.Completion.IsCompleted,
+                            "A pending login must stay on its own slot helper until completion.");
+                    }
+                }
+                finally { Environment.SetEnvironmentVariable(ReaderFixture, previous); }
+            });
         }
 
         private static void TestCloseDuringSwitch()

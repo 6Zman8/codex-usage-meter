@@ -1,1 +1,1 @@
-A meter without saved settings now starts with the tall widget layout: short account 1-2 and PC cards, four account slots and a 476x1032 window. Saved layouts are unchanged.
+Fixes stale GPT plans and missing usage limits after Codex renews its sign-in.

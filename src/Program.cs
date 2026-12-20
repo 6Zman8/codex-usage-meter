@@ -25,8 +25,8 @@ using Forms = System.Windows.Forms;
 
 [assembly: AssemblyTitle("Codex Usage Meter")]
 [assembly: AssemblyProduct("Codex Usage Meter")]
-[assembly: AssemblyVersion("1.11.13.0")]
-[assembly: AssemblyFileVersion("1.11.13.0")]
+[assembly: AssemblyVersion("1.11.14.0")]
+[assembly: AssemblyFileVersion("1.11.14.0")]
 
 namespace CodexUsageMeter
 {
@@ -38,6 +38,9 @@ namespace CodexUsageMeter
         public static int Main(string[] args)
         {
             WebViewRuntime.Register();
+            if (args.Length == 2 && args[0] == "app-server" && args[1] == "--stdio" &&
+                Environment.GetEnvironmentVariable(AccountSwitchRegressionTests.ReaderFixture) != null)
+                return AccountSwitchRegressionTests.RunReaderFixture();
             if (args.Length == 2 && (args[0] == "--provider-self-test" || args[0] == "--system-history-self-test"))
             {
                 StringBuilder report = new StringBuilder();
