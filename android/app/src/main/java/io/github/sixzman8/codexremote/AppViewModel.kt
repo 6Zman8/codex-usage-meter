@@ -36,13 +36,14 @@ object LinkRules {
             is RemoteResult.Refused -> Link.Offline
             is RemoteResult.ClockSkew -> Link.ClockSkew
             RemoteResult.Replay -> Link.Offline
+            RemoteResult.Unsupported -> Link.Online
             RemoteResult.Unreachable -> if (fromPoll && shown == Link.Online && !missedBefore) null else Link.Offline
         }
 
     /** True when a wake-wait status answer comes from the woken PC itself. */
     fun isAwake(pcId: String, result: RemoteResult): Boolean = when (result) {
         is RemoteResult.Ok -> result.id.isEmpty() || result.id == pcId
-        is RemoteResult.ClockSkew, RemoteResult.LinkChanged -> true
+        is RemoteResult.ClockSkew, RemoteResult.LinkChanged, RemoteResult.Unsupported -> true
         is RemoteResult.Refused, RemoteResult.Replay, RemoteResult.Unreachable -> false
     }
 }
@@ -69,6 +70,10 @@ object Buttons {
             else -> "${pc.name}에 연결할 수 없습니다. ${Korean.iGa(pc.name)} 켜져 있고 같은 와이파이에 연결돼 있는지, 미터기의 폰 리모컨이 켜져 있는지 확인하세요."
         }
     }
+
+    /** A meter older than 다시 시작·컴 종료 answers them with 404. */
+    fun updateMeterText(name: String) =
+        "${name}의 미터기가 다시 시작·컴 종료를 모르는 이전 버전입니다. PC 미터기의 ⚙ 설정 → 업데이트 확인으로 최신 버전을 받아 주세요."
 }
 
 enum class Tone { Neutral, Good, Bad }
@@ -279,7 +284,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                             // Only a meter that reports its screen gets the 화면 켜기 button; the others stay 화면 끄기.
                             if (pc.id in _screens.value) rememberScreen(pc.id, if (action == RemoteAction.ScreenOff) "off" else "on")
                         }
-                        RemoteAction.Sleep -> {
+                        RemoteAction.Sleep, RemoteAction.Restart, RemoteAction.Shutdown -> {
                             sleptAt[pc.id] = System.nanoTime()
                             _links.update { it + (pc.id to Link.Offline) }
                         }
@@ -293,6 +298,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                             } else {
                                 "${Korean.iGa(name)} 절전에 들어갑니다. 다시 켜려면 PC에서 키보드나 전원 버튼을 눌러 깨우세요."
                             }
+                            RemoteAction.Restart -> "${Korean.iGa(name)} 다시 시작합니다. 저장하지 않은 작업이 있으면 PC에서 확인할 때까지 기다릴 수 있습니다."
+                            RemoteAction.Shutdown -> "${Korean.iGa(name)} 종료됩니다. 저장하지 않은 작업이 있으면 PC에서 확인할 때까지 기다릴 수 있습니다."
                         },
                         Tone.Good,
                     )
@@ -308,6 +315,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     say(clockSkewText(name), Tone.Bad)
                 }
                 RemoteResult.Replay -> say("${name}에서 요청이 중복으로 거절됐습니다. 한 번 더 눌러 주세요.", Tone.Bad)
+                RemoteResult.Unsupported -> say(Buttons.updateMeterText(name), Tone.Bad)
                 RemoteResult.Unreachable -> {
                     _links.update { it + (pc.id to Link.Offline) }
                     say("${name}에 연결하지 못했습니다. 폰이 집 와이파이(또는 밖에서 쓰도록 설정한 인터넷)에 연결돼 있는지, PC와 미터기가 켜져 있는지 확인하세요.", Tone.Bad)

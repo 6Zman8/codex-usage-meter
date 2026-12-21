@@ -247,6 +247,25 @@ namespace CodexUsageMeter
         // Sleep (S3), not hibernation. Returns only after the PC resumes, so callers run it off the UI thread.
         internal static void Sleep()
         {
+            EnableShutdownPrivilege();
+            if (!SetSuspendState(false, false, false)) throw new Win32Exception();
+        }
+
+        // Like Restart / Shut down in the Start menu: apps are asked to close and may hold it for unsaved work; nothing is forced.
+        internal static void Restart() { ExitWindows(EwxReboot); }
+
+        internal static void ShutDown() { ExitWindows(EwxShutdown | EwxPowerOff); }
+
+        private const uint EwxShutdown = 0x00000001, EwxReboot = 0x00000002, EwxPowerOff = 0x00000008, ShtdnReasonFlagPlanned = 0x80000000;
+
+        private static void ExitWindows(uint flags)
+        {
+            EnableShutdownPrivilege();
+            if (!ExitWindowsEx(flags, ShtdnReasonFlagPlanned)) throw new Win32Exception();
+        }
+
+        private static void EnableShutdownPrivilege()
+        {
             IntPtr token;
             if (!OpenProcessToken(GetCurrentProcess(), TokenAdjustPrivileges | TokenQuery, out token)) throw new Win32Exception();
             try
@@ -259,7 +278,6 @@ namespace CodexUsageMeter
                 if (error != 0) throw new Win32Exception(error);
             }
             finally { CloseHandle(token); }
-            if (!SetSuspendState(false, false, false)) throw new Win32Exception();
         }
 
         [StructLayout(LayoutKind.Sequential, Pack = 4)]
@@ -273,5 +291,6 @@ namespace CodexUsageMeter
         [DllImport("advapi32.dll", SetLastError = true)] private static extern bool AdjustTokenPrivileges(IntPtr token, bool disableAll, ref TokenPrivilege state, int length, IntPtr previous, IntPtr returnLength);
         [DllImport("powrprof.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.I1)]
         private static extern bool SetSuspendState([MarshalAs(UnmanagedType.I1)] bool hibernate, [MarshalAs(UnmanagedType.I1)] bool force, [MarshalAs(UnmanagedType.I1)] bool disableWakeEvent);
+        [DllImport("user32.dll", SetLastError = true)] private static extern bool ExitWindowsEx(uint flags, uint reason);
     }
 }

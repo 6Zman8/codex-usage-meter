@@ -9,7 +9,10 @@ import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 
-enum class RemoteAction(val path: String) { ScreenOff("screen-off"), ScreenOn("screen-on"), Sleep("sleep") }
+/** [newer]: added after the signed API; meters answer it only through `/s/` requests, and older ones do not know it. */
+enum class RemoteAction(val path: String, val newer: Boolean = false) {
+    ScreenOff("screen-off"), ScreenOn("screen-on"), Sleep("sleep"), Restart("restart", newer = true), Shutdown("shutdown", newer = true)
+}
 
 sealed interface RemoteResult {
     /**
@@ -42,6 +45,8 @@ sealed interface RemoteResult {
     data object Replay : RemoteResult
     /** No answer: PC off or asleep, another network, or the meter's remote is off. */
     data object Unreachable : RemoteResult
+    /** This PC's meter answered but does not know the action: it needs updating. */
+    data object Unsupported : RemoteResult
 }
 
 fun clockSkewText(name: String) =
@@ -60,12 +65,12 @@ object RemoteClient {
     suspend fun status(pc: Pc, homeAllowed: Boolean = true): RemoteResult = call(pc, homeAllowed, "status", "GET", STATUS_TIMEOUT_MS)
 
     suspend fun send(pc: Pc, action: RemoteAction, homeAllowed: Boolean = true): RemoteResult =
-        call(pc, homeAllowed, action.path, "POST", ACTION_TIMEOUT_MS)
+        if (action.newer && pc.api < 2) RemoteResult.Unsupported else call(pc, homeAllowed, action.path, "POST", ACTION_TIMEOUT_MS, action.newer)
 
     /** Tells a woken PC a person woke it; v2 meters only. */
     suspend fun wake(pc: Pc, homeAllowed: Boolean = true): RemoteResult = call(pc, homeAllowed, "wake", "POST", ACTION_TIMEOUT_MS)
 
-    private suspend fun call(pc: Pc, homeAllowed: Boolean, resource: String, method: String, timeoutMs: Int): RemoteResult = withContext(Dispatchers.IO) {
+    private suspend fun call(pc: Pc, homeAllowed: Boolean, resource: String, method: String, timeoutMs: Int, newer: Boolean = false): RemoteResult = withContext(Dispatchers.IO) {
         // A stranger's device on a foreign network may answer at the home address, so only this PC's own answers end the search.
         var refused: RemoteResult? = null
         val home = Addresses.home(pc)
@@ -74,9 +79,9 @@ object RemoteClient {
             ensureActive()
             // A home address that silently drops packets (phone outside) must not hold an action for its whole timeout.
             val connectMs = if (endpoint == home) minOf(timeoutMs, STATUS_TIMEOUT_MS) else timeoutMs
-            when (val result = once(pc, endpoint, resource, method, connectMs, timeoutMs)) {
+            when (val result = once(pc, endpoint, resource, method, connectMs, timeoutMs, newer)) {
                 is RemoteResult.Ok -> return@withContext if (endpoint == home) result else result.copy(viaOutside = true)
-                is RemoteResult.ClockSkew, RemoteResult.Replay, RemoteResult.LinkChanged -> return@withContext result
+                is RemoteResult.ClockSkew, RemoteResult.Replay, RemoteResult.LinkChanged, RemoteResult.Unsupported -> return@withContext result
                 is RemoteResult.Refused -> if (refused == null) refused = result
                 RemoteResult.Unreachable -> Unit
             }
@@ -85,12 +90,12 @@ object RemoteClient {
     }
 
     /** A replayed nonce is retried once with a new one. */
-    private fun once(pc: Pc, endpoint: Endpoint, resource: String, method: String, connectMs: Int, readMs: Int): RemoteResult {
-        val first = request(pc, endpoint, resource, method, connectMs, readMs)
-        return if (first == RemoteResult.Replay) request(pc, endpoint, resource, method, connectMs, readMs) else first
+    private fun once(pc: Pc, endpoint: Endpoint, resource: String, method: String, connectMs: Int, readMs: Int, newer: Boolean): RemoteResult {
+        val first = request(pc, endpoint, resource, method, connectMs, readMs, newer)
+        return if (first == RemoteResult.Replay) request(pc, endpoint, resource, method, connectMs, readMs, newer) else first
     }
 
-    private fun request(pc: Pc, endpoint: Endpoint, resource: String, method: String, connectMs: Int, readMs: Int): RemoteResult {
+    private fun request(pc: Pc, endpoint: Endpoint, resource: String, method: String, connectMs: Int, readMs: Int, newer: Boolean = false): RemoteResult {
         val signed = pc.api >= 2
         val path = if (signed) "/s/${pc.id}/$resource" else "/r/${pc.token}/$resource"
         val connection = try {
@@ -129,7 +134,12 @@ object RemoteClient {
             // Any answer that is not this PC's own (another device's 404, HTML, an unknown code) counts as no answer at this address.
             val body = connection.errorStream?.use { readLimited(it) }.orEmpty()
             when (code) {
-                HttpURLConnection.HTTP_NOT_FOUND -> if (RemoteStatus.isLinkOf(body, pc.id)) RemoteResult.LinkChanged else RemoteResult.Unreachable
+                HttpURLConnection.HTTP_NOT_FOUND -> when {
+                    RemoteStatus.isLinkOf(body, pc.id) -> RemoteResult.LinkChanged
+                    // An older meter refuses a newer action before the signature check; only this PC's own status tells it from another device's 404.
+                    newer && request(pc, endpoint, "status", "GET", connectMs, readMs).let { it is RemoteResult.Ok && it.id == pc.id } -> RemoteResult.Unsupported
+                    else -> RemoteResult.Unreachable
+                }
                 HttpURLConnection.HTTP_CONFLICT -> RemoteStatus.parseConflict(body) ?: RemoteResult.Unreachable
                 else -> RemoteResult.Unreachable
             }

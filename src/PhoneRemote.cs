@@ -29,9 +29,9 @@ namespace CodexUsageMeter
     {
         internal const int DefaultPort = 43130;
         internal const string InstallLink = "https://github.com/6Zman8/codex-usage-meter/releases/latest/download/CodexMeterRemote.apk";
-        internal static readonly string[] Actions = { "screen-off", "sleep", "wake", "screen-on" };
+        internal static readonly string[] Actions = { "screen-off", "sleep", "wake", "screen-on", "restart", "shutdown" };
         // Added with the signed API; the clear-text /r/ path keeps its original two actions.
-        private static readonly string[] SignedOnly = { "wake", "screen-on" };
+        private static readonly string[] SignedOnly = { "wake", "screen-on", "restart", "shutdown" };
         internal const int ClockSkewSeconds = 300;
         private const uint HandleFlagInherit = 1;
         private readonly TcpListener _listener;
@@ -455,7 +455,7 @@ namespace CodexUsageMeter
         private readonly TextBlock _firewallText;
         private readonly TextBox _name;
         private readonly Action<string> _footer;
-        private readonly Action _screenOff, _sleep, _screenOn;
+        private readonly Action _screenOff, _sleep, _screenOn, _restart, _shutdown;
         private PhoneRemoteDisplay _display;
         // "on", "off" or "" before Windows has reported the display state.
         private string _screen = "";
@@ -482,9 +482,9 @@ namespace CodexUsageMeter
         // The pairing link the QR code shows, or null while it is hidden.
         internal string PairLink { get; private set; }
 
-        internal PhoneRemoteSettings(Window window, PhoneRemoteStore store, Action<string> footer, Action screenOff, Action sleep, Action screenOn)
+        internal PhoneRemoteSettings(Window window, PhoneRemoteStore store, Action<string> footer, Action screenOff, Action sleep, Action screenOn, Action restart, Action shutdown)
         {
-            _window = window; _store = store; _footer = footer; _screenOff = screenOff; _sleep = sleep; _screenOn = screenOn;
+            _window = window; _store = store; _footer = footer; _screenOff = screenOff; _sleep = sleep; _screenOn = screenOn; _restart = restart; _shutdown = shutdown;
             _toggle = (CheckBox)window.FindName("PhoneRemoteCheckBox");
             _reset = (Button)window.FindName("PhoneRemoteResetButton");
             _firewall = (Button)window.FindName("PhoneRemoteFirewallButton");
@@ -799,6 +799,12 @@ namespace CodexUsageMeter
                     _footer("폰 리모컨: 절전 요청을 받았습니다.");
                     _keepAwake.Stop();
                     PowerHoldButton.RunLater(TimeSpan.FromMilliseconds(1500), _sleep);
+                }
+                else if (action == "restart" || action == "shutdown")
+                {
+                    bool restart = action == "restart";
+                    _footer(restart ? "폰 리모컨: 다시 시작 요청을 받았습니다." : "폰 리모컨: 컴퓨터 종료 요청을 받았습니다.");
+                    PowerHoldButton.RunLater(TimeSpan.FromMilliseconds(1500), restart ? _restart : _shutdown);
                 }
                 else if (action == "wake")
                 {

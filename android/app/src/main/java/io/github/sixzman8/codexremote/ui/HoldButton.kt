@@ -38,6 +38,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
@@ -143,10 +144,11 @@ fun HoldButton(
                     if (tap != null) {
                         down.consume()
                         while (true) {
-                            val change = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: return@awaitEachGesture
+                            // As in the hold below: a sideways swipe the page row takes is not a tap.
+                            val change = awaitPointerEvent(PointerEventPass.Final).changes.firstOrNull { it.id == down.id } ?: return@awaitEachGesture
+                            if (change.previousPressed && change.isConsumed) return@awaitEachGesture
                             val p = change.position
                             if (p.x < -slop || p.y < -slop || p.x > size.width + slop || p.y > size.height + slop) return@awaitEachGesture
-                            change.consume()
                             if (!change.pressed) break
                         }
                         tick(context)
@@ -175,12 +177,13 @@ fun HoldButton(
                         }
                     }
                     while (true) {
-                        val event = awaitPointerEvent()
+                        // Moves are left unconsumed and read after the parents: a sideways swipe the page row takes ends the hold.
+                        val event = awaitPointerEvent(PointerEventPass.Final)
                         val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                        if (!change.pressed) break
+                        // The first Final event is the down this button consumed itself; only a later consumed move is the pager's.
+                        if (!change.pressed || (change.previousPressed && change.isConsumed)) break
                         val p = change.position
                         if (p.x < -slop || p.y < -slop || p.x > size.width + slop || p.y > size.height + slop) break
-                        change.consume()
                     }
                     if (phase == Phase.Holding) {
                         holdJob.cancel()

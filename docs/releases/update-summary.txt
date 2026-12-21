@@ -1,1 +1,1 @@
-Fixes stale GPT plans and missing usage limits after Codex renews its sign-in.
+Adds restart and shut down to the phone remote on a swipeable second page.

@@ -7,6 +7,8 @@ boots the AVD without a window or audio, and then, through adb only:
     Android 17 nearby devices prompt), and checks the name comes from GET /status ("PC" until then);
   * holds 화면 끄기 and 절전 against the stubs (and checks a short press sends nothing);
   * toggles 화면 끄기 / 화면 켜기 in place with the status field `screen`;
+  * swipes the button row to 다시 시작 / 컴 종료 in the same slots, holds them against a current, an older (404) and a
+    v1 meter, and checks the row is back on the first page after each action and on returning to the app;
   * covers an unreachable PC, a renewed link (404 with the link body) fixed by re-scanning, a rename the meter name must
     not overwrite, reordering and deleting, the remembered PC after a restart;
   * offers an update, refuses an APK whose SHA-256 does not match, then installs the verified one;
@@ -40,7 +42,9 @@ import xml.etree.ElementTree as ET
 from http.server import BaseHTTPRequestHandler, SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-PACKAGE = "io.github.sixzman8.codexremote"
+PACKAGE = "io.github.sixzman8.codexremote.limited"
+# The application id changed in app 1.1.3; the classes keep the namespace io.github.sixzman8.codexremote.
+MAIN = f"{PACKAGE}/io.github.sixzman8.codexremote.MainActivity"
 UPDATE_PORT = 8766
 HOST_FROM_EMULATOR = "10.0.2.2"
 EMULATOR_PORT = 5580
@@ -88,6 +92,8 @@ class StubMeter:
         self.hide_public = False  # the short startup gap in which the meter reports no outside address yet
         self.v1_requests = 0  # requests that came through /r/<token>/
         self.screen = "on"  # the screen state a v2 meter reports; screen-off / screen-on switch it
+        self.power = True  # False: a v2 meter older than restart / shutdown, which answers them with a plain 404
+        self.delay = 0  # seconds an action waits before its answer, as over a slow link
         self.home_down = False  # the home port stays away (phone outside, or another device answers there)
         self.woke = False  # the HTTP side came back after a magic packet
         self.magic_packets = 0
@@ -149,7 +155,8 @@ class StubMeter:
                         or parts[2] != (meter.pc_id if signed else meter.token):
                     return self.not_found(link=False)
                 resource = parts[3]
-                if resource not in ("status", "screen-off", "sleep") + (("wake", "screen-on") if signed else ()):
+                if resource not in ("status", "screen-off", "sleep") + (("wake", "screen-on") if signed else ()) \
+                        + (("restart", "shutdown") if signed and meter.power else ()):
                     return self.not_found(link=False)
                 if method != ("GET" if resource == "status" else "POST"):
                     return self.reply(405, "text/plain", b"method not allowed")
@@ -172,6 +179,7 @@ class StubMeter:
                 meter.hits[port] = meter.hits.get(port, 0) + 1
                 if resource == "status":
                     return self.reply(200, "application/json; charset=utf-8", meter.status_json().encode("utf-8"))
+                time.sleep(meter.delay)
                 if resource in ("screen-off", "screen-on"):
                     meter.screen = "off" if resource == "screen-off" else "on"
                 self.reply(200, "application/json", b'{"status":"ok"}')
@@ -351,7 +359,9 @@ def build(out):
 def adb(*args, check=True, binary=False, timeout=120):
     result = subprocess.run([ADB, "-s", SERIAL, *args], capture_output=True, timeout=timeout)
     if check and result.returncode != 0:
-        raise CheckFailed(f"adb {' '.join(args)} failed: {result.stderr.decode('utf-8', 'replace').strip()}")
+        # am start reports its errors on stdout.
+        output = (result.stderr or result.stdout).decode('utf-8', 'replace').strip()
+        raise CheckFailed(f"adb {' '.join(args)} failed: {output}")
     return result.stdout if binary else result.stdout.decode("utf-8", "replace")
 
 
@@ -470,6 +480,22 @@ def hold(node, seconds, out=None, shot=None, shot_after=0.7):
     shell(f"input motionevent UP {x} {y}")
 
 
+def swipe_pages(node):
+    """Swipes the big button row one page to the left, starting on [node] (a full-width button)."""
+    x, y = node["center"]
+    shell(f"input swipe {x + x * 3 // 5} {y} {x - x * 3 // 5} {y} 300")
+
+
+def power_page_shown():
+    return any(n["desc"] in ("다시 시작", "컴 종료") for n in nodes())
+
+
+def activity_state():
+    """The lifecycle state Android reports for the app's activity (RESUMED, PAUSED, STOPPED...), or None."""
+    found = re.search(re.escape(MAIN) + r".*?\bstate=(\w+)", shell("dumpsys activity activities"), re.S)
+    return found.group(1) if found else None
+
+
 def deep_link(link):
     shell(f"am start -W -a android.intent.action.VIEW -d '{link}' {PACKAGE}")
 
@@ -549,7 +575,7 @@ def run(out, avd, skip_build):
         expect(PACKAGE in shell(f"pm list packages {PACKAGE}"), "debug APK installed")
 
         # A · first run
-        shell(f"am start -W -n {PACKAGE}/.MainActivity")
+        shell(f"am start -W -n {MAIN}")
         find("아직 등록한 PC가 없습니다", timeout=60)  # a cold first boot can still be busy for a while
         find("QR 찍어서 PC 추가")
         screenshot(out, "A-first-run")
@@ -610,6 +636,21 @@ def run(out, avd, skip_build):
         find(desc="화면 끄기", exact=True, timeout=12)
         log("ok: the left button follows the status field screen")
 
+        # A 화면 끄기 still on its way over a slow link while the row is swiped to the second page brings the row back once it ends.
+        desktop.delay = 5
+        off = find(desc="화면 끄기", exact=True)
+        hold(off, 1.0)
+        swipe_pages(off)
+        find(desc="다시 시작", exact=True, timeout=4)
+        expect("데스크톱 화면을 껐습니다." not in texts(), "the second page is shown while 화면 끄기 is still waiting for its answer")
+        find("데스크톱 화면을 껐습니다.", timeout=15)
+        find(desc="화면 켜기", exact=True, timeout=5)
+        expect(not power_page_shown(), "once the slow 화면 끄기 finished, the row came back from the second page to the first")
+        desktop.delay = 0
+        hold(find(desc="화면 켜기", exact=True), 2.0)
+        find("데스크톱 화면을 켰습니다.")
+        find(desc="화면 끄기", exact=True, timeout=5)
+
         # A short press drains the gauge and sends nothing.
         # One swipe in place keeps DOWN→UP at 0.25 s; separate `input` calls each take about a second to start.
         sleep_button = find(desc="절전", exact=True)
@@ -617,9 +658,69 @@ def run(out, avd, skip_build):
         time.sleep(2.5)
         expect(desktop.count("POST", "sleep") == 0, "a 0.25 s press on 절전 sent nothing")
 
-        # Sleep on the laptop.
+        # A sideways swipe shows 다시 시작 and 컴 종료 in the slots of 화면 끄기 and 절전; the swipe itself sends nothing.
+        # Both slots are read together right before the swipe: the message line above can change their height meanwhile.
+        first = {n["desc"]: n["center"] for n in nodes() if n["desc"] in ("화면 끄기", "절전")}
+        off = find(desc="화면 끄기", exact=True)
+        posts = len([r for r in desktop.requests if r[0] == "POST"])
+        swipe_pages(off)
+        find(desc="다시 시작", exact=True, timeout=5)
+        second = {n["desc"]: n["center"] for n in nodes() if n["desc"] in ("다시 시작", "컴 종료", "화면 끄기", "절전")}
+        expect(second == {"다시 시작": first.get("화면 끄기"), "컴 종료": first.get("절전")},
+               f"the second page holds 다시 시작 and 컴 종료 exactly where 화면 끄기 and 절전 were ({first} -> {second})")
+        expect(len([r for r in desktop.requests if r[0] == "POST"]) == posts, "the swipe that started on 화면 끄기 sent nothing")
+        screenshot(out, "C-power-page")
+        shell("input keyevent KEYCODE_HOME")
+        time.sleep(1)
+        shell(f"am start -W -n {MAIN}")
+        find(desc="화면 끄기", exact=True, timeout=5)
+        expect(not power_page_shown(), "coming back to the app shows the first page again")
+
+        # A v2 meter older than the two actions answers 404: the app asks for a meter update and goes back to the first page.
+        desktop.power = False
+        swipe_pages(find(desc="화면 끄기", exact=True))
+        hold(find(desc="다시 시작", exact=True, timeout=5), 2.0)
+        find("데스크톱의 미터기가 다시 시작·컴 종료를 모르는 이전 버전입니다.")
+        expect(("POST", "restart") not in desktop.requests and any(s[2] == "restart" and s[3] == 404 for s in desktop.served),
+               "the older meter's 404 for restart became the meter update message")
+        find(desc="화면 끄기", exact=True, timeout=5)
+        expect(not power_page_shown(), "after the refused 다시 시작 the row is back on the first page")
+        desktop.power = True
+
+        # A current meter gets the signed POST /shutdown; one that keeps running (unsaved work) is connected again after the settle time.
+        swipe_pages(find(desc="화면 끄기", exact=True))
+        hold(find(desc="컴 종료", exact=True, timeout=5), 2.0)
+        find("데스크톱이 종료됩니다.")
+        expect(("POST", "shutdown") in desktop.signed_requests and desktop.count("POST", "restart") == 0, "holding 컴 종료 sent the signed POST /shutdown only")
+        find(desc="화면 끄기", exact=True, timeout=5)
+        expect(not power_page_shown(), "after 컴 종료 the row is back on the first page")
+        wait_until(lambda: "연결됨" in tab("데스크톱")["text"], "the desktop that kept running is connected again", timeout=30)
+
+        # While a wake runs, a sideways swipe on the waking slot changes pages and does not cancel it; the row comes back when it ends.
+        desktop.mac, desktop.wake = "AA:BB:CC:DD:EE:01", "ready"
+        time.sleep(5)  # a status poll stores the MAC and wake "ready"
+        desktop.stop()
+        hold(find(desc="절전 해제", exact=True, timeout=20), 2.0)
+        waking_slot = find(desc="절전 해제", exact=True)
+        wait_until(lambda: any("눌러서 취소" in t for t in texts()), "the desktop's wake is running", timeout=10)
+        swipe_pages(waking_slot)
+        find(desc="다시 시작", exact=True, timeout=5)
+        shown = " ".join(texts())
+        expect("데스크톱을 깨우는 중입니다." in shown and "깨우기를 취소했습니다." not in shown,
+               "a sideways swipe that started on the waking slot showed the second page and did not cancel the wake")
+        desktop.start()
+        find("데스크톱이 깨어났습니다.", timeout=30)
+        find(desc="화면 끄기", exact=True, timeout=5)
+        expect(not power_page_shown(), "when the wake ended the row came back from the second page to the first")
+
+        # Sleep on the laptop; a v1 meter is never sent 다시 시작 / 컴 종료, the app asks for a meter update at once.
         tap(tab("노트북"))
         time.sleep(1)
+        swipe_pages(find(desc="화면 끄기", exact=True))
+        hold(find(desc="컴 종료", exact=True, timeout=5), 2.0)
+        find("노트북의 미터기가 다시 시작·컴 종료를 모르는 이전 버전입니다.")
+        expect(not any(s[2] in ("restart", "shutdown") for s in laptop.served), "the v1 laptop was not sent 컴 종료")
+        find(desc="화면 끄기", exact=True, timeout=5)
         hold(find(desc="절전", exact=True), 2.0)
         find("노트북이 절전에 들어갑니다.")
         expect(laptop.count("POST", "sleep") == 1 and desktop.count("POST", "sleep") == 0, "절전 went to the selected PC only")
@@ -714,7 +815,17 @@ def run(out, avd, skip_build):
 
         server.publish(code + 1, "1.1.3", v2_hash)
         shell(f"appops set {PACKAGE} REQUEST_INSTALL_PACKAGES allow")
+        # The installer's dialog only pauses the app (resume without start): the row must still come back to the first page.
+        swipe_pages(find(desc="화면 끄기", exact=True))
+        find(desc="다시 시작", exact=True, timeout=5)
         tap(find("다시 시도", exact=True))
+        find(rid="android:id/button1", timeout=60)
+        state = activity_state()
+        expect(state == "PAUSED", f"under the installer dialog the app is paused, not stopped (state {state})")
+        shell("input keyevent KEYCODE_BACK")
+        find(desc="화면 끄기", exact=True, timeout=10)
+        expect(not power_page_shown(), "back from the installer dialog (resume without start) the row is on the first page")
+        tap(find("설치", exact=True))
         confirm = find(rid="android:id/button1", timeout=60)
         expect("packageinstaller" in confirm["package"], "the verified APK opened the system installer")
         screenshot(out, "F-installer")
@@ -728,14 +839,14 @@ def run(out, avd, skip_build):
 
         # The remembered PC and the list survive the update and a restart.
         shell(f"am force-stop {PACKAGE}")
-        shell(f"am start -W -n {PACKAGE}/.MainActivity")
+        shell(f"am start -W -n {MAIN}")
         find("Study")
         find("데스크톱")
         expect(tab("데스크톱")["selected"], "the last selected PC (데스크톱) is selected again after the update and restart")
         tap(tab("Study"))
         time.sleep(1)
         shell(f"am force-stop {PACKAGE}")
-        shell(f"am start -W -n {PACKAGE}/.MainActivity")
+        shell(f"am start -W -n {MAIN}")
         find("Study")
         expect(tab("Study")["selected"], "the last selected PC (Study) is remembered across restarts")
         # G · outside the home network and waking a sleeping PC (v2): a PC with a MAC, an outside port and a wake port.

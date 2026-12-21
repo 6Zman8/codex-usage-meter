@@ -25,8 +25,8 @@ using Forms = System.Windows.Forms;
 
 [assembly: AssemblyTitle("Codex Usage Meter")]
 [assembly: AssemblyProduct("Codex Usage Meter")]
-[assembly: AssemblyVersion("1.11.14.0")]
-[assembly: AssemblyFileVersion("1.11.14.0")]
+[assembly: AssemblyVersion("1.11.15.0")]
+[assembly: AssemblyFileVersion("1.11.15.0")]
 
 namespace CodexUsageMeter
 {
@@ -842,7 +842,8 @@ namespace CodexUsageMeter
             PowerHoldButton.ScreenOff(Find<Button>("CompactScreenOffButton"), Find<TextBlock>("CompactScreenOffLabel"), Find<TextBlock>("CompactScreenOffHint"), false, TurnOffScreen);
             PowerHoldButton.Sleep(Find<Button>("SleepButton"), Find<TextBlock>("SleepLabel"), Find<TextBlock>("SleepHint"), true, StartSleep);
             PowerHoldButton.Sleep(Find<Button>("CompactSleepButton"), Find<TextBlock>("CompactSleepLabel"), Find<TextBlock>("CompactSleepHint"), false, StartSleep);
-            _phoneRemote = new PhoneRemoteSettings(_window, PhoneRemoteStore.User(), SetFooterText, TurnOffScreen, StartSleep, PowerActions.TurnOnScreen);
+            _phoneRemote = new PhoneRemoteSettings(_window, PhoneRemoteStore.User(), SetFooterText, TurnOffScreen, StartSleep, PowerActions.TurnOnScreen,
+                () => StartPower(PowerActions.Restart, "다시 시작"), () => StartPower(PowerActions.ShutDown, "컴퓨터 종료"));
 
             _layouts = LayoutSettingsStore.Load();
             _layoutView = new DashboardLayoutView(_window);
@@ -3881,10 +3882,12 @@ namespace CodexUsageMeter
 
         public void EnablePhoneRemote() { _phoneRemote.Enable(); }
 
-        private void StartSleep()
+        private void StartSleep() { StartPower(PowerActions.Sleep, "절전"); }
+
+        private void StartPower(Action action, string name)
         {
-            Task.Run(new Action(PowerActions.Sleep)).ContinueWith(task => _window.Dispatcher.BeginInvoke(new Action(() =>
-                SetFooterText("절전 실패: " + task.Exception.GetBaseException().Message))), TaskContinuationOptions.OnlyOnFaulted);
+            Task.Run(action).ContinueWith(task => _window.Dispatcher.BeginInvoke(new Action(() =>
+                SetFooterText(name + " 실패: " + task.Exception.GetBaseException().Message))), TaskContinuationOptions.OnlyOnFaulted);
         }
 
         private static void UpdateWindow(TextBlock name, TextBlock value, ProgressBar bar, ProgressBar paceBar, TextBlock pace,

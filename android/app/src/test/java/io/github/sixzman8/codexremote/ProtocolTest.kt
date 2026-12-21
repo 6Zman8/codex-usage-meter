@@ -6,7 +6,13 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import kotlinx.coroutines.runBlocking
 import org.junit.Test
+import java.io.IOException
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.util.concurrent.CopyOnWriteArrayList
+import kotlin.concurrent.thread
 
 class ProtocolTest {
     private val v2 = Pc(
@@ -154,5 +160,73 @@ class ProtocolTest {
     fun clockSkewIsAClearKoreanMessageAndItsOwnLinkState() {
         assertTrue(clockSkewText("데스크톱").contains("시계"))
         assertEquals(Link.ClockSkew, LinkRules.afterStatus("i", RemoteResult.ClockSkew(1), Link.Online, fromPoll = true, missedBefore = false))
+    }
+
+    @Test
+    fun restartAndShutdownAreSignedPostsToTheirOwnPaths() {
+        Stub { 200 to """{"status":"ok"}""" }.use { stub ->
+            val pc = v2.copy(host = "127.0.0.1", port = stub.port, publicHost = "", publicPort = 0, wakePort = 0)
+            for ((action, path) in listOf(RemoteAction.Restart to "/s/Ab_9-xYz012/restart", RemoteAction.Shutdown to "/s/Ab_9-xYz012/shutdown")) {
+                assertTrue(runBlocking { RemoteClient.send(pc, action) } is RemoteResult.Ok)
+                val (line, headers) = stub.requests.last()
+                assertEquals("POST $path", line)
+                assertEquals("1", headers["x-codex-remote"])
+                val time = headers.getValue("x-codex-time").toLong()
+                assertEquals(Signing.signature(pc.token, "POST", path, time, headers.getValue("x-codex-nonce")), headers["x-codex-signature"])
+            }
+            assertEquals(2, stub.requests.size)
+        }
+    }
+
+    @Test
+    fun anOlderMeterNeedsUpdatingButAnotherDevicesNotFoundIsNoAnswer() {
+        fun sendTo(statusId: String?): Pair<RemoteResult, List<String>> = Stub { path ->
+            if (path.endsWith("/status") && statusId != null) 200 to """{"status":"ok","id":"$statusId","name":"PC","api":2}""" else 404 to "not found"
+        }.use { stub ->
+            val pc = v2.copy(host = "127.0.0.1", port = stub.port, publicHost = "", publicPort = 0, wakePort = 0)
+            runBlocking { RemoteClient.send(pc, RemoteAction.Restart) } to stub.requests.map { it.first }
+        }
+        assertEquals(RemoteResult.Unsupported to listOf("POST /s/Ab_9-xYz012/restart", "GET /s/Ab_9-xYz012/status"), sendTo("Ab_9-xYz012"))
+        assertEquals(RemoteResult.Unreachable, sendTo("someoneElse").first)
+        assertEquals(RemoteResult.Unreachable, sendTo(null).first)
+        assertTrue(Buttons.updateMeterText("데스크톱").contains("업데이트"))
+    }
+
+    @Test
+    fun aMeterBeforeTheSignedApiIsNotAskedToRestartOrShutDown() {
+        Stub { 404 to "not found" }.use { stub ->
+            val v1 = v2.copy(host = "127.0.0.1", port = stub.port, api = 0, publicHost = "", publicPort = 0, wakePort = 0)
+            assertEquals(RemoteResult.Unsupported, runBlocking { RemoteClient.send(v1, RemoteAction.Shutdown) })
+            assertTrue(stub.requests.isEmpty())
+        }
+    }
+
+    /** A loopback HTTP server that answers each request with [answer] for its path and records the request line and headers. */
+    private class Stub(private val answer: (String) -> Pair<Int, String>) : AutoCloseable {
+        private val socket = ServerSocket(0, 8, InetAddress.getLoopbackAddress())
+        val port: Int = socket.localPort
+        val requests = CopyOnWriteArrayList<Pair<String, Map<String, String>>>()
+
+        init {
+            thread(isDaemon = true) {
+                while (true) {
+                    val client = try { socket.accept() } catch (_: IOException) { break }
+                    client.use {
+                        val reader = it.getInputStream().bufferedReader()
+                        val (method, path) = (reader.readLine() ?: return@use).split(' ')
+                        val headers = generateSequence { reader.readLine()?.takeIf { h -> h.isNotEmpty() } }
+                            .associate { h -> h.substringBefore(':').lowercase() to h.substringAfter(':').trim() }
+                        requests += "$method $path" to headers
+                        val (code, body) = answer(path)
+                        val bytes = body.toByteArray()
+                        it.getOutputStream().write(
+                            "HTTP/1.1 $code X\r\nContent-Type: application/json\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n".toByteArray() + bytes,
+                        )
+                    }
+                }
+            }
+        }
+
+        override fun close() = socket.close()
     }
 }

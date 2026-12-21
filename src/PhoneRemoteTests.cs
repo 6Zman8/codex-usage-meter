@@ -25,13 +25,13 @@ namespace CodexUsageMeter
             VerifyServer();
             report("PASS phone remote server: secret path only, GET status with id/name/version (UTF-8), POST-only actions, remote header required everywhere, old web page paths gone, one action per request, 404/403/405/413 rejections, whole-request deadline for slow senders");
             VerifySignedApi();
-            report("PASS phone remote signed API: docs test vector, status with api/mac/outside address, wake only when signed, wrong id/signature/path/token or missing headers 404 (signed refusals name this meter, none before its id is set), signed-only screen on, Windows wake list read for arming, clock beyond 300 s 409 with the PC time, replayed nonce 409, unsigned secret path refused from internet addresses");
+            report("PASS phone remote signed API: docs test vector, status with api/mac/outside address, wake only when signed, wrong id/signature/path/token or missing headers 404 (signed refusals name this meter, none before its id is set), signed-only screen on, restart and shut down (each refused for another secret, another action's signature, no signature, no remote header or GET), Windows wake list read for arming, clock beyond 300 s 409 with the PC time, replayed nonce 409, unsigned secret path refused from internet addresses");
             VerifyRouter();
             report("PASS phone remote router: SSDP location parsed, WAN IP service found in the description, TCP and UDP-to-9 forwarding on the first port no other PC holds, own forwarding reused, carrier NAT address reported, close removes only this PC's forwarding");
             VerifyKeepAwake();
             report("PASS phone remote keep awake: released on input after the wake or after the plan's sleep timeout without input, never by timeout when the plan never sleeps, across tick wrap-around");
             VerifyLifecycle();
-            report("PASS phone remote lifecycle: off by default, switch on with a stable PC id and pairing link, name edits reach the status, MAC in the status and a disabled wake offered with its allow button, outside use opens the router and publishes its address or a typed DDNS name (invalid ones refused) and closes it when switched off, new secret on the same port keeps the id, blocked firewall explained with the allow button, public network with a Settings shortcut and an allow button that also makes the pairing connection private, allow refreshes, switch off frees the port, switch on again and close, all while a child process started without shell execute is running");
+            report("PASS phone remote lifecycle: off by default, switch on with a stable PC id and pairing link, name edits reach the status, MAC in the status, signed screen on, restart and shut down reach only their own (fake) power actions, a disabled wake offered with its allow button, outside use opens the router and publishes its address or a typed DDNS name (invalid ones refused) and closes it when switched off, new secret on the same port keeps the id, blocked firewall explained with the allow button, public network with a Settings shortcut and an allow button that also makes the pairing connection private, allow refreshes, switch off frees the port, switch on again and close, all while a child process started without shell execute is running");
             VerifyFirewall();
             report("PASS phone remote firewall: rule limited to this program, TCP port and private networks; program-less any-port (Store/service) rules ignored; port lists/ranges matched; policy readable without elevation");
             VerifySettings(evidenceDirectory);
@@ -113,6 +113,8 @@ namespace CodexUsageMeter
                 Require(Send(port, "POST " + prefix + "sleep HTTP/1.1", "X-Codex-Remote: 1", "Content-Length: 5").Status == 413, "an action with a body was accepted");
                 Require(Send(port, "POST " + prefix + "reboot HTTP/1.1", "X-Codex-Remote: 1").Status == 404, "an unknown action was accepted");
                 Require(Send(port, "POST " + prefix + "wake HTTP/1.1", "X-Codex-Remote: 1").Status == 404, "wake ran through the unsigned secret path");
+                Require(Send(port, "POST " + prefix + "restart HTTP/1.1", "X-Codex-Remote: 1").Status == 404, "restart ran through the unsigned secret path");
+                Require(Send(port, "POST " + prefix + "shutdown HTTP/1.1", "X-Codex-Remote: 1").Status == 404, "shut down ran through the unsigned secret path");
                 Require(Send(port, "GET " + prefix + "status HTTP/1.1", "X-Big: " + new string('a', 9000)).Status == 400, "an oversized header was accepted");
                 lock (actions) Require(actions.Count == 0, "a rejected request ran an action");
 
@@ -181,9 +183,24 @@ namespace CodexUsageMeter
                 Require(replay.Status == 409 && replay.Text == "{\"status\":\"replay\"}", "a replayed request was not refused: " + replay.Status);
                 Require(Send(port, "POST " + root + "wake HTTP/1.1", Signed("POST", root + "wake", now + 300, "wakenonce0000001", Token)).Status == 200, "a signed wake 300 s ahead was not accepted");
                 Require(Send(port, "POST " + root + "screen-on HTTP/1.1", Signed("POST", root + "screen-on", now, "screenonnonce001", Token)).Status == 200, "a signed screen on was not accepted");
+                foreach (string power in new[] { "restart", "shutdown" })
+                {
+                    string path = root + power;
+                    string[] signedPower = Signed("POST", path, now, power + "nonce00000001", Token);
+                    int before; lock (actions) before = actions.Count;
+                    Response otherPowerSecret = Send(port, "POST " + path + " HTTP/1.1", Signed("POST", path, now, power + "othersecret01", "ZZZZEfGhIjKlMnOpQrStUv"));
+                    Require(otherPowerSecret.Status == 404 && otherPowerSecret.Text == linkBody, "a " + power + " signed with another secret was accepted: " + otherPowerSecret.Text);
+                    Require(Send(port, "POST " + path + " HTTP/1.1", Signed("POST", root + "sleep", now, power + "sleepsigned01", Token)).Status == 404, "a signature for sleep ran " + power);
+                    Require(Send(port, "POST " + path + " HTTP/1.1", signedPower[0], signedPower[1], signedPower[2]).Status == 404, "a " + power + " without a signature was accepted");
+                    Require(Send(port, "POST " + path + " HTTP/1.1", signedPower[1], signedPower[2], signedPower[3]).Status == 403, "a signed " + power + " without the remote header was accepted");
+                    Require(Send(port, "GET " + path + " HTTP/1.1", signedPower).Status == 405, "GET ran a signed " + power);
+                    lock (actions) Require(actions.Count == before, "a rejected " + power + " ran an action");
+                    Require(Send(port, "POST " + path + " HTTP/1.1", signedPower).Status == 200, "a signed " + power + " was not accepted");
+                }
                 server.Token = "NewNewNewNewNewNewNewNe";
                 Require(Send(port, "POST " + root + "sleep HTTP/1.1", Signed("POST", root + "sleep", now, "afterrenewnonce1", Token)).Status == 404, "the old secret still signed after renewal");
-                lock (actions) Require(actions.Count == 3 && actions[0] == "sleep" && actions[1] == "wake" && actions[2] == "screen-on", "signed requests did not run exactly their actions: " + String.Join(",", actions));
+                lock (actions) Require(actions.Count == 5 && actions[0] == "sleep" && actions[1] == "wake" && actions[2] == "screen-on" && actions[3] == "restart" && actions[4] == "shutdown",
+                    "signed requests did not run exactly their actions: " + String.Join(",", actions));
             }
             const string armed = "HID 키보드 장치\r\nRealtek PCIe 2.5GbE Family Controller \r\nHID 규격 마우스 (001)\r\n\r\n";
             Require(PhoneRemoteWake.ListedArmed(armed, "Realtek PCIe 2.5GbE Family Controller") && !PhoneRemoteWake.ListedArmed(armed, "Realtek PCIe 2.5GbE Family Controller #2") &&
@@ -369,7 +386,7 @@ namespace CodexUsageMeter
                 if (wakeRequests >= 3) card = new PhoneRemoteWake.Card { Mac = asked.Mac, Name = asked.Name, Alias = asked.Alias, Wired = true, Armed = true, PatternWake = wakeRequests == 3 };
                 return wakeRequests == 2 ? 1 : 0;
             };
-            int screenOns = 0;
+            int screenOns = 0, restarts = 0, shutdowns = 0;
             Func<string> lastRouterCall = () => { lock (routerCalls) return routerCalls.Count == 0 ? "" : routerCalls[routerCalls.Count - 1]; };
             Window window = DashboardController.LoadWindow();
             CheckBox toggle = (CheckBox)window.FindName("PhoneRemoteCheckBox");
@@ -378,7 +395,7 @@ namespace CodexUsageMeter
             Process child = null;
             try
             {
-                using (PhoneRemoteSettings settings = new PhoneRemoteSettings(window, store, line => { }, () => { }, () => { }, () => screenOns++))
+                using (PhoneRemoteSettings settings = new PhoneRemoteSettings(window, store, line => { }, () => { }, () => { }, () => screenOns++, () => restarts++, () => shutdowns++))
                 {
                     Func<string> link = () => settings.PairLink ?? "";
                     settings.Enable();
@@ -433,6 +450,11 @@ namespace CodexUsageMeter
                     string onPath = "/s/" + id + "/screen-on";
                     Require(Send(port, "POST " + onPath + " HTTP/1.1", Signed("POST", onPath, DateTimeOffset.UtcNow.ToUnixTimeSeconds(), "lifecyclescreenon1", token())).Status == 200 &&
                         WaitFor(window, () => screenOns == 1), "a signed screen on did not turn the screen on");
+                    string restartPath = "/s/" + id + "/restart", shutdownPath = "/s/" + id + "/shutdown";
+                    Require(Send(port, "POST " + restartPath + " HTTP/1.1", Signed("POST", restartPath, DateTimeOffset.UtcNow.ToUnixTimeSeconds(), "lifecyclerestart01", token())).Status == 200 &&
+                        WaitFor(window, () => restarts == 1) && shutdowns == 0, "a signed restart did not run the restart action alone");
+                    Require(Send(port, "POST " + shutdownPath + " HTTP/1.1", Signed("POST", shutdownPath, DateTimeOffset.UtcNow.ToUnixTimeSeconds(), "lifecycleshutdown1", token())).Status == 200 &&
+                        WaitFor(window, () => shutdowns == 1) && restarts == 1, "a signed shut down did not run the shut down action alone");
                     external.IsChecked = true;
                     Require(WaitFor(window, () => (string)status(token())["publicHost"] == "203.0.113.7") && values[PhoneRemoteStore.ExternalKey] == "1" &&
                         lastRouterCall() == "open 127.0.0.1 " + port + " " + id && (int)status(token())["publicPort"] == 43132 && (int)status(token())["wakePort"] == 43132 &&

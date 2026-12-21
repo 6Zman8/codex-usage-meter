@@ -22,6 +22,8 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
@@ -37,6 +39,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -55,6 +58,8 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.sixzman8.codexremote.Addresses
 import io.github.sixzman8.codexremote.AppViewModel
@@ -71,6 +76,8 @@ import io.github.sixzman8.codexremote.RightButton
 import io.github.sixzman8.codexremote.Tone
 import io.github.sixzman8.codexremote.UpdateState
 import io.github.sixzman8.codexremote.clockSkewText
+import kotlinx.coroutines.async
+import kotlinx.coroutines.launch
 
 /** What only the activity can do: the QR scanner, the nearby devices permission, and the system installer. */
 class AppActions(
@@ -268,13 +275,28 @@ private fun MainScreen(
         BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
             // A new PC or a toggled button gets a fresh hold, so a hold never carries over to another PC or action.
             androidx.compose.runtime.key(selected.id) {
+                // A swipe shows 다시 시작 and 컴 종료 in the same two slots; the row goes back to the first page after each
+                // action and on every return to the foreground, so they never sit where 화면 끄기 and 절전 are expected.
+                val pages = rememberPagerState { 2 }
+                val pageScope = rememberCoroutineScope()
+                LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { pageScope.launch { pages.scrollToPage(0) } }
+                // Runs in this screen's scope, not the button's: a swipe disposes the button, and the row must still come back when the action ends.
+                val runAction: suspend (suspend () -> Boolean) -> Boolean = { action ->
+                    pageScope.async {
+                        try {
+                            action()
+                        } finally {
+                            pageScope.launch { pages.animateScrollToPage(0) }
+                        }
+                    }.await()
+                }
                 val leftButton: @Composable (Modifier) -> Unit = { m ->
                     androidx.compose.runtime.key(left) {
                         when (left) {
                             LeftButton.ScreenOff ->
-                                HoldButton(Icons.Monitor, "화면 끄기", Palette.Off, Palette.OffSoft, reachable, { onSend(selected, RemoteAction.ScreenOff) }, m)
+                                HoldButton(Icons.Monitor, "화면 끄기", Palette.Off, Palette.OffSoft, reachable, { runAction { onSend(selected, RemoteAction.ScreenOff) } }, m)
                             LeftButton.ScreenOn ->
-                                HoldButton(Icons.Monitor, "화면 켜기", Palette.Off, Palette.OffSoft, reachable, { onSend(selected, RemoteAction.ScreenOn) }, m)
+                                HoldButton(Icons.Monitor, "화면 켜기", Palette.Off, Palette.OffSoft, reachable, { runAction { onSend(selected, RemoteAction.ScreenOn) } }, m)
                         }
                     }
                 }
@@ -282,11 +304,11 @@ private fun MainScreen(
                     androidx.compose.runtime.key(right) {
                         when (right) {
                             RightButton.Sleep ->
-                                HoldButton(Icons.Moon, "절전", Palette.Sleep, Palette.SleepSoft, reachable, { onSend(selected, RemoteAction.Sleep) }, m)
+                                HoldButton(Icons.Moon, "절전", Palette.Sleep, Palette.SleepSoft, reachable, { runAction { onSend(selected, RemoteAction.Sleep) } }, m)
                             RightButton.Wake -> {
                                 val progress = "깨우는 중… ${wakingSeconds ?: 0}초 · 눌러서 취소"
                                 HoldButton(
-                                    Icons.Power, "절전 해제", Palette.Good, Palette.WakeSoft, !waking, { onWake(selected) }, m,
+                                    Icons.Power, "절전 해제", Palette.Good, Palette.WakeSoft, !waking, { runAction { onWake(selected) } }, m,
                                     disabledHint = progress, sendingHint = progress, doneHint = "깨어났습니다",
                                     onTap = if (waking) ({ onCancelWake(selected.id) }) else null,
                                 )
@@ -294,15 +316,26 @@ private fun MainScreen(
                         }
                     }
                 }
-                if (maxWidth > maxHeight) {
-                    Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        leftButton(Modifier.weight(1f).fillMaxHeight())
-                        rightButton(Modifier.weight(1f).fillMaxHeight())
-                    }
-                } else {
-                    Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        leftButton(Modifier.weight(1f).fillMaxWidth())
-                        rightButton(Modifier.weight(1f).fillMaxWidth())
+                val restartButton: @Composable (Modifier) -> Unit = { m ->
+                    HoldButton(Icons.Restart, "다시 시작", Palette.Off, Palette.OffSoft, reachable, { runAction { onSend(selected, RemoteAction.Restart) } }, m)
+                }
+                val shutdownButton: @Composable (Modifier) -> Unit = { m ->
+                    HoldButton(Icons.Power, "컴 종료", Palette.Bad, Palette.BadSoft, reachable, { runAction { onSend(selected, RemoteAction.Shutdown) } }, m)
+                }
+                val wide = maxWidth > maxHeight
+                HorizontalPager(pages, Modifier.fillMaxSize(), pageSpacing = 12.dp) { page ->
+                    val first = if (page == 0) leftButton else restartButton
+                    val second = if (page == 0) rightButton else shutdownButton
+                    if (wide) {
+                        Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            first(Modifier.weight(1f).fillMaxHeight())
+                            second(Modifier.weight(1f).fillMaxHeight())
+                        }
+                    } else {
+                        Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                            first(Modifier.weight(1f).fillMaxWidth())
+                            second(Modifier.weight(1f).fillMaxWidth())
+                        }
                     }
                 }
             }
