@@ -48,7 +48,7 @@ namespace CodexUsageMeter
             EmptyBindingEmail(root); report("PASS providers: a binding saved with an empty email re-reads the profile once, then polls send only usage");
             Renewal(root); report("PASS providers: encoded OAuth refresh contract, isolated atomic persistence and renewal blockers");
             ClaudePlanAndScopedLimits(root); report("PASS providers: Claude plan and Max level from the profile (hourly, manual, pre-plan binding, restart, renewal) and model-scoped weekly limits");
-            Errors(root); report("PASS providers: per-account failure isolation, 401, scope denial, 429 backoff with usage-only minute polling and kept last reading, timeout, cancellation and safe errors");
+            Errors(root); report("PASS providers: per-account failure isolation, 401, scope denial, 429 backoff, one usage request per three minute ticks, last reading and wait kept across restarts, timeout, cancellation and safe errors");
             RefreshRetry(root); report("PASS providers: parsed quota recovery, five-second Codex-only delay, per-invocation cap, concurrent accounts and preserved credentials/exclusions");
             LoginAndEnvironment(root); report("PASS providers: browser PKCE login, forged callback rejection, code exchange, plan detection, logout and nonblocking login");
             SwitchFiltering(root); report("PASS providers: Codex detection, synchronization and switching exclude retained non-Codex slots");
@@ -396,27 +396,27 @@ namespace CodexUsageMeter
                 Require(fixture.Requests.Count == 2 && fixture.Requests.All(r => r.AccessToken == "token-a") &&
                     fixture.Requests.Select(r => r.Url).SequenceEqual(new[] { ClaudeUsageAccount.ProfileEndpoint, ClaudeUsageAccount.UsageEndpoint }),
                     "Quota and identity must use the same isolated credential and exact endpoints.");
-                fixture.Now = Initial.AddSeconds(55);
+                fixture.Now = Initial.AddMinutes(3);
                 AccountSnapshot polled = account.RefreshAsync().GetAwaiter().GetResult();
                 Require(first.Email == "private@example.test" && polled.RemoteOrganizationId == Organization,
                     "The OAuth profile email/organization was not read, so the Chrome subscription date cannot be routed.");
                 Require(ClaudeUsageAccount.UsageEndpoint == "https://api.anthropic.com/api/oauth/usage?cedar_ember=1" &&
                     fixture.Requests.Count(r => r.Url.StartsWith("https://api.anthropic.com/api/oauth/usage")) == 2,
-                    "The minute poll must be exactly one usage request that includes the reset-credit inventory.");
+                    "A poll must be exactly one usage request that includes the reset-credit inventory.");
                 Require(polled.IdentityVerified && polled.RemoteAccountId == AccountA && polled.Email == first.Email && fixture.Requests.Count == 3 &&
-                    fixture.Requests.Last().Url == ClaudeUsageAccount.UsageEndpoint, "A minute poll of an unchanged sign-in must send only the usage request.");
+                    fixture.Requests.Last().Url == ClaudeUsageAccount.UsageEndpoint, "A poll of an unchanged sign-in must send only the usage request.");
                 UsageHistoryStore store = new UsageHistoryStore(Path.Combine(root, "h")); store.Record(first);
-                fixture.Now = Initial.AddMinutes(1); fixture.Save("rotated-token", Initial.AddHours(3));
+                fixture.Now = Initial.AddMinutes(4); fixture.Save("rotated-token", Initial.AddHours(3));
                 AccountSnapshot rotated = account.RefreshAsync().GetAwaiter().GetResult(); store.Record(rotated);
                 Require(rotated.HistoryKey == first.HistoryKey && store.Read(first.HistoryKey).Last().LastUtc == fixture.Now, "Token rotation changed account identity or observation time.");
-                fixture.Account = AccountB; fixture.Now = Initial.AddMinutes(2); fixture.Save("replacement", Initial.AddHours(4));
+                fixture.Account = AccountB; fixture.Now = Initial.AddMinutes(5); fixture.Save("replacement", Initial.AddHours(4));
                 AccountSnapshot replaced = account.RefreshAsync().GetAwaiter().GetResult(); store.Record(replaced);
                 Require(replaced.HistoryKey != first.HistoryKey && store.Read(replaced.HistoryKey).Single().FirstUtc == fixture.Now &&
-                    store.Read(first.HistoryKey).Last().LastUtc == Initial.AddMinutes(1), "Account replacement inherited old history.");
+                    store.Read(first.HistoryKey).Last().LastUtc == Initial.AddMinutes(4), "Account replacement inherited old history.");
                 AccountSnapshot codex = new AccountSnapshot { IsAuthenticated = true, ProviderId = "codex",
                     RemoteAccountId = replaced.RemoteAccountId, Email = replaced.Email, IdentityVerified = true };
                 Require(AccountProviders.DuplicateKey(codex) != AccountProviders.DuplicateKey(replaced), "Cross-provider email/identity marked duplicate.");
-                fixture.Now = Initial.AddMinutes(7); fixture.Profile = "{}"; File.Delete(Path.Combine(fixture.Root, "meter-identity.json"));
+                fixture.Now = Initial.AddMinutes(8); fixture.Profile = "{}"; File.Delete(Path.Combine(fixture.Root, "meter-identity.json"));
                 AccountSnapshot missing = account.RefreshAsync().GetAwaiter().GetResult();
                 Require(missing.ErrorKind == AccountErrorKind.IdentityUnavailable && missing.HistoryKey == null &&
                     missing.RateLimitsObservedAtUtc == default(DateTime), "Missing identity created a sample.");
@@ -424,8 +424,8 @@ namespace CodexUsageMeter
                 fixture.OnUsage = () => fixture.Save("changed-during-query", Initial.AddHours(3));
                 fixture.Save("before-concurrent-change", Initial.AddHours(3));
                 Require(account.RefreshAsync().GetAwaiter().GetResult().ErrorKind == AccountErrorKind.IdentityMismatch, "Concurrent credential replacement accepted.");
-                replaced.IdentityVerified = false; replaced.RateLimitsObservedAtUtc = Initial.AddMinutes(3); store.Record(replaced);
-                Require(store.Read(replaced.HistoryKey).Single().LastUtc == Initial.AddMinutes(2), "Unverified snapshot wrote history.");
+                replaced.IdentityVerified = false; replaced.RateLimitsObservedAtUtc = Initial.AddMinutes(6); store.Record(replaced);
+                Require(store.Read(replaced.HistoryKey).Single().LastUtc == Initial.AddMinutes(5), "Unverified snapshot wrote history.");
             }
             Fixture other = new Fixture(Path.Combine(root, "other-profile")); other.Save("other-profile-token", Initial.AddHours(2));
             using (ClaudeUsageAccount account = other.Create())
@@ -455,16 +455,17 @@ namespace CodexUsageMeter
                 Require(first.IdentityVerified && first.Email == "private@example.test" && first.RemoteOrganizationId == Organization &&
                     fixture.Requests.Select(r => r.Url).SequenceEqual(new[] { ClaudeUsageAccount.ProfileEndpoint, ClaudeUsageAccount.UsageEndpoint }) &&
                     (string)Object(File.ReadAllText(bindingPath))["email"] == "private@example.test", "An empty-email binding was not re-read once and saved with the email.");
-                for (int minute = 1; minute <= 2; minute++)
+                for (int poll = 1; poll <= 2; poll++)
                 {
-                    fixture.Now = Initial.AddMinutes(minute);
+                    fixture.Now = Initial.AddMinutes(3 * poll);
                     AccountSnapshot polled = account.RefreshAsync().GetAwaiter().GetResult();
-                    Require(polled.IdentityVerified && polled.Email == "private@example.test" && fixture.Requests.Count == 2 + minute &&
-                        fixture.Requests.Last().Url == ClaudeUsageAccount.UsageEndpoint, "A minute poll after the email repair re-read the profile.");
+                    Require(polled.IdentityVerified && polled.Email == "private@example.test" && fixture.Requests.Count == 2 + poll &&
+                        fixture.Requests.Last().Url == ClaudeUsageAccount.UsageEndpoint, "A poll after the email repair re-read the profile.");
                 }
             }
+            fixture.Now = Initial.AddMinutes(9);
             using (ClaudeUsageAccount restart = fixture.Create())
-                Require(restart.RefreshAsync().GetAwaiter().GetResult().Email == "private@example.test" &&
+                Require(restart.RefreshAsync().GetAwaiter().GetResult().Email == "private@example.test" && fixture.Requests.Count == 5 &&
                     fixture.Requests.Count(r => r.Url == ClaudeUsageAccount.ProfileEndpoint) == 1, "The repaired binding was read again after a restart.");
         }
 
@@ -487,8 +488,10 @@ namespace CodexUsageMeter
                     "Renewal lost unrelated metadata, binding or rotated credentials.");
                 Require(Directory.GetFiles(fixture.Root, "*.tmp").Length == 0, "Atomic persistence left temporary credentials.");
             }
+            fixture.Now = Initial.AddMinutes(8);
             using (ClaudeUsageAccount restart = fixture.Create())
-                Require(restart.RefreshAsync().GetAwaiter().GetResult().IdentityVerified, "Renewed isolated credentials failed after restart.");
+                Require(restart.RefreshAsync().GetAwaiter().GetResult().IdentityVerified && fixture.Requests.Last().Url == ClaudeUsageAccount.UsageEndpoint &&
+                    fixture.Requests.Last().AccessToken == "renewed-access", "Renewed isolated credentials failed after restart.");
             Fixture expired = new Fixture(Path.Combine(root, "unbound-expired")); expired.Save("expired", Initial.AddHours(-1));
             using (ClaudeUsageAccount account = expired.Create())
             {
@@ -561,20 +564,22 @@ namespace CodexUsageMeter
                 AccountSnapshot upgraded = account.RefreshAsync().GetAwaiter().GetResult();
                 Require(upgraded.IdentityVerified && upgraded.PlanType == "max" && upgraded.PlanTier == "20x" &&
                     fixture.Requests.Count(r => r.Url == ClaudeUsageAccount.ProfileEndpoint) == 2, "An upgrade under the same sign-in was not shown within the hour.");
-                fixture.Now = Initial.AddMinutes(62); fixture.Status = 429;
+                fixture.Now = Initial.AddMinutes(64); fixture.Status = 429;
                 AccountSnapshot limited = account.RefreshAsync().GetAwaiter().GetResult();
                 Require(limited.ErrorKind == AccountErrorKind.RateLimited && limited.PlanType == "max" && limited.PlanTier == "20x" && limited.ScopedLimits.Count == 1,
                     "Throttling dropped the plan level or the model limit of the last reading.");
                 fixture.Status = 200;
             }
+            fixture.Now = Initial.AddMinutes(67);
             using (ClaudeUsageAccount restart = fixture.Create())
             {
                 int profiles = fixture.Requests.Count(r => r.Url == ClaudeUsageAccount.ProfileEndpoint);
                 AccountSnapshot again = restart.RefreshAsync().GetAwaiter().GetResult();
-                Require(again.PlanType == "max" && again.PlanTier == "20x" && fixture.Requests.Count(r => r.Url == ClaudeUsageAccount.ProfileEndpoint) == profiles,
+                Require(again.RateLimitsObservedAtUtc == fixture.Now && again.PlanType == "max" && again.PlanTier == "20x" &&
+                    fixture.Requests.Count(r => r.Url == ClaudeUsageAccount.ProfileEndpoint) == profiles,
                     "After a restart the plan saved with the binding was not used, or the profile was read again.");
                 fixture.Profile = ClaudeProfile("claude_pro", "default_claude_ai"); fixture.Usage = ClaudeProUsage;
-                fixture.Now = Initial.AddMinutes(63); restart.ExpireCachedReading();
+                fixture.Now = Initial.AddMinutes(68); restart.ExpireCachedReading();
                 AccountSnapshot manual = restart.RefreshAsync().GetAwaiter().GetResult();
                 Require(manual.PlanType == "pro" && manual.PlanTier == null && manual.ScopedLimits.Count == 0, "A manual refresh kept the previous plan or model limit.");
             }
@@ -589,7 +594,7 @@ namespace CodexUsageMeter
                 Require(value.PlanType == "max" && value.PlanTier == "5x" && value.ScopedLimits.Single().Name == "Fable" &&
                     legacy.Requests.Select(r => r.Url).SequenceEqual(new[] { ClaudeUsageAccount.ProfileEndpoint, ClaudeUsageAccount.UsageEndpoint }),
                     "A binding saved before plan tracking kept the login-day plan.");
-                legacy.Now = Initial.AddMinutes(1);
+                legacy.Now = Initial.AddMinutes(3);
                 account.RefreshAsync().GetAwaiter().GetResult();
                 Require(legacy.Requests.Count == 3 && legacy.Requests.Last().Url == ClaudeUsageAccount.UsageEndpoint, "The repaired binding read the profile again.");
                 legacy.Account = AccountB; legacy.Profile = null; legacy.Now = Initial.AddMinutes(62);
@@ -626,8 +631,10 @@ namespace CodexUsageMeter
                     if (status == 429)
                     {
                         Require(error.RetryAfterUtc == Initial.AddMinutes(2), "Retry-After not honored.");
-                        account.RefreshAsync().GetAwaiter().GetResult();
+                        AccountSnapshot waiting = account.RefreshAsync().GetAwaiter().GetResult();
                         Require(fixture.Requests.Count == 1, "Backoff issued another request.");
+                        Require(waiting.ErrorKind == AccountErrorKind.RateLimited && waiting.IsAuthenticated && waiting.Primary == null &&
+                            waiting.RetryAfterUtc == Initial.AddMinutes(2), "A signed-in slot waiting for Claude asked for a login.");
                         fixture.Now = Initial.AddMinutes(2);
                         Require(account.RefreshAsync().GetAwaiter().GetResult().IdentityVerified, "Backoff never recovered.");
                     }
@@ -663,9 +670,99 @@ namespace CodexUsageMeter
                 int polls = busy.Requests.Count;
                 busy.Now = Initial.AddMinutes(21);
                 account.RefreshAsync().GetAwaiter().GetResult();
-                Require(busy.Requests.Count == polls, "After throttling the meter kept polling every minute.");
+                Require(busy.Requests.Count == polls, "Claude was polled again inside the poll interval after throttling.");
                 busy.Now = Initial.AddMinutes(21).AddSeconds(10); account.ExpireCachedReading();
                 Require(account.RefreshAsync().GetAwaiter().GetResult().RateLimitsObservedAtUtc == busy.Now, "A manual refresh reused the cached Claude reading.");
+            }
+            // One request per three minute ticks; a restart (an update) keeps the last reading and the wait instead of asking at once.
+            Fixture restarted = new Fixture(Path.Combine(root, "throttle-restart")); restarted.Save("token", Initial.AddHours(2)); restarted.RetryAfter = "0";
+            using (ClaudeUsageAccount account = restarted.Create())
+            {
+                account.RefreshAsync().GetAwaiter().GetResult();
+                for (int tick = 1; tick <= 30; tick++) { restarted.Now = Initial.AddMinutes(tick); account.RefreshAsync().GetAwaiter().GetResult(); }
+                Require(restarted.Requests.Count(r => r.Url == ClaudeUsageAccount.UsageEndpoint) == 11, "Claude was polled more often than every third minute tick.");
+            }
+            int sent = restarted.Requests.Count;
+            restarted.Now = Initial.AddMinutes(31);
+            using (ClaudeUsageAccount account = restarted.Create())
+            {
+                AccountSnapshot kept = account.RefreshAsync().GetAwaiter().GetResult();
+                Require(restarted.Requests.Count == sent && kept.IdentityVerified && kept.Primary.RemainingPercent == 75 && kept.Secondary.RemainingPercent == 60 &&
+                    kept.RateLimitsObservedAtUtc == Initial.AddMinutes(30) && kept.Primary.ResetsAt.Value.Kind == DateTimeKind.Local &&
+                    kept.Primary.ResetsAt.Value.ToUniversalTime() == new DateTime(2030, 1, 2, 16, 0, 0, DateTimeKind.Utc),
+                    "A restart inside the poll interval asked Claude again or changed the last reading.");
+                restarted.Now = Initial.AddMinutes(33); restarted.Status = 429;
+                Require(account.RefreshAsync().GetAwaiter().GetResult().RetryAfterUtc == Initial.AddMinutes(35), "The restarted meter did not poll or back off.");
+            }
+            restarted.Status = 200; restarted.Now = Initial.AddMinutes(34);
+            using (ClaudeUsageAccount account = restarted.Create())
+            {
+                AccountSnapshot waiting = account.RefreshAsync().GetAwaiter().GetResult();
+                Require(restarted.Requests.Count == sent + 1 && waiting.IsAuthenticated && waiting.ErrorKind == AccountErrorKind.RateLimited &&
+                    waiting.RetryAfterUtc == Initial.AddMinutes(35) && waiting.Primary.RemainingPercent == 75 && waiting.Secondary.RemainingPercent == 60 &&
+                    waiting.RateLimitsObservedAtUtc == Initial.AddMinutes(30) && waiting.HistoryKey == null && waiting.Error.Contains("받은 값을 표시"),
+                    "A restart during a Claude wait asked again or showed the card without its last values.");
+                restarted.Now = Initial.AddMinutes(35);
+                Require(account.RefreshAsync().GetAwaiter().GetResult().RateLimitsObservedAtUtc == restarted.Now && restarted.Requests.Count == sent + 2,
+                    "The restarted meter did not read again after the wait.");
+                restarted.Now = Initial.AddMinutes(38); restarted.Status = 429;
+                account.RefreshAsync().GetAwaiter().GetResult();
+            }
+            // A sign-in replaced while the meter runs (a Claude Code switch synchronized into the slot before a poll) or before it
+            // starts inherits neither the reading nor the wait, nor the backoff streak; it asks Claude itself at once.
+            restarted.Now = Initial.AddMinutes(39);
+            using (ClaudeUsageAccount account = restarted.Create())
+            {
+                Require(account.RefreshAsync().GetAwaiter().GetResult().RetryAfterUtc == Initial.AddMinutes(40) && restarted.Requests.Count == sent + 3,
+                    "The same sign-in did not keep its wait after a restart.");
+                restarted.Save("other-token", Initial.AddHours(2)); account.ExpireCachedReading();
+                AccountSnapshot other = account.RefreshAsync().GetAwaiter().GetResult();
+                Require(restarted.Requests.Count == sent + 4 && restarted.Requests.Last().AccessToken == "other-token" &&
+                    other.ErrorKind == AccountErrorKind.RateLimited && other.RetryAfterUtc == Initial.AddMinutes(41) && other.Primary == null &&
+                    other.RemoteAccountId == null, "A sign-in replaced after the start inherited the old wait, backoff or reading.");
+            }
+            restarted.Save("third-token", Initial.AddHours(2)); restarted.Now = Initial.AddMinutes(40);
+            using (ClaudeUsageAccount account = restarted.Create())
+            {
+                AccountSnapshot third = account.RefreshAsync().GetAwaiter().GetResult();
+                Require(restarted.Requests.Count == sent + 5 && restarted.Requests.Last().AccessToken == "third-token" &&
+                    third.ErrorKind == AccountErrorKind.RateLimited && third.Primary == null, "A sign-in replaced before the start inherited the stored wait.");
+            }
+            string statePath = Path.Combine(restarted.Root, "meter-usage.json");
+            File.WriteAllText(statePath, "{not json");
+            restarted.Status = 200; restarted.Now = Initial.AddMinutes(41);
+            using (ClaudeUsageAccount account = restarted.Create())
+                Require(account.RefreshAsync().GetAwaiter().GetResult().RateLimitsObservedAtUtc == restarted.Now, "A damaged meter-usage.json blocked the poll.");
+            // Parseable states with damaged parts are ignored as a whole: no exception, no stored reading and no stored wait.
+            restarted.Now = Initial.AddMinutes(44); restarted.Status = 429;
+            using (ClaudeUsageAccount account = restarted.Create()) account.RefreshAsync().GetAwaiter().GetResult();
+            string valid = File.ReadAllText(statePath);
+            Func<Action<Dictionary<string, object>>, string> damage = change => {
+                Dictionary<string, object> state = Object(valid); change(state); return new JavaScriptSerializer().Serialize(state); };
+            Func<Dictionary<string, object>, Dictionary<string, object>> stored = state => (Dictionary<string, object>)state["Reading"];
+            restarted.Now = Initial.AddMinutes(45);
+            foreach (string text in new[] { "null", "[]", "{\"Reading\":5}",
+                damage(state => stored(state)["ResetCredits"] = new object[] { null }), damage(state => stored(state)["ScopedLimits"] = new object[] { null }),
+                damage(state => stored(state)["ModelShares"] = new object[] { null }),
+                damage(state => ((Dictionary<string, object>)stored(state)["Primary"])["RemainingPercent"] = 500),
+                damage(state => stored(state)["Primary"] = "75"), damage(state => state["RetryAtUtc"] = "soon"), damage(state => state["RateLimitStreak"] = -1) })
+            {
+                File.WriteAllText(statePath, text);
+                int before = restarted.Requests.Count;
+                using (ClaudeUsageAccount account = restarted.Create())
+                {
+                    AccountSnapshot value = account.RefreshAsync().GetAwaiter().GetResult();
+                    Require(restarted.Requests.Count == before + 1 && value.ErrorKind == AccountErrorKind.RateLimited && value.Primary == null,
+                        "A damaged meter-usage.json broke the account or was partly used: " + text);
+                }
+            }
+            File.WriteAllText(statePath, valid);
+            int unchanged = restarted.Requests.Count;
+            using (ClaudeUsageAccount account = restarted.Create())
+            {
+                AccountSnapshot value = account.RefreshAsync().GetAwaiter().GetResult();
+                Require(restarted.Requests.Count == unchanged && value.ErrorKind == AccountErrorKind.RateLimited && value.Primary.RemainingPercent == 75,
+                    "The undamaged state was not restored.");
             }
             // Mixdog's cached reading stands in for own polls only once it agrees with an own reading of the same login.
             Fixture mixdog = new Fixture(Path.Combine(root, "mixdog-share")); mixdog.Save("token", Initial.AddHours(2)); mixdog.RetryAfter = "0";
@@ -696,23 +793,32 @@ namespace CodexUsageMeter
                 AccountSnapshot waiting = account.RefreshAsync().GetAwaiter().GetResult();
                 Require(mixdog.Requests.Count == polls + 1 && waiting.ErrorKind == AccountErrorKind.RateLimited && waiting.Primary.RemainingPercent == 64,
                     "Mixdog's reading was not shown during the wait.");
+                // A restart during the wait shows what the card showed, not the older own reading.
+                using (ClaudeUsageAccount restart = mixdog.Create(null, cache))
+                {
+                    mixdog.Now = Initial.AddMinutes(5).AddSeconds(10);
+                    AccountSnapshot again = restart.RefreshAsync().GetAwaiter().GetResult();
+                    Require(mixdog.Requests.Count == polls + 1 && again.ErrorKind == AccountErrorKind.RateLimited && again.Primary.RemainingPercent == 64 &&
+                        again.RateLimitsObservedAtUtc == Initial.AddMinutes(5).AddSeconds(-5) && again.RetryAfterUtc == Initial.AddMinutes(6),
+                        "A restart during the wait showed an older reading than the card.");
+                }
                 // Without the running 5-hour window the reading belongs to another account.
                 WriteMixdog(cache, MixdogRoute("x", Initial.AddMinutes(5).AddSeconds(30), null, null, 43, "2030-01-09T09:00:10Z"));
                 mixdog.Now = Initial.AddMinutes(5).AddSeconds(40);
                 AccountSnapshot missing = account.RefreshAsync().GetAwaiter().GetResult();
                 Require(mixdog.Requests.Count == polls + 1 && missing.Primary != null && missing.Primary.RemainingPercent == 64,
                     "A reading without the running 5-hour window was shown.");
-                mixdog.Status = 200; mixdog.Now = Initial.AddMinutes(6).AddSeconds(10);
+                mixdog.Status = 200; mixdog.Now = Initial.AddMinutes(7).AddSeconds(50);
                 Require(account.RefreshAsync().GetAwaiter().GetResult().RateLimitsObservedAtUtc == mixdog.Now && mixdog.Requests.Count == polls + 2,
                     "An unbound login did not read itself after the wait.");
-                WriteMixdog(cache, MixdogRoute("x", Initial.AddMinutes(6).AddSeconds(20), 25, "2030-01-02T15:30:20Z", 40, "2030-01-09T09:00:10Z"));
-                mixdog.Now = Initial.AddMinutes(6).AddSeconds(30);
-                Require(account.RefreshAsync().GetAwaiter().GetResult().RateLimitsObservedAtUtc == Initial.AddMinutes(6).AddSeconds(20) &&
+                WriteMixdog(cache, MixdogRoute("x", Initial.AddMinutes(8), 25, "2030-01-02T15:30:20Z", 40, "2030-01-09T09:00:10Z"));
+                mixdog.Now = Initial.AddMinutes(8).AddSeconds(10);
+                Require(account.RefreshAsync().GetAwaiter().GetResult().RateLimitsObservedAtUtc == Initial.AddMinutes(8) &&
                     mixdog.Requests.Count == polls + 2, "Binding did not resume after an agreeing reading.");
                 // A reading of another week is another account: not shown, and binding starts over.
-                WriteMixdog(cache, MixdogRoute("x", Initial.AddMinutes(7), 50, "2030-01-02T15:30:20Z", 43, "2030-01-16T09:00:10Z"));
-                mixdog.Now = Initial.AddMinutes(7).AddSeconds(10);
-                Require(account.RefreshAsync().GetAwaiter().GetResult().RateLimitsObservedAtUtc == Initial.AddMinutes(6).AddSeconds(20) &&
+                WriteMixdog(cache, MixdogRoute("x", Initial.AddMinutes(8).AddSeconds(30), 50, "2030-01-02T15:30:20Z", 43, "2030-01-16T09:00:10Z"));
+                mixdog.Now = Initial.AddMinutes(8).AddSeconds(40);
+                Require(account.RefreshAsync().GetAwaiter().GetResult().RateLimitsObservedAtUtc == Initial.AddMinutes(8) &&
                     mixdog.Requests.Count == polls + 2, "A Mixdog reading of another week was shown.");
             }
             // Two Mixdog accounts that could both be this login: neither is used. Fresh readings never pass the own refresh deadline.
@@ -725,17 +831,34 @@ namespace CodexUsageMeter
                 int polls = twin.Requests.Count;
                 WriteMixdog(twinCache, MixdogRoute("x", Initial.AddSeconds(30), 25, "2030-01-02T14:10:20Z", 40, "2030-01-09T06:00:10Z"),
                     MixdogRoute("y", Initial.AddMinutes(-20), 20, "2030-01-02T14:11:00Z", 38, "2030-01-09T06:00:00Z"));
-                twin.Now = Initial.AddMinutes(1);
+                twin.Now = Initial.AddMinutes(3);
                 Require(account.RefreshAsync().GetAwaiter().GetResult().RateLimitsObservedAtUtc == twin.Now && twin.Requests.Count == polls + 1,
                     "An ambiguous Mixdog reading replaced the own poll.");
-                WriteMixdog(twinCache, MixdogRoute("x", Initial.AddMinutes(1).AddSeconds(20), 25, "2030-01-02T14:10:20Z", 40, "2030-01-09T06:00:10Z"));
-                twin.Now = Initial.AddMinutes(2);
-                Require(account.RefreshAsync().GetAwaiter().GetResult().RateLimitsObservedAtUtc == Initial.AddMinutes(1).AddSeconds(20) &&
+                WriteMixdog(twinCache, MixdogRoute("x", Initial.AddMinutes(3).AddSeconds(20), 25, "2030-01-02T14:10:20Z", 40, "2030-01-09T06:00:10Z"));
+                twin.Now = Initial.AddMinutes(4);
+                Require(account.RefreshAsync().GetAwaiter().GetResult().RateLimitsObservedAtUtc == Initial.AddMinutes(3).AddSeconds(20) &&
                     twin.Requests.Count == polls + 1, "An agreeing Mixdog reading was not used.");
-                WriteMixdog(twinCache, MixdogRoute("x", Initial.AddMinutes(11).AddSeconds(5), 26, "2030-01-02T14:10:20Z", 40, "2030-01-09T06:00:10Z"));
-                twin.Now = Initial.AddMinutes(11).AddSeconds(10);
+                WriteMixdog(twinCache, MixdogRoute("x", Initial.AddMinutes(13).AddSeconds(5), 26, "2030-01-02T14:10:20Z", 40, "2030-01-09T06:00:10Z"));
+                twin.Now = Initial.AddMinutes(13).AddSeconds(10);
                 Require(account.RefreshAsync().GetAwaiter().GetResult().RateLimitsObservedAtUtc == twin.Now && twin.Requests.Count == polls + 2,
                     "Mixdog's readings postponed the own refresh past its deadline.");
+            }
+            // Once a replaced sign-in has read Claude itself, the previous sign-in's wait does not mark Mixdog's reading as throttled.
+            Fixture replaced = new Fixture(Path.Combine(root, "mixdog-replaced")); replaced.Save("token-a", Initial.AddHours(2)); replaced.RetryAfter = "0";
+            string replacedCache = Path.Combine(replaced.Root, "mixdog-cache.json");
+            using (ClaudeUsageAccount account = replaced.Create(null, replacedCache))
+            {
+                account.RefreshAsync().GetAwaiter().GetResult();
+                replaced.Now = Initial.AddMinutes(3); replaced.Status = 429;
+                Require(account.RefreshAsync().GetAwaiter().GetResult().RetryAfterUtc == Initial.AddMinutes(5), "The first sign-in was not throttled.");
+                replaced.Status = 200; replaced.Save("token-b", Initial.AddHours(2)); replaced.Now = Initial.AddMinutes(3).AddSeconds(10);
+                Require(account.RefreshAsync().GetAwaiter().GetResult().RateLimitsObservedAtUtc == replaced.Now, "The replaced sign-in did not read itself.");
+                WriteMixdog(replacedCache, MixdogRoute("x", Initial.AddMinutes(3).AddSeconds(20), 25, "2030-01-02T16:00:10Z", 40, "2030-01-09T12:00:10Z"));
+                replaced.Now = Initial.AddMinutes(3).AddSeconds(30);
+                AccountSnapshot adopted = account.RefreshAsync().GetAwaiter().GetResult();
+                Require(adopted.RateLimitsObservedAtUtc == Initial.AddMinutes(3).AddSeconds(20) && adopted.ErrorKind == AccountErrorKind.None &&
+                    adopted.RetryAfterUtc == null && String.IsNullOrEmpty(adopted.Error),
+                    "Mixdog's reading for a replaced sign-in showed the previous sign-in's wait.");
             }
             Require(MixdogUsageShare.Read(Path.Combine(root, "absent-mixdog.json")).Count == 0, "A missing Mixdog cache produced readings.");
             File.WriteAllText(Path.Combine(root, "broken-mixdog.json"), "{not json");
@@ -816,7 +939,8 @@ namespace CodexUsageMeter
                 Require(account.RefreshAsync().GetAwaiter().GetResult().IdentityVerified, "Completed browser login did not become usable.");
                 account.LogoutAsync().GetAwaiter().GetResult();
                 Require(!File.Exists(login.CredentialPath) &&
-                    account.RefreshAsync().GetAwaiter().GetResult().ErrorKind == AccountErrorKind.LoginRequired, "Logout kept the sign-in.");
+                    account.RefreshAsync().GetAwaiter().GetResult().ErrorKind == AccountErrorKind.LoginRequired &&
+                    !File.Exists(Path.Combine(login.Root, "meter-usage.json")), "Logout kept the sign-in or its last reading.");
             }
             using (ClaudeUsageAccount account = login.Create())
             {

@@ -1,1 +1,1 @@
-Adds restart and shut down to the phone remote on a swipeable second page.
+Claude usage is checked about every 3 minutes and keeps its last values across restarts.

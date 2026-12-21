@@ -182,13 +182,12 @@ namespace CodexUsageMeter
         internal const string UsageEndpoint = "https://api.anthropic.com/api/oauth/usage?cedar_ember=1";
         private const int MaximumResets = 50;
         private const int MaximumBytes = 1024 * 1024;
-        // One usage request per minute tick; under the 60-second timer so tick jitter never skips a poll.
-        internal static readonly TimeSpan PollInterval = TimeSpan.FromSeconds(50);
-        // The usage endpoint throttles per account with 429 and Retry-After: 0. The budget is shared with every
-        // client of the same account (Mixdog polls it while in use), so after a 429 the meter polls less often.
+        // One usage request per three 60-second ticks. Polled every minute, the usage endpoint answered 429 within 7-30 minutes,
+        // again and again; at this pace it held. Under 180 s so tick jitter never skips a poll and the tray/widget 3-minute
+        // staleness never trips between polls.
+        internal static readonly TimeSpan PollInterval = TimeSpan.FromSeconds(170);
+        // The usage endpoint throttles with 429 and Retry-After: 0; other clients of the same account (Mixdog) may poll it too.
         private static readonly TimeSpan FirstBackoff = TimeSpan.FromMinutes(2), MaximumBackoff = TimeSpan.FromMinutes(10);
-        // Under three 60-second ticks, so the tray/widget 3-minute staleness never trips between busy polls.
-        internal static readonly TimeSpan BusyPollInterval = TimeSpan.FromSeconds(170), BusyPeriod = TimeSpan.FromMinutes(30);
         // A shared reading older than this is not used; the meter's own poll is then due anyway.
         private static readonly TimeSpan SharedMaximumAge = TimeSpan.FromMinutes(10);
         // Shared readings replace own polls for at most this long, so the own reading and its extras are read again.
@@ -202,7 +201,6 @@ namespace CodexUsageMeter
         private static readonly Dictionary<string, AccountSnapshot> Verified = new Dictionary<string, AccountSnapshot>(StringComparer.OrdinalIgnoreCase);
         private readonly string _sharedPath;
         private bool _manual;
-        private DateTime _busyUntil;
         // _ownGood is the meter's own last verified reading; _sharedAccount is the Mixdog account bound to it.
         private AccountSnapshot _ownGood;
         private string _sharedAccount;
@@ -215,6 +213,8 @@ namespace CodexUsageMeter
         private Task _login;
         private string _loginUrl;
         private DateTime _retryAt, _nextPoll;
+        // The sign-in the slot held when the server asked for the current wait.
+        private string _retryCredentialHash;
         private int _rateLimitStreak;
         private AccountSnapshot _lastGood;
         private string _lastGoodCredentials;
@@ -230,7 +230,7 @@ namespace CodexUsageMeter
         internal ClaudeUsageAccount(string profileRoot, Func<ClaudeRequest, CancellationToken, Task<ClaudeResponse>> transport, Func<DateTime> now)
             : this(profileRoot, transport, now, null) { }
         internal ClaudeUsageAccount(string profileRoot, Func<ClaudeRequest, CancellationToken, Task<ClaudeResponse>> transport, Func<DateTime> now, string sharedPath)
-        { ProfileRoot = Path.GetFullPath(profileRoot); _transport = transport; _now = now; _sharedPath = sharedPath; }
+        { ProfileRoot = Path.GetFullPath(profileRoot); _transport = transport; _now = now; _sharedPath = sharedPath; RestoreState(); }
 
         private sealed class Credentials
         {
@@ -320,19 +320,25 @@ namespace CodexUsageMeter
         }
 
         // Mixdog's reading replaces own polls until a poll interval after it, never past the own refresh deadline.
-        private AccountSnapshot Adopt(SharedClaudeReading reading)
+        private AccountSnapshot Adopt(SharedClaudeReading reading, string raw)
         {
             _lastGood = FromShared(reading);
-            DateTime next = reading.ObservedUtc + PollInterval, deadline = _ownGood.RateLimitsObservedAtUtc + OwnRefreshInterval;
-            if (next > deadline) next = deadline;
-            if (next > _nextPoll) _nextPoll = next;
-            if (_now() >= _retryAt) return _lastGood;
+            PostponePoll(reading.ObservedUtc);
+            SaveState();
+            if (!Waits(raw)) return _lastGood;
             // During a server-requested wait the reading is shown together with the wait.
             AccountSnapshot waiting = FromShared(reading);
             waiting.ErrorKind = AccountErrorKind.RateLimited; waiting.RetryAfterUtc = _retryAt;
             waiting.Error = "Claude 요청 제한으로 " + _retryAt.ToLocalTime().ToString("HH:mm") + " 이후 다시 확인합니다. Mixdog이 " +
                 reading.ObservedUtc.ToLocalTime().ToString("HH:mm") + "에 받은 값을 표시합니다.";
             return waiting;
+        }
+
+        private void PostponePoll(DateTime sharedObservedUtc)
+        {
+            DateTime next = sharedObservedUtc + PollInterval, deadline = _ownGood.RateLimitsObservedAtUtc + OwnRefreshInterval;
+            if (next > deadline) next = deadline;
+            if (next > _nextPoll) _nextPoll = next;
         }
 
         private void RememberOwn(AccountSnapshot snapshot)
@@ -349,12 +355,122 @@ namespace CodexUsageMeter
 
         private void Forget()
         {
+            bool had = _ownGood != null;
             _lastGood = null; _ownGood = null; _sharedAccount = null;
             lock (Verified) Verified.Remove(ProfileRoot);
+            if (had) SaveState();
         }
 
         private string CredentialPath { get { return Path.Combine(ProfileRoot, ".credentials.json"); } }
         private string BindingPath { get { return Path.Combine(ProfileRoot, "meter-identity.json"); } }
+        // The reading the card shows (with the own reading it rests on) and the server-requested wait outlive a restart
+        // (an update or a new Windows session), each for the exact sign-in it belongs to, so a restart neither asks Claude
+        // again inside the poll interval or the wait nor shows the card without values while it waits.
+        private string StatePath { get { return Path.Combine(ProfileRoot, "meter-usage.json"); } }
+
+        private sealed class SavedState
+        {
+            public string CredentialHash { get; set; }
+            public AccountSnapshot Reading { get; set; }
+            // A newer verified Mixdog reading shown instead of Reading; null when Reading is shown.
+            public AccountSnapshot Shown { get; set; }
+            public string WaitCredentialHash { get; set; }
+            public DateTime RetryAtUtc { get; set; }
+            public int RateLimitStreak { get; set; }
+        }
+
+        private void SaveState()
+        {
+            SavedState state = new SavedState { WaitCredentialHash = _retryCredentialHash, RetryAtUtc = _retryAt, RateLimitStreak = _rateLimitStreak };
+            if (_ownGood != null && _lastGoodCredentials != null)
+            {
+                state.CredentialHash = Hash(_lastGoodCredentials); state.Reading = Stored(_ownGood);
+                if (_lastGood != null && !Object.ReferenceEquals(_lastGood, _ownGood)) state.Shown = Stored(_lastGood);
+            }
+            try { AtomicWrite(StatePath, new JavaScriptSerializer().Serialize(state)); }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+
+        // Only the provider's own fields; the dashboard adds subscription and statistics to the snapshots it receives.
+        private static AccountSnapshot Stored(AccountSnapshot reading)
+        {
+            return new AccountSnapshot {
+                ProviderId = reading.ProviderId, UpdatedAt = reading.UpdatedAt, IsAuthenticated = true, IdentityVerified = true, Email = reading.Email,
+                PlanType = reading.PlanType, PlanTier = reading.PlanTier, RemoteAccountId = reading.RemoteAccountId, RemoteOrganizationId = reading.RemoteOrganizationId,
+                HistoryKey = reading.HistoryKey, RateLimitsObservedAtUtc = reading.RateLimitsObservedAtUtc, Primary = reading.Primary, Secondary = reading.Secondary,
+                ModelShares = reading.ModelShares, ScopedLimits = reading.ScopedLimits, ResetCredits = reading.ResetCredits,
+                ResetCreditCount = reading.ResetCreditCount, ResetCreditsNote = reading.ResetCreditsNote, UsageError = reading.UsageError };
+        }
+
+        // A server-requested wait holds only for the sign-in that was throttled: a sign-in replaced since (a new login,
+        // a Claude Code switch synchronized into the slot) asks at once.
+        private bool Waits(string raw) { return raw != null && _now() < _retryAt && Hash(raw) == _retryCredentialHash; }
+
+        // The slot's sign-in a server wait belongs to; null when it cannot be read.
+        private string SignInHash()
+        {
+            try { string raw = ReadOptional(CredentialPath); return raw == null ? null : Hash(raw); }
+            catch (AccountProviderException) { return null; }
+            catch (IOException) { return null; }
+            catch (UnauthorizedAccessException) { return null; }
+        }
+
+        private static bool Readable(RateWindow window)
+        {
+            return window != null && !String.IsNullOrWhiteSpace(window.Name) && window.DurationMinutes > 0 &&
+                window.UsedPercent >= 0 && window.UsedPercent <= 100 && window.RemainingPercent >= 0 && window.RemainingPercent <= 100;
+        }
+
+        // A stored reading in the shape the meter writes, with its instants counting down against local time again; else null.
+        private static AccountSnapshot Restored(AccountSnapshot reading, DateTime now)
+        {
+            if (reading == null || reading.ProviderId != AccountProviders.Claude.Id || !reading.IdentityVerified || String.IsNullOrEmpty(reading.HistoryKey) ||
+                reading.RateLimitsObservedAtUtc <= Epoch || reading.RateLimitsObservedAtUtc > now.AddMinutes(1) ||
+                (reading.Primary == null && reading.Secondary == null) || (reading.Primary != null && !Readable(reading.Primary)) ||
+                (reading.Secondary != null && !Readable(reading.Secondary)) || (reading.ScopedLimits != null && !reading.ScopedLimits.All(Readable)) ||
+                (reading.ModelShares != null && reading.ModelShares.Any(share => share == null || String.IsNullOrWhiteSpace(share.Name) ||
+                    !(share.Percent >= 0 && share.Percent <= 100))) ||
+                (reading.ResetCredits != null && reading.ResetCredits.Any(credit => credit == null)) ||
+                (reading.ResetCreditCount.HasValue && reading.ResetCreditCount.Value < 0)) return null;
+            reading.UpdatedAt = reading.UpdatedAt.ToLocalTime();
+            foreach (RateWindow window in new[] { reading.Primary, reading.Secondary }.Concat(reading.ScopedLimits ?? new List<RateWindow>()))
+                if (window != null && window.ResetsAt.HasValue) window.ResetsAt = window.ResetsAt.Value.ToLocalTime();
+            foreach (ResetCreditInfo credit in reading.ResetCredits ?? new List<ResetCreditInfo>())
+            {
+                if (credit.GrantedAt.HasValue) credit.GrantedAt = credit.GrantedAt.Value.ToLocalTime();
+                if (credit.ExpiresAt.HasValue) credit.ExpiresAt = credit.ExpiresAt.Value.ToLocalTime();
+            }
+            return reading;
+        }
+
+        // A missing, damaged or reshaped state is ignored as a whole and the meter starts like before; nothing is applied
+        // unless every stored part reads back in the shape the meter writes.
+        private void RestoreState()
+        {
+            try
+            {
+                string text = ReadOptional(StatePath), raw = ReadOptional(CredentialPath);
+                if (text == null || raw == null) return;
+                SavedState state = new JavaScriptSerializer { MaxJsonLength = MaximumBytes }.Deserialize<SavedState>(text);
+                DateTime now = _now();
+                if (state == null || state.RateLimitStreak < 0) return;
+                AccountSnapshot own = state.Reading == null ? null : Restored(state.Reading, now);
+                AccountSnapshot shown = state.Shown == null ? own : Restored(state.Shown, now);
+                if ((state.Reading != null && own == null) || (state.Shown != null && (shown == null || own == null ||
+                    shown.HistoryKey != own.HistoryKey || shown.RateLimitsObservedAtUtc < own.RateLimitsObservedAtUtc))) return;
+                string signIn = Hash(raw);
+                // A wait beyond the one-day bound of Retry-After comes from a changed clock.
+                if (state.WaitCredentialHash == signIn && state.RetryAtUtc <= now.AddDays(1))
+                { _retryAt = state.RetryAtUtc; _rateLimitStreak = state.RateLimitStreak; _retryCredentialHash = signIn; }
+                if (own == null || state.CredentialHash != signIn) return;
+                RememberOwn(own); _lastGood = shown; _lastGoodCredentials = raw;
+                _nextPoll = own.RateLimitsObservedAtUtc + PollInterval;
+                if (!Object.ReferenceEquals(shown, own)) PostponePoll(shown.RateLimitsObservedAtUtc);
+            }
+            // Construction must not fail on this cache; any unreadable shape is the same as no cache.
+            catch (Exception) { }
+        }
 
         public async Task<AccountSnapshot> RefreshAsync()
         {
@@ -371,15 +487,20 @@ namespace CodexUsageMeter
                 if (raw == null)
                     throw Fault(AccountErrorKind.LoginRequired, "연결에서 Claude 구독 계정으로 로그인해 주세요.");
                 if (raw == _terminalCredentials && _terminalError != null) throw _terminalError;
-                bool sameLogin = _ownGood != null && raw == _lastGoodCredentials, waiting = _now() < _retryAt;
+                bool sameLogin = _ownGood != null && raw == _lastGoodCredentials, waiting = Waits(raw);
                 // Mixdog's reading of this login costs no request and replaces own polls up to the own refresh deadline;
                 // a manual refresh asks the server itself unless the server told the meter to wait.
                 if (sameLogin && (waiting || (!manual && _now() < _ownGood.RateLimitsObservedAtUtc + OwnRefreshInterval)))
                 {
                     SharedClaudeReading shared = SharedReading();
-                    if (shared != null) return Adopt(shared);
+                    if (shared != null) return Adopt(shared, raw);
                 }
-                if (waiting) throw Fault(AccountErrorKind.RateLimited, "Claude 요청이 많아 잠시 대기합니다. " + _retryAt.ToLocalTime().ToString("HH:mm") + " 이후 자동으로 다시 확인합니다.");
+                if (waiting)
+                {
+                    // Still signed in while the server makes the meter wait: the card keeps its account line, not a login prompt.
+                    ParseCredentials(raw); snapshot.IsAuthenticated = true;
+                    throw Fault(AccountErrorKind.RateLimited, "Claude 요청이 많아 잠시 대기합니다. " + _retryAt.ToLocalTime().ToString("HH:mm") + " 이후 자동으로 다시 확인합니다.");
+                }
                 // Between polls the last verified reading is reused; a changed sign-in is read at once.
                 if (sameLogin && _now() < _nextPoll) return _lastGood;
                 Credentials credentials = ParseCredentials(raw);
@@ -418,7 +539,8 @@ namespace CodexUsageMeter
                 if (snapshot.Primary == null && snapshot.Secondary == null)
                     snapshot.UsageError = "Claude가 유효한 단기·주간 한도를 제공하지 않았습니다.";
                 RememberOwn(snapshot); _lastGoodCredentials = raw; _rateLimitStreak = 0;
-                _nextPoll = observed + (observed < _busyUntil ? BusyPollInterval : PollInterval);
+                _nextPoll = observed + PollInterval;
+                SaveState();
             }
             catch (Exception error)
             {
@@ -431,11 +553,11 @@ namespace CodexUsageMeter
                 if (raw != null && (safe.Kind == AccountErrorKind.LoginRequired || safe.Kind == AccountErrorKind.ScopeDenied ||
                     safe.Kind == AccountErrorKind.RenewalBlocked || safe.Kind == AccountErrorKind.IdentityMismatch))
                 { _terminalCredentials = raw; _terminalError = safe; }
-                snapshot.RetryAfterUtc = _retryAt > _now() ? (DateTime?)_retryAt : null;
+                snapshot.RetryAfterUtc = Waits(raw) ? (DateTime?)_retryAt : null;
                 if (safe.Kind == AccountErrorKind.RateLimited && raw == _lastGoodCredentials && _ownGood != null)
                 {
                     SharedClaudeReading shared = SharedReading();
-                    if (shared != null) return Adopt(shared);
+                    if (shared != null) return Adopt(shared, raw);
                 }
                 if (safe.Kind != AccountErrorKind.RateLimited || raw != _lastGoodCredentials) Forget();
                 else if (_lastGood != null)
@@ -449,8 +571,8 @@ namespace CodexUsageMeter
                     snapshot.ModelShares = _lastGood.ModelShares; snapshot.ScopedLimits = _lastGood.ScopedLimits;
                     snapshot.ResetCredits = _lastGood.ResetCredits; snapshot.ResetCreditCount = _lastGood.ResetCreditCount;
                     snapshot.ResetCreditsNote = _lastGood.ResetCreditsNote;
-                    snapshot.Error = "Claude 요청 제한으로 " + _lastGood.RateLimitsObservedAtUtc.ToLocalTime().ToString("HH:mm") +
-                        "에 받은 값을 표시합니다. " + _retryAt.ToLocalTime().ToString("HH:mm") + " 이후 다시 확인합니다.";
+                    snapshot.Error = "Claude 요청 제한으로 " + _lastGood.RateLimitsObservedAtUtc.ToLocalTime().ToString("HH:mm") + "에 받은 값을 표시합니다. " +
+                        (snapshot.RetryAfterUtc.HasValue ? snapshot.RetryAfterUtc.Value.ToLocalTime().ToString("HH:mm") + " 이후" : "잠시 후") + " 다시 확인합니다.";
                 }
             }
             finally { if (entered) _gate.Release(); }
@@ -468,7 +590,7 @@ namespace CodexUsageMeter
                 ClaudeLoopbackLogin browser = new ClaudeLoopbackLogin(OAuthClientId);
                 _loginCancellation = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
                 _loginCancellation.CancelAfter(TimeSpan.FromMinutes(10));
-                _terminalCredentials = null; _terminalError = null; _retryAt = default(DateTime);
+                _terminalCredentials = null; _terminalError = null; _retryAt = default(DateTime); SaveState();
                 _loginUrl = browser.AuthorizeUrl;
                 _login = CompleteLoginAsync(browser, _loginCancellation.Token);
                 return LoginPrompt();
@@ -544,6 +666,8 @@ namespace CodexUsageMeter
                 if (File.Exists(CredentialPath)) File.Delete(CredentialPath);
                 if (File.Exists(BindingPath)) File.Delete(BindingPath);
                 _terminalCredentials = null; _terminalError = null; _retryAt = default(DateTime);
+                Forget();
+                if (File.Exists(StatePath)) File.Delete(StatePath);
             }
             catch (Exception error) { throw SafeError(error, _lifetime.IsCancellationRequested); }
             finally { _gate.Release(); }
@@ -789,6 +913,9 @@ namespace CodexUsageMeter
             {
                 double seconds;
                 DateTimeOffset date;
+                string signIn = SignInHash();
+                // The backoff grows only while the same sign-in keeps being throttled.
+                if (signIn != _retryCredentialHash) _rateLimitStreak = 0;
                 if (!Double.TryParse(response.RetryAfter, NumberStyles.Float, CultureInfo.InvariantCulture, out seconds) || !Finite(seconds))
                     seconds = DateTimeOffset.TryParse(response.RetryAfter, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out date)
                         ? (date.UtcDateTime - _now()).TotalSeconds : 0;
@@ -797,7 +924,8 @@ namespace CodexUsageMeter
                     seconds = Math.Min(MaximumBackoff.TotalSeconds, FirstBackoff.TotalSeconds * Math.Pow(2, Math.Min(_rateLimitStreak, 10)));
                 _rateLimitStreak++;
                 _retryAt = _now().AddSeconds(Math.Max(1, Math.Min(86400, seconds)));
-                _busyUntil = _now() + BusyPeriod;
+                _retryCredentialHash = signIn;
+                SaveState();
                 throw Fault(AccountErrorKind.RateLimited, "Claude 요청이 많아 잠시 대기합니다. 잠시 후 자동으로 다시 확인합니다.");
             }
             if (response.Status != 200)
