@@ -70,6 +70,11 @@ object WakeOnLan {
     const val BROADCAST = "255.255.255.255"
     const val SEND_COUNT = 3
     const val SEND_INTERVAL_MS = 1000L
+    /** After the first quick ones the packet goes on for the whole wait: a PC that is still shutting down misses them. */
+    const val RESEND_INTERVAL_MS = 2000L
+
+    /** The pause after the [sent]th packet of a wake. */
+    fun gapAfter(sent: Int): Long = if (sent < SEND_COUNT) SEND_INTERVAL_MS else RESEND_INTERVAL_MS
 
     private val macPattern = Regex("^[0-9A-Fa-f]{2}([:-][0-9A-Fa-f]{2}){5}$")
 

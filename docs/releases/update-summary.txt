@@ -1,1 +1,1 @@
-Download and upload gauges in the widget PC card now sit apart on the left and right.
+Phone remote app 1.1.5: a PC shut down from the app now shows a single Power on button.

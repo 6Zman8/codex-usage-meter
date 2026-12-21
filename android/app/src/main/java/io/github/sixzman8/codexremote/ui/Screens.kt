@@ -73,6 +73,7 @@ import io.github.sixzman8.codexremote.Pc
 import io.github.sixzman8.codexremote.PcList
 import io.github.sixzman8.codexremote.RemoteAction
 import io.github.sixzman8.codexremote.RightButton
+import io.github.sixzman8.codexremote.ShutDown
 import io.github.sixzman8.codexremote.Tone
 import io.github.sixzman8.codexremote.UpdateState
 import io.github.sixzman8.codexremote.clockSkewText
@@ -96,6 +97,7 @@ fun RemoteApp(vm: AppViewModel, actions: AppActions) {
     val links by vm.links.collectAsStateWithLifecycle()
     val rechecking by vm.rechecking.collectAsStateWithLifecycle()
     val waking by vm.waking.collectAsStateWithLifecycle()
+    val shutDown by vm.shutDown.collectAsStateWithLifecycle()
     val screens by vm.screens.collectAsStateWithLifecycle()
     val message by vm.message.collectAsStateWithLifecycle()
     val update by vm.update.collectAsStateWithLifecycle()
@@ -146,6 +148,7 @@ fun RemoteApp(vm: AppViewModel, actions: AppActions) {
                 links = links,
                 rechecking = selected.id in rechecking,
                 wakingSeconds = waking[selected.id],
+                shutDown = selected.id in shutDown,
                 screen = screens[selected.id],
                 localNetworkAllowed = localNetworkAllowed,
                 message = message,
@@ -228,6 +231,7 @@ private fun MainScreen(
     links: Map<String, Link>,
     rechecking: Boolean,
     wakingSeconds: Long?,
+    shutDown: Boolean,
     screen: String?,
     localNetworkAllowed: Boolean,
     message: Message?,
@@ -248,6 +252,7 @@ private fun MainScreen(
     val waking = wakingSeconds != null
     val left = Buttons.left(link, screen)
     val right = Buttons.right(link, selected, waking)
+    val powerOnOnly = ShutDown.onlyPowerOn(shutDown, link, waking)
     Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         TopBar("PC 리모컨", trailing = { IconSquareButton(Icons.Menu, "PC 관리", onManage) })
         banner()
@@ -270,11 +275,12 @@ private fun MainScreen(
                 buttons = recheckButtons,
             )
             link == Link.ClockSkew -> Notice(clockSkewText(selected.name), bad = true, buttons = recheckButton)
-            link == Link.Offline -> Notice(Buttons.offlineText(selected), bad = true, buttons = recheckButton)
+            link == Link.Offline -> Notice(if (shutDown) ShutDown.offlineText(selected) else Buttons.offlineText(selected), bad = true, buttons = recheckButton)
         }
         BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
-            // A new PC or a toggled button gets a fresh hold, so a hold never carries over to another PC or action.
-            androidx.compose.runtime.key(selected.id) {
+            // A new PC, a toggled button or the switch to and from 켜기 gets a fresh hold (and the first page), so a hold never
+            // carries over to another PC or action.
+            androidx.compose.runtime.key(selected.id, powerOnOnly) {
                 // A swipe shows 다시 시작 and 컴 종료 in the same two slots; the row goes back to the first page after each
                 // action and on every return to the foreground, so they never sit where 화면 끄기 and 절전 are expected.
                 val pages = rememberPagerState { 2 }
@@ -323,18 +329,28 @@ private fun MainScreen(
                     HoldButton(Icons.Power, "컴 종료", Palette.Bad, Palette.BadSoft, reachable, { runAction { onSend(selected, RemoteAction.Shutdown) } }, m)
                 }
                 val wide = maxWidth > maxHeight
-                HorizontalPager(pages, Modifier.fillMaxSize(), pageSpacing = 12.dp) { page ->
-                    val first = if (page == 0) leftButton else restartButton
-                    val second = if (page == 0) rightButton else shutdownButton
-                    if (wide) {
-                        Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                            first(Modifier.weight(1f).fillMaxHeight())
-                            second(Modifier.weight(1f).fillMaxHeight())
-                        }
-                    } else {
-                        Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                            first(Modifier.weight(1f).fillMaxWidth())
-                            second(Modifier.weight(1f).fillMaxWidth())
+                if (powerOnOnly) {
+                    val progress = "켜는 중… ${wakingSeconds ?: 0}초 · 눌러서 취소"
+                    HoldButton(
+                        Icons.Power, "켜기", Palette.Good, Palette.WakeSoft, ShutDown.canPowerOn(selected, waking), { onWake(selected) },
+                        Modifier.fillMaxSize(),
+                        disabledHint = if (waking) progress else "PC의 전원 버튼으로 켜 주세요", sendingHint = progress, doneHint = "켜졌습니다",
+                        onTap = if (waking) ({ onCancelWake(selected.id) }) else null,
+                    )
+                } else {
+                    HorizontalPager(pages, Modifier.fillMaxSize(), pageSpacing = 12.dp) { page ->
+                        val first = if (page == 0) leftButton else restartButton
+                        val second = if (page == 0) rightButton else shutdownButton
+                        if (wide) {
+                            Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                first(Modifier.weight(1f).fillMaxHeight())
+                                second(Modifier.weight(1f).fillMaxHeight())
+                            }
+                        } else {
+                            Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                                first(Modifier.weight(1f).fillMaxWidth())
+                                second(Modifier.weight(1f).fillMaxWidth())
+                            }
                         }
                     }
                 }

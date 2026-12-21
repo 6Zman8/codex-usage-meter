@@ -9,13 +9,17 @@ boots the AVD without a window or audio, and then, through adb only:
   * toggles 화면 끄기 / 화면 켜기 in place with the status field `screen`;
   * swipes the button row to 다시 시작 / 컴 종료 in the same slots, holds them against a current, an older (404) and a
     v1 meter, and checks the row is back on the first page after each action and on returning to the app;
+  * after 컴 종료 checks the PC shows one 켜기 (no other button, no second page) and is called off, not asleep, and
+    that a PC that kept running gets its two pages back after the 60 s shutdown settle;
   * covers an unreachable PC, a renewed link (404 with the link body) fixed by re-scanning, a rename the meter name must
     not overwrite, reordering and deleting, the remembered PC after a restart;
   * offers an update, refuses an APK whose SHA-256 does not match, then installs the verified one;
   * talks signed v2 requests to a v2 stub and v1 to a legacy one, falls back to the outside address when the
     home address answers a foreign 404, shows the clock-skew message, puts the PC to sleep and wakes it with the
-    magic packet from the same button slot (절전 → 절전 해제), cancels a wake with one tap, and keeps a Wi-Fi PC
-    (status wake "wireless") at a disabled 절전 after its sleep.
+    magic packet from the same button slot (절전 → 절전 해제), cancels a wake with one tap, powers a shut-down PC on
+    with 켜기 (magic packets keep coming while it is silent, answers inside the shutdown settle do not end the wait, then
+    the two pages come back), and keeps a Wi-Fi PC (status wake "wireless") at a disabled 절전 after its sleep.
+    The 180 s 켜기 timeout and its message are covered by the unit tests only.
 Screenshots land in <out>/screens. Everything it started (stubs, emulator, adb server) is stopped.
 
   py -3 android/tools/emulator_check.py [--avd codexremote-api37] [--out work/phone-app]
@@ -490,6 +494,9 @@ def power_page_shown():
     return any(n["desc"] in ("다시 시작", "컴 종료") for n in nodes())
 
 
+ROW_BUTTONS = ("화면 끄기", "화면 켜기", "절전", "절전 해제", "다시 시작", "컴 종료")
+
+
 def activity_state():
     """The lifecycle state Android reports for the app's activity (RESUMED, PAUSED, STOPPED...), or None."""
     found = re.search(re.escape(MAIN) + r".*?\bstate=(\w+)", shell("dumpsys activity activities"), re.S)
@@ -687,18 +694,34 @@ def run(out, avd, skip_build):
         expect(not power_page_shown(), "after the refused 다시 시작 the row is back on the first page")
         desktop.power = True
 
-        # A current meter gets the signed POST /shutdown; one that keeps running (unsaved work) is connected again after the settle time.
+        # A current meter gets the signed POST /shutdown. The PC the app shut down shows one 켜기 instead of the two pages
+        # until it answers again; one that keeps running (unsaved work) is connected again after the 60 s shutdown settle.
+        desktop.mac, desktop.wake = "AA:BB:CC:DD:EE:01", "ready"
+        time.sleep(5)  # a status poll stores the MAC and wake "ready"
         swipe_pages(find(desc="화면 끄기", exact=True))
         hold(find(desc="컴 종료", exact=True, timeout=5), 2.0)
         find("데스크톱이 종료됩니다.")
         expect(("POST", "shutdown") in desktop.signed_requests and desktop.count("POST", "restart") == 0, "holding 컴 종료 sent the signed POST /shutdown only")
+        power_on = find(desc="켜기", exact=True, timeout=5)
+        expect(not any(n["desc"] in ROW_BUTTONS for n in nodes()), "after 컴 종료 only 켜기 is shown: no 화면 끄기, 절전, 다시 시작, 컴 종료 or 절전 해제")
+        find("데스크톱이 꺼져 있습니다. '켜기'를 꾹 누르면 켤 수 있습니다.", timeout=5)
+        shown = " ".join(texts())
+        expect("다시 켜려면 '켜기'를 꾹 누르세요." in shown and "절전 중" not in shown,
+               "the result line and the notice say the desktop is off and how to turn it on")
+        posts = len([r for r in desktop.requests if r[0] == "POST"])
+        swipe_pages(power_on)
+        time.sleep(1)
+        expect([n["desc"] for n in nodes() if n["desc"] in ROW_BUTTONS + ("켜기",)] == ["켜기"]
+               and len([r for r in desktop.requests if r[0] == "POST"]) == posts and not any("켜는 중" in t for t in texts()),
+               "a swipe on 켜기 shows no second page and starts nothing")
+        screenshot(out, "C-shut-down")
+        wait_until(lambda: "연결됨" in tab("데스크톱")["text"], "the desktop that kept running is connected again after the shutdown settle", timeout=90)
         find(desc="화면 끄기", exact=True, timeout=5)
-        expect(not power_page_shown(), "after 컴 종료 the row is back on the first page")
-        wait_until(lambda: "연결됨" in tab("데스크톱")["text"], "the desktop that kept running is connected again", timeout=30)
+        expect(not power_page_shown() and not any(n["desc"] == "켜기" for n in nodes()),
+               "with the desktop answering again the two-page row is back on its first page")
 
         # While a wake runs, a sideways swipe on the waking slot changes pages and does not cancel it; the row comes back when it ends.
-        desktop.mac, desktop.wake = "AA:BB:CC:DD:EE:01", "ready"
-        time.sleep(5)  # a status poll stores the MAC and wake "ready"
+        # The desktop goes away without a 컴 종료 from the app, so its right slot is 절전 해제.
         desktop.stop()
         hold(find(desc="절전 해제", exact=True, timeout=20), 2.0)
         waking_slot = find(desc="절전 해제", exact=True)
@@ -953,6 +976,45 @@ def run(out, avd, skip_build):
         expect(pc.woke and ("POST", "wake") in pc.signed_requests, "once the PC answered, the app sent the signed POST /wake")
         find(desc="절전", exact=True, timeout=3)
         screenshot(out, "G-woke")
+
+        # 컴 종료 leaves only 켜기. Holding it sends the magic packet again and again while the PC is silent (one still shutting
+        # down misses the first ones); answers inside the 60 s settle do not end it, and once the PC answers after it the two
+        # pages are back. Its screen is still off from the 화면 끄기 above, so the row is swiped on 절전.
+        swipe_pages(find(desc="절전", exact=True))
+        hold(find(desc="컴 종료", exact=True, timeout=5), 2.0)
+        find("서버가 종료됩니다.")
+        shut_at = time.time()
+        expect(pc.count("POST", "shutdown") == 1, "컴 종료 reached the PC through the outside address")
+        pc.stop(udp=False)
+        pc.screen = "on"  # a PC that powers on again starts with its screen on
+        find(desc="켜기", exact=True, timeout=5)
+        find("서버가 꺼져 있습니다. '켜기'를 꾹 누르면 켤 수 있습니다.", timeout=10)
+        expect(not any(n["desc"] in ROW_BUTTONS for n in nodes()) and "절전 중" not in " ".join(texts()),
+               "the shut-down PC shows only 켜기 and is called off, not asleep")
+        pc.magic_packets, pc.woke = 0, False
+        hold(find(desc="켜기", exact=True), 2.0, out, "G-powering-on", shot_after=0.3)
+        wait_until(lambda: any(re.fullmatch(r"켜는 중… [1-9]\d*초 · 눌러서 취소", t) for t in texts()),
+                   "the 켜기 slot counts the seconds and offers 눌러서 취소", lambda: f"texts: {texts()}", timeout=10)
+        expect("서버를 켜는 중입니다." in " ".join(texts()), "the result line says 켜는 중")
+        wait_until(lambda: pc.magic_packets >= 5, "magic packets keep arriving after the first three",
+                   lambda: f"packets {pc.magic_packets}, bad {pc.bad_packets}", timeout=15)
+        expect(not pc.woke and pc.bad_packets == 0, "the packets after the first three came while the PC was still silent")
+        wait_until(lambda: pc.woke, "the PC came back on the magic packet", timeout=30)
+        answered = len(pc.served)
+        wait_until(lambda: any(s[2] == "status" and s[3] == 200 for s in pc.served[answered:]), "the PC answers its status again")
+        shown = " ".join(texts())
+        expect(time.time() - shut_at < 55 and "켜졌습니다" not in shown and "눌러서 취소" in shown,
+               "an answer inside the 60 s settle after 컴 종료 did not end the wait")
+        find("서버가 켜졌습니다.", timeout=60)
+        expect(time.time() - shut_at >= 50 and pc.count("POST", "wake") >= 2, "the first answer after the settle ended the wait, and the app sent POST /wake")
+        packets = pc.magic_packets
+        find(desc="화면 끄기", exact=True, timeout=5)
+        expect(any(n["desc"] == "절전" for n in nodes()) and not power_page_shown()
+               and not any(n["desc"] in ("켜기", "절전 해제") for n in nodes()) and "깨어났습니다" not in " ".join(texts()),
+               "once the PC answered, the two-page row is back on its first page")
+        screenshot(out, "G-powered-on")
+        time.sleep(4)
+        expect(pc.magic_packets == packets, "no magic packet after the PC answered")
 
         # A PC on Wi-Fi (wake "wireless") cannot be woken by a magic packet even though its MAC is known:
         # after the sleep the right slot stays 절전, disabled, with the Wi-Fi text.

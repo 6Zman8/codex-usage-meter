@@ -5,12 +5,15 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -47,5 +50,47 @@ class WakeRuns(private val scope: CoroutineScope) {
         _seconds.update { it - id }
         job.cancel()
         return true
+    }
+}
+
+/**
+ * The wait of one wake or 켜기: [send]s the magic packet again after every [gapAfter] pause until the wait ends, asks the PC
+ * with [answer] right away and then every [pollMs], and returns its first non-null answer, or null once [waitMs] passed.
+ * [progress] gets the seconds since the start; cancelling the caller stops the packets and the checks at once.
+ */
+suspend fun <T : Any> wakeWait(
+    waitMs: Long,
+    pollMs: Long,
+    gapAfter: (sent: Int) -> Long,
+    send: suspend () -> Unit,
+    answer: suspend () -> T?,
+    progress: (Long) -> Unit,
+): T? = coroutineScope {
+    val begun = System.nanoTime()
+    fun elapsedMs() = (System.nanoTime() - begun) / 1_000_000
+    val sender = launch {
+        var sent = 0
+        while (true) {
+            send()
+            sent++
+            delay(gapAfter(sent))
+        }
+    }
+    val clock = launch {
+        while (true) {
+            delay(1000)
+            progress(elapsedMs() / 1000)
+        }
+    }
+    try {
+        var found = answer()
+        while (found == null && elapsedMs() < waitMs) {
+            delay(pollMs)
+            found = answer()
+        }
+        found
+    } finally {
+        sender.cancel()
+        clock.cancel()
     }
 }

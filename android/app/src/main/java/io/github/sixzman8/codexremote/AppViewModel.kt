@@ -19,6 +19,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
 import java.io.File
 import java.io.IOException
 
@@ -46,6 +47,12 @@ object LinkRules {
         is RemoteResult.ClockSkew, RemoteResult.LinkChanged, RemoteResult.Unsupported -> true
         is RemoteResult.Refused, RemoteResult.Replay, RemoteResult.Unreachable -> false
     }
+
+    /** How long a PC that accepted [action] may still answer on its way down; a non-forced shutdown first closes the apps. */
+    fun settleMs(action: RemoteAction): Long = if (action == RemoteAction.Shutdown) 60_000L else 15_000L
+
+    /** True when the PC itself answered ([isAwake]), and not while it may still answer on its way down ([settling]). */
+    fun isBack(pcId: String, result: RemoteResult, settling: Boolean): Boolean = !settling && isAwake(pcId, result)
 }
 
 enum class LeftButton { ScreenOff, ScreenOn }
@@ -74,6 +81,76 @@ object Buttons {
     /** A meter older than 다시 시작·컴 종료 answers them with 404. */
     fun updateMeterText(name: String) =
         "${name}의 미터기가 다시 시작·컴 종료를 모르는 이전 버전입니다. PC 미터기의 ⚙ 설정 → 업데이트 확인으로 최신 버전을 받아 주세요."
+}
+
+/**
+ * PCs the app itself shut down (an accepted 컴 종료), with when (System.currentTimeMillis) the meter accepted it. Until such a
+ * PC answers again it shows one 켜기 instead of the two-page row (docs/PHONE_APP.md, 앱 버튼); a sleep, a restart or a PC
+ * that just went away keeps 절전 해제.
+ */
+object ShutDown {
+    /** A cold boot is slower than a wake, and without auto-login the meter starts only once someone logs in. */
+    const val POWER_ON_WAIT_SECONDS = 180L
+
+    /** 컴 종료 adds the PC; a sleep or restart accepted after it takes it out again. */
+    fun afterAction(pcs: Map<String, Long>, pcId: String, action: RemoteAction, nowMs: Long): Map<String, Long> = when (action) {
+        RemoteAction.Shutdown -> pcs + (pcId to nowMs)
+        RemoteAction.Sleep, RemoteAction.Restart -> pcs - pcId
+        RemoteAction.ScreenOff, RemoteAction.ScreenOn -> pcs
+    }
+
+    /** The PC answering again ends it, but not while it may still answer on its way down ([settling]). */
+    fun afterAnswer(pcs: Map<String, Long>, pcId: String, result: RemoteResult, settling: Boolean): Map<String, Long> =
+        if (LinkRules.isBack(pcId, result, settling)) pcs - pcId else pcs
+
+    /** What is left at [nowMs] of the settle of a 컴 종료 accepted at [acceptedMs], so it also holds across an app restart. */
+    fun settleLeftMs(acceptedMs: Long, nowMs: Long): Long {
+        val settle = LinkRules.settleMs(RemoteAction.Shutdown)
+        return (acceptedMs + settle - nowMs).coerceIn(0L, settle)
+    }
+
+    /**
+     * One 켜기 replaces the two-page row while the PC has not answered as 연결됨 (also over a link or clock notice inside the
+     * settle), and keeps its progress until a running power-on ([poweringOn]) ends.
+     */
+    fun onlyPowerOn(shutDown: Boolean, link: Link, poweringOn: Boolean): Boolean =
+        shutDown && (poweringOn || link != Link.Online)
+
+    /** 켜기 can be held when the PC's LAN card takes magic packets (wake "ready") and no power-on runs yet. */
+    fun canPowerOn(pc: Pc, poweringOn: Boolean): Boolean = !poweringOn && Wake.possible(pc)
+
+    /** The notice for a shut-down PC shown as 연결 안 됨: it is off, not asleep. */
+    fun offlineText(pc: Pc): String {
+        val off = "${Korean.iGa(pc.name)} 꺼져 있습니다."
+        return when {
+            Wake.possible(pc) -> "$off '켜기'를 꾹 누르면 켤 수 있습니다."
+            pc.wake == Wake.WIRELESS -> "$off 와이파이로 연결된 PC는 폰으로 켤 수 없습니다. PC의 전원 버튼을 눌러 켜 주세요."
+            pc.wake == Wake.UNARMED -> "$off PC의 전원 버튼을 눌러 켜 주세요. 다음부터 폰으로 켜려면 PC 미터기의 ⚙ 설정 → 폰 리모컨에서 랜카드 깨우기 허용을 눌러 주세요."
+            else -> "$off PC의 전원 버튼을 눌러 켜 주세요."
+        }
+    }
+
+    fun acceptedText(pc: Pc): String =
+        "${Korean.iGa(pc.name)} 종료됩니다. 저장하지 않은 작업이 있으면 PC에서 확인할 때까지 기다릴 수 있습니다. " +
+            if (Wake.possible(pc)) "다시 켜려면 '켜기'를 꾹 누르세요." else "다시 켜려면 PC의 전원 버튼을 누르세요."
+
+    /** Without auto-login a PC that did power on waits at the login screen, and the meter starts only after login. */
+    fun timeoutText(name: String) =
+        "${name}에 켜기 신호를 보냈지만 ${POWER_ON_WAIT_SECONDS / 60}분 동안 응답이 없습니다. " +
+            "PC가 켜졌다면 아직 로그인하기 전일 수 있습니다(미터기는 로그인한 뒤 시작됩니다). " +
+            "PC가 켜지지 않았다면 꺼진 상태에서 네트워크로 켜는 설정(PC의 BIOS·랜카드)이 꺼져 있을 수 있습니다."
+
+    fun toJson(pcs: Map<String, Long>): String = JSONObject().apply { pcs.forEach { (id, at) -> put(id, at) } }.toString()
+
+    fun fromJson(text: String?): Map<String, Long> {
+        if (text.isNullOrBlank()) return emptyMap()
+        val json = try {
+            JSONObject(text)
+        } catch (_: Exception) {
+            return emptyMap()
+        }
+        return json.keys().asSequence().filter { it.isNotEmpty() }.associateWith { json.optLong(it, 0L) }
+    }
 }
 
 enum class Tone { Neutral, Good, Bad }
@@ -121,8 +198,12 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     /** Counts screen actions per PC, so a status answer requested before one cannot undo the switched button. */
     private val screenActions = java.util.concurrent.ConcurrentHashMap<String, Int>()
 
-    /** When each PC accepted a sleep (System.nanoTime), while it may still answer on its way to sleep. */
-    private val sleptAt = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    /** Until when (System.nanoTime) each PC that accepted a sleep, restart or shutdown may still answer on its way down. */
+    private val downUntil = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+    /** The PCs the app shut down that have not answered since ([ShutDown]), kept across app restarts. */
+    private val _shutDown = MutableStateFlow(ShutDown.fromJson(prefs.getString(KEY_SHUT_DOWN, null)))
+    val shutDown: StateFlow<Map<String, Long>> = _shutDown.asStateFlow()
 
     /** The one-line result under the buttons (and under the add button on the PC list). */
     private val _message = MutableStateFlow<Message?>(null)
@@ -145,6 +226,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     var autoInstalled: UpdateInfo? = null
 
     init {
+        val now = System.currentTimeMillis()
+        for ((id, at) in _shutDown.value) {
+            val left = ShutDown.settleLeftMs(at, now)
+            if (left > 0) downUntil[id] = System.nanoTime() + left * 1_000_000
+        }
         checkForUpdate(manual = false)
     }
 
@@ -197,6 +283,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         _links.update { it - id }
         _screens.update { it - id }
         missedOnce -= id
+        downUntil.remove(id)
+        updateShutDown { it - id }
         if (_selectedId.value == id) _pcs.value.firstOrNull()?.let { select(it.id) }
     }
 
@@ -240,8 +328,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         // A re-scan or removal while the request was out makes its answer stale.
         val current = _pcs.value.firstOrNull { it.id == pc.id } ?: return
         if (current.host != pc.host || current.port != pc.port || current.token != pc.token) return
-        if (result is RemoteResult.Ok && asleepSoon(pc.id)) return
+        val settling = settling(pc.id)
+        if (result is RemoteResult.Ok && settling) return
         if (result is RemoteResult.Ok && screenActions[pc.id] == screenAction) rememberScreen(pc.id, result.screen)
+        // A running 켜기 ends the state itself once its own check sees the answer, so its slot keeps the progress until then.
+        if (pc.id !in wakeRuns.seconds.value) updateShutDown { ShutDown.afterAnswer(it, pc.id, result, settling) }
         val link = LinkRules.afterStatus(pc.id, result, _links.value[pc.id], fromPoll, pc.id in missedOnce)
         if (link == null) {
             missedOnce += pc.id
@@ -255,12 +346,21 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    /** A PC answers for a few seconds after it accepted a sleep, until Windows has put it to sleep; those answers are not 연결됨. */
-    private fun asleepSoon(id: String): Boolean {
-        val at = sleptAt[id] ?: return false
-        if (System.nanoTime() - at < SLEEP_SETTLE_NS) return true
-        sleptAt.remove(id, at)
+    /** A PC answers for a while after it accepted a sleep, restart or shutdown, until Windows has stopped it; those answers are not 연결됨. */
+    private fun settling(id: String): Boolean {
+        val until = downUntil[id] ?: return false
+        if (System.nanoTime() - until < 0) return true
+        downUntil.remove(id, until)
         return false
+    }
+
+    /** Changes the shut-down PCs and keeps them for the next app start. */
+    private fun updateShutDown(change: (Map<String, Long>) -> Map<String, Long>) {
+        val before = _shutDown.value
+        val after = change(before)
+        if (after == before) return
+        _shutDown.value = after
+        prefs.edit().putString(KEY_SHUT_DOWN, ShutDown.toJson(after)).apply()
     }
 
     private fun rememberScreen(id: String, screen: String?) =
@@ -285,8 +385,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                             if (pc.id in _screens.value) rememberScreen(pc.id, if (action == RemoteAction.ScreenOff) "off" else "on")
                         }
                         RemoteAction.Sleep, RemoteAction.Restart, RemoteAction.Shutdown -> {
-                            sleptAt[pc.id] = System.nanoTime()
+                            downUntil[pc.id] = System.nanoTime() + LinkRules.settleMs(action) * 1_000_000
                             _links.update { it + (pc.id to Link.Offline) }
+                            updateShutDown { ShutDown.afterAction(it, pc.id, action, System.currentTimeMillis()) }
                         }
                     }
                     say(
@@ -299,7 +400,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                                 "${Korean.iGa(name)} 절전에 들어갑니다. 다시 켜려면 PC에서 키보드나 전원 버튼을 눌러 깨우세요."
                             }
                             RemoteAction.Restart -> "${Korean.iGa(name)} 다시 시작합니다. 저장하지 않은 작업이 있으면 PC에서 확인할 때까지 기다릴 수 있습니다."
-                            RemoteAction.Shutdown -> "${Korean.iGa(name)} 종료됩니다. 저장하지 않은 작업이 있으면 PC에서 확인할 때까지 기다릴 수 있습니다."
+                            RemoteAction.Shutdown -> ShutDown.acceptedText(current)
                         },
                         Tone.Good,
                     )
@@ -327,9 +428,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     // ---- Wake ----
 
     /**
-     * Sends the magic packet to the home network and the outside address (3 times, 1 s apart), checks the PC's status every 2 s
-     * for up to 90 s, and tells the woken meter with POST wake. True when the PC answered. Runs on in the view model
-     * when the button leaves the screen, so the result line still arrives.
+     * Sends the magic packet to the home network and the outside address for the whole wait ([wakeWait]), checks the PC's
+     * status every 2 s for up to 90 s (180 s for 켜기, [ShutDown]), and tells the woken meter with POST wake. True when the
+     * PC answered. Runs on in the view model when the button leaves the screen, so the result line still arrives.
      */
     suspend fun wake(pc: Pc): Boolean {
         val start = pcById(pc.id) ?: return false
@@ -343,46 +444,31 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     /** The tap on the waking slot: stops the packets and the status checks at once; nothing is sent to the PC. */
     fun cancelWake(id: String) {
-        if (wakeRuns.cancel(id)) say("깨우기를 취소했습니다.", Tone.Neutral)
+        if (wakeRuns.cancel(id)) say(if (id in _shutDown.value) "켜기를 취소했습니다." else "깨우기를 취소했습니다.", Tone.Neutral)
     }
 
     private fun pcById(id: String) = _pcs.value.firstOrNull { it.id == id }
 
     private suspend fun runWake(id: String, packet: ByteArray, progress: (Long) -> Unit): Boolean {
         val start = pcById(id) ?: return false
-        sleptAt.remove(id)
-        val begun = System.nanoTime()
-        fun seconds() = (System.nanoTime() - begun) / 1_000_000_000
-        say("${Korean.eulReul(start.name)} 깨우는 중입니다.", Tone.Neutral)
-        val outcome = coroutineScope {
-            val sender = launch {
-                repeat(WakeOnLan.SEND_COUNT) { round ->
-                    if (round > 0) delay(WakeOnLan.SEND_INTERVAL_MS)
-                    pcById(id)?.let { WakeOnLan.send(packet, WakeOnLan.targets(it)) }
-                }
-            }
-            val clock = launch {
-                while (true) {
-                    delay(1000)
-                    progress(seconds())
-                }
-            }
-            var answer: RemoteResult? = null
-            while (true) {
-                val current = pcById(id) ?: break
-                val result = RemoteClient.status(current, _localNetworkAllowed.value)
-                if (LinkRules.isAwake(id, result)) {
-                    answer = result
-                    break
-                }
-                if (seconds() >= WAKE_WAIT_SECONDS) break
-                delay(WAKE_POLL_MS)
-            }
-            sender.cancel()
-            clock.cancel()
-            answer
-        }
+        val powerOn = id in _shutDown.value
+        // A shut-down PC keeps its settle: it still answers while Windows closes its apps.
+        if (!powerOn) downUntil.remove(id)
+        say("${Korean.eulReul(start.name)} ${if (powerOn) "켜는" else "깨우는"} 중입니다.", Tone.Neutral)
+        val outcome = wakeWait<RemoteResult>(
+            waitMs = (if (powerOn) ShutDown.POWER_ON_WAIT_SECONDS else WAKE_WAIT_SECONDS) * 1000,
+            pollMs = WAKE_POLL_MS,
+            gapAfter = WakeOnLan::gapAfter,
+            send = { pcById(id)?.let { WakeOnLan.send(packet, WakeOnLan.targets(it)) } },
+            answer = answer@{
+                // A removed PC ends the wait; nothing is said then.
+                val current = pcById(id) ?: return@answer RemoteResult.Unreachable
+                RemoteClient.status(current, _localNetworkAllowed.value).takeIf { LinkRules.isBack(id, it, settling(id)) }
+            },
+            progress = progress,
+        )
         val current = pcById(id) ?: return false
+        if (outcome != null && outcome !is RemoteResult.Ok) updateShutDown { it - id }
         when (outcome) {
             is RemoteResult.Ok -> {
                 missedOnce -= id
@@ -392,8 +478,12 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 if (updated != _pcs.value) save(updated)
                 val woken = pcById(id) ?: return true
                 val informed = woken.api < 2 || RemoteClient.wake(woken, _localNetworkAllowed.value) is RemoteResult.Ok
+                // Only after POST wake: until the run ends its slot stays the one 켜기 with the progress, never 절전 해제.
+                updateShutDown { it - id }
+                val done = if (powerOn) "켜졌습니다" else "깨어났습니다"
+                val pcWord = if (powerOn) "켜진" else "깨어난"
                 say(
-                    "${Korean.iGa(woken.name)} 깨어났습니다." + if (informed) "" else " (깨어난 PC에 알리는 요청은 전달되지 않았습니다.)",
+                    "${Korean.iGa(woken.name)} $done." + if (informed) "" else " ($pcWord PC에 알리는 요청은 전달되지 않았습니다.)",
                     Tone.Good,
                 )
                 return true
@@ -406,7 +496,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 _links.update { it + (id to Link.LinkChanged) }
                 say("${current.name}의 연결 정보가 바뀌었습니다. PC 미터기에서 PC 등록 QR을 다시 찍어 주세요.", Tone.Bad)
             }
-            else -> say(
+            // Not red: on a PC without auto-login the likeliest case is that it is on and waits at the login screen.
+            else -> if (powerOn) say(ShutDown.timeoutText(current.name), Tone.Neutral) else say(
                 "${Korean.iGa(current.name)} ${WAKE_WAIT_SECONDS}초 안에 깨어나지 않았습니다. PC가 유선 랜으로 연결돼 있는지, 랜카드의 '이 장치로 컴퓨터의 대기 모드를 해제할 수 있음'이 켜져 있는지 확인하세요.",
                 Tone.Bad,
             )
@@ -513,9 +604,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         private const val TAG = "CodexRemote"
         private const val KEY_PCS = "pcs"
         private const val KEY_SELECTED = "selected"
+        private const val KEY_SHUT_DOWN = "shutDown"
         private const val POLL_INTERVAL_MS = 4000L
         private const val WAKE_POLL_MS = 2000L
         private const val WAKE_WAIT_SECONDS = 90L
-        private const val SLEEP_SETTLE_NS = 15_000_000_000L
     }
 }
