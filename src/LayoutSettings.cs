@@ -146,9 +146,31 @@ namespace CodexUsageMeter
                 Item("countdown", .6264, .346, .3736, .5377), Item("subscription", .0796, .9005, .4919, .0995), Item("credits", .6867, .9005, .253, .0995));
             Arrange(settings.Widget.Card("account2"), Item("header", 0, 0, 1, .1852), Item("weekly", 0, .2415, .3097, .5434), Item("short", .3097, .2415, .3097, .5434),
                 Item("countdown", .6132, .2557, .3868, .4886), Item("subscription", .0514, .8544, .5165, .1044), Item("credits", .6633, .8544, .2866, .1127));
-            Arrange(settings.Widget.Card("pc"), Item("header", 0, 0, 1, .1517), Item("cpu", .1092, .1498, .1675, .7089), Item("gpu", .3398, .1498, .1675, .7089),
-                Item("ram", .5704, .1498, .1675, .7089), Item("disk", .801, .1498, .1675, .7089), Item("network", .0893, .9242, .836, .0758));
+            Arrange(settings.Widget.Card("pc"), new[] { Item("header", 0, 0, 1, .1517), Item("cpu", .1092, .1498, .1675, .7089), Item("gpu", .3398, .1498, .1675, .7089),
+                Item("ram", .5704, .1498, .1675, .7089), Item("disk", .801, .1498, .1675, .7089) }.Concat(SplitNetwork(Item("network", .0893, .9242, .836, .0758))).ToArray());
             return settings;
+        }
+        // The widget's download and upload bars share their row as the XAML columns *, NetworkGap*, *.
+        internal const double NetworkGap = 0.32;
+        internal static LayoutItemSettings[] SplitNetwork(LayoutItemSettings network)
+        {
+            double bar = network.Width / (2 + NetworkGap);
+            return new[] { Item("networkDown", network.X, network.Y, bar, network.Height),
+                Item("networkUp", network.X + network.Width - bar, network.Y, bar, network.Height) };
+        }
+        // Before the two bars became separate items the widget PC card saved them as one "network" item.
+        private static void SplitNetworkItem(LayoutCardSettings pc)
+        {
+            int index = pc.ItemLayouts.FindIndex(item => item.Id == "network");
+            if (index >= 0)
+            {
+                LayoutItemSettings network = pc.ItemLayouts[index];
+                pc.ItemLayouts.RemoveAt(index);
+                pc.ItemLayouts.InsertRange(index, SplitNetwork(network).Where(item => !pc.ItemLayouts.Any(existing => existing.Id == item.Id) && item.Normalize()).ToList());
+            }
+            if (pc.HiddenItems.Remove("network"))
+                foreach (string id in new[] { "networkDown", "networkUp" })
+                    if (!pc.HiddenItems.Contains(id)) pc.HiddenItems.Add(id);
         }
         private static void Arrange(LayoutCardSettings card, params LayoutItemSettings[] items)
         {
@@ -214,6 +236,7 @@ namespace CodexUsageMeter
                 pc.ItemLayouts = new List<LayoutItemSettings>();
                 input.PcBarLayout = true;
             }
+            if (compact) SplitNetworkItem(input.Card("pc"));
             return input;
         }
     }

@@ -356,6 +356,14 @@ namespace CodexUsageMeter
                     ((TextBlock)renderer.Window.FindName("CompactGpuValue")).Text != "N/A" ||
                     LayoutRegressionTests.CanonicalJson(settings.Copy().ToJson()) != LayoutRegressionTests.CanonicalJson(saved))
                     throw new InvalidOperationException("Windows PC widget lost its grid, missing-device state or saved settings");
+                var row = (FrameworkElement)renderer.Window.FindName("CompactNetworkPanel");
+                var network = new[] { "networkDown", "networkUp" }.Select(id => pc.ContentItems().SingleOrDefault(item => item.Id == id)).ToArray();
+                if (network.Any(item => item == null || !item.Element.IsVisible))
+                    throw new InvalidOperationException("Windows PC widget lost a separate download or upload bar");
+                Rect down = network[0].Element.TransformToAncestor(row).TransformBounds(new Rect(network[0].Element.RenderSize));
+                Rect up = network[1].Element.TransformToAncestor(row).TransformBounds(new Rect(network[1].Element.RenderSize));
+                if (down.Left > 1 || up.Right < row.ActualWidth - 1 || up.Left - down.Right < row.ActualWidth * .12)
+                    throw new InvalidOperationException("Windows PC widget network bars are not split to the row's sides: " + down + " / " + up);
                 foreach (string size in WindowsWidgetRenderer.Sizes)
                 {
                     if (pages[size].Count != 1 || !pages[size][0]["alt"].Contains(percent.ToString("0", System.Globalization.CultureInfo.InvariantCulture) + "%"))

@@ -420,8 +420,12 @@ namespace CodexUsageMeter
                     if (String.IsNullOrWhiteSpace(label)) label = key == "memory" ? "RAM" : key.ToUpperInvariant();
                     add(key, label, child);
                 }
-                add(compact ? "network" : "status", compact ? "네트워크" : "상태 안내",
-                    body.Children.OfType<FrameworkElement>().FirstOrDefault(child => Grid.GetRow(child) == 2));
+                if (compact)
+                {
+                    add("networkDown", "내려받기", Find<Grid>("CompactNetworkDownGauge"));
+                    add("networkUp", "올리기", Find<Grid>("CompactNetworkUpGauge"));
+                }
+                else add("status", "상태 안내", body.Children.OfType<FrameworkElement>().FirstOrDefault(child => Grid.GetRow(child) == 2));
             }
             return result;
         }
@@ -563,7 +567,8 @@ namespace CodexUsageMeter
             tile.KeepNaturalHeight = true;
             items.Visibility = count == 0 ? Visibility.Collapsed : Visibility.Visible;
             body.RowDefinitions[1].Height = count == 0 ? new GridLength(0) : new GridLength(1, GridUnitType.Star);
-            Find<Grid>("CompactNetworkPanel").Visibility = tile.Settings.Shows("network") ? Visibility.Visible : Visibility.Collapsed;
+            Find<Grid>("CompactNetworkPanel").Visibility = tile.Settings.Shows("network") &&
+                (tile.Settings.ShowsItem("networkDown") || tile.Settings.ShowsItem("networkUp")) ? Visibility.Visible : Visibility.Collapsed;
             items.Measure(new Size(Double.PositiveInfinity, Double.PositiveInfinity));
             tile.MinimumHeight = (50 + (tile.Settings.Shows("network") ? 31 : 0)) * Math.Max(1, fontScale / 1.5) +
                 (count == 0 ? 0 : items.DesiredSize.Height);

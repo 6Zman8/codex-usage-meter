@@ -431,14 +431,14 @@
                 </StackPanel>
               </UniformGrid>
               <Grid x:Name="CompactNetworkPanel" Grid.Row="2" Margin="0,6,0,0">
-                <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="16"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
-                <Grid MinHeight="22" ToolTip="내려받기 · 100 Mbps에서 초록이 가득 차고, 넘으면 1 Gbps 기준으로 주홍이 덮습니다">
+                <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="0.32*"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                <Grid x:Name="CompactNetworkDownGauge" MinHeight="22" ToolTip="내려받기 · 100 Mbps에서 초록이 가득 차고, 넘으면 1 Gbps 기준으로 주홍이 덮습니다">
                   <Border Background="#303033" CornerRadius="6"/>
                   <Grid x:Name="CompactNetworkDownFill"><Grid.ColumnDefinitions><ColumnDefinition Width="0*"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions><Border Background="#A3E6D0" CornerRadius="6"/></Grid>
                   <Grid x:Name="CompactNetworkDownGigaFill"><Grid.ColumnDefinitions><ColumnDefinition Width="0*"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions><Border Background="#F0A994" CornerRadius="6"/></Grid>
                   <Grid IsHitTestVisible="False"><TextBlock x:Name="CompactNetworkDownValue" Text="↓ --" Style="{StaticResource NetworkGaugeText}"/></Grid>
                 </Grid>
-                <Grid Grid.Column="2" MinHeight="22" ToolTip="올리기 · 100 Mbps에서 초록이 가득 차고, 넘으면 1 Gbps 기준으로 주홍이 덮습니다">
+                <Grid x:Name="CompactNetworkUpGauge" Grid.Column="2" MinHeight="22" ToolTip="올리기 · 100 Mbps에서 초록이 가득 차고, 넘으면 1 Gbps 기준으로 주홍이 덮습니다">
                   <Border Background="#303033" CornerRadius="6"/>
                   <Grid x:Name="CompactNetworkUpFill"><Grid.ColumnDefinitions><ColumnDefinition Width="0*"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions><Border Background="#A3E6D0" CornerRadius="6"/></Grid>
                   <Grid x:Name="CompactNetworkUpGigaFill"><Grid.ColumnDefinitions><ColumnDefinition Width="0*"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions><Border Background="#F0A994" CornerRadius="6"/></Grid>

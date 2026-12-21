@@ -222,9 +222,15 @@ namespace CodexUsageMeter
         {
             LayoutCardSettings card = Mode.Card(_selected);
             card.SetItemVisible(id, visible);
-            string section = id.Split(':')[0]; if (section == "memory") section = "ram";
+            string section = ItemSection(id);
             if (visible && LayoutSettings.DefaultMode(_compact).Card(_selected).Sections.Contains(section)) card.SetSection(section, true);
             _selectedItem = id; Preview(); RefreshInspector();
+        }
+        // The section toggle that also shows or hides this item.
+        private static string ItemSection(string id)
+        {
+            string section = id.Split(':')[0];
+            return section == "memory" ? "ram" : section == "networkDown" || section == "networkUp" ? "network" : section;
         }
 
         private void ResetItems(bool all)
@@ -386,7 +392,7 @@ namespace CodexUsageMeter
                 {
                     string id = item.Id;
                     DockPanel row = new DockPanel();
-                    string section = id.Split(':')[0]; if (section == "memory") section = "ram";
+                    string section = ItemSection(id);
                     bool sectionVisible = !LayoutSettings.DefaultMode(_compact).Card(_selected).Sections.Contains(section) || selected.Shows(section);
                     CheckBox visible = new CheckBox { Tag = "item-visible:" + id, IsChecked = selected.ShowsItem(id) && sectionVisible,
                         VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 5, 0), ToolTip = item.Label + " 표시/숨김" };

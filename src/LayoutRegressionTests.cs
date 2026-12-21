@@ -25,7 +25,7 @@ namespace CodexUsageMeter
             return CanonicalJson(loaded.ToJson()) == CanonicalJson(serialized) && loaded.Widget.Cards[0].Id == "pc" && loaded.Widget.VisibleAccounts(4).SequenceEqual(new[] { 3 }) &&
                 loaded.Widget.Card("pc").Span == 2 && loaded.Widget.Card("pc").Size == 2 &&
                 loaded.Widget.Card("pc").ItemLayouts.Any(item => item.Id == "cpu" && item.X == 0.25 && item.Width == 0.4) &&
-                !loaded.Widget.Card("pc").ShowsItem("network") &&
+                !loaded.Widget.Card("pc").ShowsItem("networkUp") && loaded.Widget.Card("pc").ShowsItem("networkDown") &&
                 loaded.Expanded.VisibleAccounts(4).Length == 4 ? 0 : 1;
         }
 
@@ -52,6 +52,7 @@ namespace CodexUsageMeter
             VerifySnapping(report, previewDirectory);
             VerifyUpgradeLayout(report);
             VerifyInitialLayout(report, previewDirectory);
+            VerifyNetworkSplit(report, previewDirectory ?? evidenceDirectory);
             VerifyDiskDriveLabels(report);
             VerifyPcBarLayout(report, evidenceDirectory);
             CheckAccountAlignmentAndFit(report, previewDirectory);
@@ -67,7 +68,7 @@ namespace CodexUsageMeter
             edit.Widget.Card("pc").Span = 2;
             edit.Widget.Card("pc").Size = 2;
             edit.Widget.Card("pc").ItemLayouts.Add(new LayoutItemSettings { Id = "cpu", X = 0.25, Y = 0.15, Width = 0.4, Height = 0.35 });
-            edit.Widget.Card("pc").SetItemVisible("network", false);
+            edit.Widget.Card("pc").SetItemVisible("networkUp", false);
             edit.Widget.Move("pc", "account1");
             Require(saved.Widget.VisibleAccounts(4).Length == 4 && saved.Widget.Card("account3").Shows("short"), "Editing a draft mutated the original layout.");
             LayoutSettings loaded = LayoutSettings.Parse(edit.ToJson());
@@ -176,7 +177,9 @@ namespace CodexUsageMeter
                 layout.Widget.Card("pc").SetSection("gpu", false);
                 layout.Widget.Card("pc").SetSection("network", false);
                 fixture.Layout(layout, true);
-                Require(((FrameworkElement)fixture.Window.FindName("CompactNetworkPanel")).Visibility == Visibility.Collapsed, "Network hiding did not reach the real widget.");
+                Require(((FrameworkElement)fixture.Window.FindName("CompactNetworkPanel")).Visibility == Visibility.Collapsed &&
+                    !((FrameworkElement)fixture.Window.FindName("CompactNetworkDownGauge")).IsVisible && !((FrameworkElement)fixture.Window.FindName("CompactNetworkUpGauge")).IsVisible,
+                    "Network hiding did not reach both bars of the real widget.");
                 foreach (double scale in new[] { 1.0, 1.5, 2.0 })
                 {
                     fixture.FontScale(scale);
@@ -1444,7 +1447,8 @@ namespace CodexUsageMeter
             LayoutSettings converted = LayoutSettings.Parse(old.ToJson());
             Require(converted.Widget.PcBarLayout && converted.Widget.Card("pc").ItemLayouts.Count == 0 &&
                 converted.Widget.PreviousPcItemLayouts.Single().Y == 0.61 &&
-                converted.Widget.Cards[0].Id == "pc" && !converted.Widget.Card("pc").ShowsItem("network") &&
+                converted.Widget.Cards[0].Id == "pc" && !converted.Widget.Card("pc").ShowsItem("networkDown") && !converted.Widget.Card("pc").ShowsItem("networkUp") &&
+                !converted.Widget.Card("pc").HiddenItems.Contains("network") &&
                 converted.Expanded.Card("pc").ItemLayouts.Single().X == 0.17 &&
                 converted.Widget.Card("account1").ItemLayouts.Single().X == 0.14, "PC conversion lost recoverable positions, visibility, order or another card");
             converted.Widget.Card("pc").ItemLayouts.Add(new LayoutItemSettings { Id = "cpu", X = 0.23, Y = 0.11, Width = 0.12, Height = 0.6 });
@@ -1653,6 +1657,8 @@ namespace CodexUsageMeter
             // Legacy LayoutV1 values deliberately sit off the new magnetic lines.
             LayoutSettings saved = LayoutSettings.Parse("{\"Version\":1,\"Expanded\":{\"Columns\":2,\"Cards\":[{\"Id\":\"pc\",\"Visible\":true,\"Span\":2,\"Size\":2,\"Sections\":[\"cpu\",\"ram\"],\"ItemLayouts\":[{\"Id\":\"cpu\",\"X\":0.173,\"Y\":0.267,\"Width\":0.319,\"Height\":0.283}],\"HiddenItems\":[\"network\"]}]},\"Widget\":{\"Columns\":1,\"Cards\":[{\"Id\":\"account3\",\"Visible\":true,\"Span\":1,\"Size\":0,\"Sections\":[\"weekly\"],\"ItemLayouts\":[{\"Id\":\"weekly\",\"X\":0.123,\"Y\":0.237,\"Width\":0.333,\"Height\":0.417}],\"HiddenItems\":[\"subscription\"]},{\"Id\":\"pc\",\"Visible\":true,\"Span\":1,\"Size\":1,\"Sections\":[\"cpu\",\"ram\"],\"ItemLayouts\":[{\"Id\":\"cpu\",\"X\":0.173,\"Y\":0.267,\"Width\":0.319,\"Height\":0.283}],\"HiddenItems\":[\"network\"]}]}}");
             string original = saved.ToJson();
+            Require(saved.Widget.Card("pc").HiddenItems.SequenceEqual(new[] { "networkDown", "networkUp" }) && saved.Expanded.Card("pc").HiddenItems.SequenceEqual(new[] { "network" }) &&
+                saved.Widget.Card("account3").HiddenItems.SequenceEqual(new[] { "subscription" }), "a legacy hidden widget network row did not hide exactly its two bars");
             using (Fixture fixture = new Fixture())
             {
                 foreach (bool compact in new[] { false, true })
@@ -1702,7 +1708,7 @@ namespace CodexUsageMeter
                 "a meter without saved settings does not start from the initial layout, 4 account slots, 150% text, topmost off and Codex slots");
             LayoutModeSettings widget = layout.Widget;
             Require(widget.Columns == 1 && widget.PcBarLayout && widget.Cards.All(card => card.Visible && card.Span == 1 && card.HiddenItems.Count == 0) &&
-                widget.Cards.Select(card => card.Id + ":" + card.Size + ":" + card.ItemLayouts.Count).SequenceEqual(new[] { "account1:0:6", "account2:0:6", "account3:1:0", "account4:1:0", "pc:0:6" }) &&
+                widget.Cards.Select(card => card.Id + ":" + card.Size + ":" + card.ItemLayouts.Count).SequenceEqual(new[] { "account1:0:6", "account2:0:6", "account3:1:0", "account4:1:0", "pc:0:7" }) &&
                 CanonicalJson(new LayoutSettings { Expanded = layout.Expanded }.ToJson()) == CanonicalJson(new LayoutSettings { Expanded = LayoutSettings.Defaults().Expanded }.ToJson()),
                 "the initial layout lost its widget order, short cards, item positions or the automatic full dashboard");
             Require(CanonicalJson(LayoutSettings.Parse(layout.ToJson()).ToJson()) == CanonicalJson(layout.ToJson()), "the initial layout changed after save and reload");
@@ -1752,6 +1758,139 @@ namespace CodexUsageMeter
                 report("PASS initial layout: an empty settings location starts the " + width + "x" + height + " widget with short account 1-2 and PC cards at preset item positions (" +
                     String.Join(", ", cards) + "), 4 account slots paged 1, 2 · 1/2 and 150% text; saved automatic layouts stay automatic");
             }
+        }
+
+        private static void VerifyNetworkSplit(Action<string> report, string previewDirectory)
+        {
+            double share = 1 / (2 + LayoutSettings.NetworkGap), gapShare = LayoutSettings.NetworkGap * share;
+            double oldX = .0893, oldY = .9242, oldWidth = .836, oldHeight = .0758, barWidth = oldWidth * share;
+            Func<LayoutCardSettings, string, LayoutItemSettings> find = (card, id) => card.ItemLayouts.SingleOrDefault(value => value.Id == id);
+            Func<LayoutItemSettings, double, double, double, double, bool> at = (value, x, y, width, height) => value != null &&
+                Math.Abs(value.X - x) < 1e-9 && Math.Abs(value.Y - y) < 1e-9 && Math.Abs(value.Width - width) < 1e-9 && Math.Abs(value.Height - height) < 1e-9;
+            Func<LayoutCardSettings, bool> split = card => find(card, "network") == null &&
+                at(find(card, "networkDown"), oldX, oldY, barWidth, oldHeight) && at(find(card, "networkUp"), oldX + oldWidth - barWidth, oldY, barWidth, oldHeight);
+            Require(gapShare > .12 && gapShare < .16 && split(LayoutSettings.Initial().Widget.Card("pc")),
+                "the initial PC card does not place the download and upload bars at the column sub-rects of the former network row");
+
+            // The user's saved widget PC card before the split: one network item under the four bars.
+            string items = "{\"Id\":\"header\",\"X\":0,\"Y\":0,\"Width\":1,\"Height\":0.1517},{\"Id\":\"cpu\",\"X\":0.1092,\"Y\":0.1498,\"Width\":0.1675,\"Height\":0.7089}," +
+                "{\"Id\":\"gpu\",\"X\":0.3398,\"Y\":0.1498,\"Width\":0.1675,\"Height\":0.7089},{\"Id\":\"ram\",\"X\":0.5704,\"Y\":0.1498,\"Width\":0.1675,\"Height\":0.7089}," +
+                "{\"Id\":\"disk\",\"X\":0.801,\"Y\":0.1498,\"Width\":0.1675,\"Height\":0.7089}";
+            string networkItem = ",{\"Id\":\"network\",\"X\":0.0893,\"Y\":0.9242,\"Width\":0.836,\"Height\":0.0758}";
+            Func<string, string, string> legacy = (pcItems, pcHidden) =>
+                "{\"Version\":1,\"Expanded\":{\"Columns\":3,\"Cards\":[{\"Id\":\"pc\",\"Visible\":true,\"Span\":1,\"Size\":1,\"HiddenItems\":[\"network\"]}]}," +
+                "\"Widget\":{\"Columns\":1,\"PcBarLayout\":true,\"Cards\":[{\"Id\":\"account1\",\"Visible\":true,\"Span\":1,\"Size\":0,\"ItemLayouts\":[{\"Id\":\"weekly\",\"X\":0.1,\"Y\":0.3,\"Width\":0.3,\"Height\":0.5}],\"HiddenItems\":[\"network\"]}," +
+                "{\"Id\":\"pc\",\"Visible\":true,\"Span\":1,\"Size\":0,\"ItemLayouts\":[" + pcItems + "],\"HiddenItems\":[" + pcHidden + "]}]}}";
+            var serializer = new System.Web.Script.Serialization.JavaScriptSerializer();
+            LayoutSettings without = LayoutSettings.Parse(legacy(items, "\"gpu\""));
+            LayoutSettings placed = LayoutSettings.Parse(legacy(items + networkItem, "\"gpu\""));
+            LayoutCardSettings pc = placed.Widget.Card("pc");
+            Require(split(pc) && pc.ItemLayouts.Select(item => item.Id).SequenceEqual(new[] { "header", "cpu", "gpu", "ram", "disk", "networkDown", "networkUp" }) &&
+                serializer.Serialize(pc.ItemLayouts.Take(5)) == serializer.Serialize(without.Widget.Card("pc").ItemLayouts) && pc.HiddenItems.SequenceEqual(new[] { "gpu" }) &&
+                placed.Widget.Card("account1").HiddenItems.SequenceEqual(new[] { "network" }) && find(placed.Widget.Card("account1"), "weekly").X == 0.1 &&
+                placed.Expanded.Card("pc").HiddenItems.SequenceEqual(new[] { "network" }) && !placed.ToJson().Contains("\"Id\":\"network\""),
+                "a saved network row was not converted once into its download/upload sub-rects with every other item, card and hidden item kept");
+            LayoutSettings hidden = LayoutSettings.Parse(legacy("", "\"network\",\"cpu\""));
+            Require(hidden.Widget.Card("pc").ItemLayouts.Count == 0 && hidden.Widget.Card("pc").HiddenItems.SequenceEqual(new[] { "cpu", "networkDown", "networkUp" }),
+                "a legacy hidden network row did not hide both bars or left the automatic layout");
+            foreach (LayoutSettings settings in new[] { placed, hidden, without })
+                Require(CanonicalJson(LayoutSettings.Parse(settings.ToJson()).ToJson()) == CanonicalJson(settings.ToJson()), "network conversion is not idempotent after save and reload");
+            Require(without.Widget.Card("pc").ItemLayouts.Count == 5 && !without.ToJson().Contains("networkDown"), "a layout without a network row gained network items");
+
+            using (Fixture fixture = new Fixture())
+            {
+                int width = (int)DashboardController.DefaultCompactWidth, height = (int)DashboardController.DefaultCompactHeight;
+                FrameworkElement panel = (FrameworkElement)fixture.Window.FindName("CompactNetworkPanel");
+                foreach (bool preset in new[] { false, true })
+                {
+                    LayoutSettings settings = preset ? LayoutSettings.Initial() : LayoutSettings.Defaults();
+                    fixture.FontScale(1.5); fixture.Layout(settings, true); fixture.Render(width, height); fixture.Render(width, height);
+                    LayoutTile tile = Descendants<CardLayoutPanel>(fixture.Root).Single(item => item.IsVisible).Tiles.Single(item => item.Settings.Id == "pc");
+                    List<LayoutContentItem> content = tile.ContentItems();
+                    LayoutContentItem down = content.SingleOrDefault(item => item.Id == "networkDown"), up = content.SingleOrDefault(item => item.Id == "networkUp");
+                    Require(down != null && up != null && down.Label == "내려받기" && up.Label == "올리기" && !content.Any(item => item.Id == "network") &&
+                        down.Element.IsVisible && up.Element.IsVisible, "the widget PC card does not offer separate 내려받기/올리기 items");
+                    Func<FrameworkElement, Rect> inSurface = element => element.TransformToAncestor(tile.Surface).TransformBounds(new Rect(element.RenderSize));
+                    Rect row = inSurface(panel), left = inSurface(down.Element), right = inSurface(up.Element);
+                    double gap = right.Left - left.Right, ancestor = row.Height / panel.ActualHeight;
+                    string geometry = " row=" + row + " down=" + left + " up=" + right;
+                    foreach (string name in new[] { "CompactNetworkDownValue", "CompactNetworkUpValue" })
+                    {
+                        TextBlock text = (TextBlock)fixture.Window.FindName(name);
+                        FormattedText measured = new FormattedText(text.Text, System.Globalization.CultureInfo.InvariantCulture, FlowDirection.LeftToRight,
+                            new Typeface(text.FontFamily, text.FontStyle, text.FontWeight, text.FontStretch), text.FontSize, text.Foreground);
+                        Require(measured.WidthIncludingTrailingWhitespace <= text.ActualWidth + 0.1, "network reading is clipped: " + name +
+                            " text=" + measured.WidthIncludingTrailingWhitespace + "/" + text.ActualWidth + geometry);
+                    }
+                    if (!preset)
+                    {
+                        Require(Math.Abs(left.Left - row.Left) < 1 && Math.Abs(right.Right - row.Right) < 1 && Math.Abs(left.Width - right.Width) < 1 &&
+                            Math.Abs(gap - row.Width * gapShare) < 1 && gap > row.Width * .12 && Math.Abs(left.Height - row.Height) < .5 && panel.ActualHeight >= 22,
+                            "automatic network bars are not split to the row's left and right with the proportional middle gap:" + geometry);
+                    }
+                    else
+                    {
+                        double surfaceWidth = tile.Surface.ActualWidth, surfaceHeight = tile.Surface.ActualHeight;
+                        double scale = Math.Min(oldWidth * surfaceWidth / row.Width, oldHeight * surfaceHeight / row.Height);
+                        Func<Rect, double, bool> centered = (bounds, x) => Math.Abs(bounds.Left + bounds.Width / 2 - (x + barWidth / 2) * surfaceWidth) < 1 &&
+                            Math.Abs(bounds.Top + bounds.Height / 2 - (oldY + oldHeight / 2) * surfaceHeight) < 1;
+                        Require(centered(left, oldX) && centered(right, oldX + oldWidth - barWidth) && gap >= gapShare * oldWidth * surfaceWidth - 1 && gap > surfaceWidth * .1,
+                            "initial network bars are not at the left and right sub-rects with the wider gap:" + geometry);
+                        // The single network item was scaled by this factor; each bar and its reading must keep it.
+                        foreach (Rect bar in new[] { left, right })
+                            Require(Math.Abs(bar.Height - row.Height * scale) < .5, "initial network bar height shrank:" + geometry + " scale=" + scale);
+                        foreach (string name in new[] { "CompactNetworkDownValue", "CompactNetworkUpValue" })
+                        {
+                            TextBlock text = (TextBlock)fixture.Window.FindName(name);
+                            Require(Math.Abs(inSurface(text).Height - text.ActualHeight * ancestor * scale) < .5, "initial network reading shrank: " + name);
+                        }
+                    }
+                    if (previewDirectory != null)
+                        fixture.Capture(Path.Combine(previewDirectory, "widget-network-split-" + (preset ? "initial" : "auto") + ".png"));
+                    settings.Widget.Card("pc").SetItemVisible("networkUp", false);
+                    fixture.Layout(settings, true); fixture.Render(width, height); fixture.Render(width, height);
+                    Require(down.Element.IsVisible && !up.Element.IsVisible && panel.IsVisible && Math.Abs(inSurface(down.Element).Left - left.Left) < 1 &&
+                        Math.Abs(inSurface(down.Element).Width - left.Width) < 1, "hiding the upload bar moved or hid the download bar");
+                    settings.Widget.Card("pc").SetItemVisible("networkDown", false);
+                    fixture.Layout(settings, true); fixture.Render(width, height);
+                    Require(!down.Element.IsVisible && !up.Element.IsVisible && panel.Visibility == Visibility.Collapsed, "hiding both bars left an empty network row");
+                    settings.Widget.Card("pc").HiddenItems.Clear(); settings.Widget.Card("pc").SetSection("network", false);
+                    fixture.Layout(settings, true); fixture.Render(width, height);
+                    Require(!down.Element.IsVisible && !up.Element.IsVisible, "the network section toggle did not hide both bars");
+                }
+
+                LayoutSettings original = LayoutSettings.Initial();
+                LayoutEditor editor = fixture.Editor(original, true, state => { }, state => { });
+                RenderEditor(editor, root => {
+                    Descendants<Button>(root).Single(button => Convert.ToString(button.Content) == "PC 상태").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                    editor.SetItemEditing(true); root.UpdateLayout();
+                    LayoutTile tile = Descendants<CardLayoutPanel>(root).Where(item => item.IsVisible).SelectMany(item => item.Tiles).Single(item => item.Settings.Id == "pc");
+                    Func<string, FrameworkElement> element = id => tile.ContentItems().Single(item => item.Id == id).Element;
+                    Func<string, Rect> bounds = id => element(id).TransformToAncestor(root).TransformBounds(new Rect(element(id).RenderSize));
+                    Require(new[] { "networkDown", "networkUp" }.All(id => Descendants<CheckBox>(root).Any(box => Convert.ToString(box.Tag) == "item-visible:" + id) &&
+                        Descendants<Button>(root).Any(button => Convert.ToString(button.Tag) == "item:" + id)) &&
+                        !Descendants<CheckBox>(root).Any(box => Convert.ToString(box.Tag) == "item-visible:network"), "the editor does not list the two network bars separately");
+                    Rect downBefore = bounds("networkDown"), upBefore = bounds("networkUp");
+                    string upSaved = serializer.Serialize(find(editor.Draft.Widget.Card("pc"), "networkUp"));
+                    LayoutItemSettings moved = find(editor.Draft.Widget.Card("pc"), "networkDown");
+                    editor.EditItem("networkDown", moved.X, moved.Y - .1, moved.Width, moved.Height); root.UpdateLayout();
+                    Rect downAfter = bounds("networkDown"), upAfter = bounds("networkUp");
+                    Require(downAfter.Top < downBefore.Top - 1 && Math.Abs(downAfter.Left - downBefore.Left) < 1 && Math.Abs(downAfter.Height - downBefore.Height) < .5 &&
+                        Math.Abs(upAfter.Left - upBefore.Left) < .5 && Math.Abs(upAfter.Top - upBefore.Top) < .5 && Math.Abs(upAfter.Width - upBefore.Width) < .5 &&
+                        serializer.Serialize(find(editor.Draft.Widget.Card("pc"), "networkUp")) == upSaved, "moving the download bar moved the upload bar");
+                    editor.SetItemVisible("networkUp", false); root.UpdateLayout();
+                    Require(!element("networkUp").IsVisible && element("networkDown").IsVisible && editor.Draft.Widget.Card("pc").HiddenItems.SequenceEqual(new[] { "networkUp" }) &&
+                        original.Widget.Card("pc").HiddenItems.Count == 0, "hiding the upload bar in the editor was not independent of the download bar");
+                    editor.Draft.Widget.Card("pc").SetSection("network", false);
+                    editor.SetItemVisible("networkUp", true); root.UpdateLayout();
+                    Require(editor.Draft.Widget.Card("pc").Shows("network") && element("networkUp").IsVisible && element("networkDown").IsVisible,
+                        "restoring a network bar did not turn its section back on");
+                    if (previewDirectory != null) Capture(root, 1220, 860, Path.Combine(previewDirectory, "widget-network-split-editor.png"));
+                }, null);
+                editor.Close();
+            }
+            report("PASS widget network split: 내려받기/올리기 are separate items at the row's left and right (gap " + gapShare.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture) +
+                " of the row), initial sub-rects keep the former bar/text scale, independent move/hide, section toggle hides both, legacy layout/hidden conversion is idempotent");
         }
 
         private static void VerifyItemVisibility(Action<string> report)

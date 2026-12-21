@@ -1,1 +1,1 @@
-Claude usage is checked about every 3 minutes and keeps its last values across restarts.
+Download and upload gauges in the widget PC card now sit apart on the left and right.
