@@ -250,7 +250,7 @@ namespace CodexUsageMeter
                     new ResetInventory { CheckedAtUtc = now, Credits = new List<ResetCreditInfo>() } })
                 {
                     accounts[1].LastSnapshot.ResetCreditCount = 0; accounts[1].LastSnapshot.ChromeResets = chrome;
-                    string expected = chrome == null ? "초기화권 claude.ai에서 확인" : chrome.Credits.Count == 0 ? "초기화권 없음" : "초기화권 2개 · ";
+                    string expected = chrome == null ? "초기화권 확인 필요" : chrome.Credits.Count == 0 ? "초기화권 없음" : "초기화권 2개 · ";
                     pages = renderer.Render(accounts, mixed, system, 1.5, now);
                     foreach (var sizePages in pages)
                     {

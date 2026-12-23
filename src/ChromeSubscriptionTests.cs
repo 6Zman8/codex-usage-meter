@@ -206,7 +206,7 @@ namespace CodexUsageMeter
                 return String.Join("|", new[] { view.ResetCreditsValue.Text, view.ResetCreditsDetail.Text, find("CompactAccount1ResetValue").Text, Convert.ToString(view.ResetCreditsValue.ToolTip) });
             };
             Action<string, string, string> shows = (actual, expected, message) => Require(actual == expected, message + "\n" + actual + "\nexpected\n" + expected);
-            const string Unknown = "초기화권 확인 필요|claude.ai 설정 → 사용량에서 확인|초기화권 claude.ai에서 확인|";
+            const string Unknown = "초기화권 확인 필요|claude.ai 설정 → 사용량에서 확인|초기화권 확인 필요|";
             string fableLine = "Fable 초기화 · " + clock(fable, "yyyy'/'MM'/'dd HH:mm") + " 만료\n   Fable 한도와 5시간 한도만 다시 채웁니다. 주간 한도 전체는 채우지 않습니다.\n";
             string read = "Chrome에서 " + clock(now, "M'/'d HH:mm") + " 마지막 확인", use = "claude.ai 설정 → 사용량에서 사용합니다.\n";
             string two = "초기화권 2개 보유|최근 만료 " + clock(full, "MM'/'dd HH:mm") + " · 1일 9시간 남음|초기화권 2개 · 1일 9시간 남음|전체 초기화 · " + clock(full, "MM'/'dd HH:mm") + " 만료\n" + fableLine + use + read;

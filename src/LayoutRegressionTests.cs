@@ -35,6 +35,7 @@ namespace CodexUsageMeter
             LayoutSettings itemLayout = LayoutSettings.Parse("{\"Version\":1,\"Widget\":{\"Columns\":1,\"Cards\":[{\"Id\":\"account1\",\"Visible\":true,\"Span\":1,\"Size\":1,\"ItemLayouts\":[{\"Id\":\"weekly\",\"X\":0.2,\"Y\":0.3,\"Width\":0.4,\"Height\":0.5}]}]}}");
             VerifyRefreshStates(report, previewDirectory, evidenceDirectory);
             VerifyClaudeResets(report, previewDirectory);
+            VerifyDrawnTextSize(report, previewDirectory);
             VerifyVerticalShrink(report);
             VerifySavedLowHeader(report);
             VerifyCardEdges(report);
@@ -2095,7 +2096,7 @@ namespace CodexUsageMeter
                     new ResetCreditInfo { Title = "Fable 초기화", ExpiresAt = DateTime.Now.AddDays(75).AddHours(10), Clears = new List<string> { "five_hour", "seven_day_overage_included" } },
                     new ResetCreditInfo { Title = "전체 초기화", ExpiresAt = DateTime.Now.AddDays(11).AddHours(10).AddMinutes(30), Clears = new List<string> { "five_hour", "seven_day" } } } };
                 foreach (var state in new[] { Tuple.Create("two", two, "초기화권 2개 보유", "초기화권 2개 · 11일 10시간 남음"),
-                    Tuple.Create("unknown", (ResetInventory)null, "초기화권 확인 필요", "초기화권 claude.ai에서 확인"),
+                    Tuple.Create("unknown", (ResetInventory)null, "초기화권 확인 필요", "초기화권 확인 필요"),
                     Tuple.Create("none", new ResetInventory { CheckedAtUtc = read, Credits = new List<ResetCreditInfo>() }, "초기화권 없음", "초기화권 없음") })
                     foreach (string layout in new[] { "full", "widget", "widget-initial" })
                         foreach (double scale in new[] { 1.0, 1.5 })
@@ -2106,7 +2107,9 @@ namespace CodexUsageMeter
                                 fixture.FontScale(scale); fixture.Layout(layout == "widget-initial" ? LayoutSettings.Initial() : LayoutSettings.Defaults(), compact);
                                 fixture.Render(width, compact ? 1032 : 820); fixture.Render(width, compact ? 1032 : 820);
                                 string where = state.Item1 + "-" + layout + "-" + width + "-" + scale * 100;
-                                Require(find("Account2ResetCreditsValue").Text == state.Item3 && find("CompactAccount2ResetValue").Text == state.Item4,
+                                // The preset item positions put both lines into one row, where a narrow card words them shorter.
+                                string shown = find("CompactAccount2ResetValue").Text;
+                                Require(find("Account2ResetCreditsValue").Text == state.Item3 && (layout == "widget-initial" ? shown.Length > 0 && state.Item4.StartsWith(shown) : shown == state.Item4),
                                     "Wrong Claude reset text: " + find("Account2ResetCreditsValue").Text + " / " + find("CompactAccount2ResetValue").Text);
                                 foreach (string name in compact ? new[] { "CompactAccount2ResetValue", "CompactAccount2SubscriptionValue" } :
                                     new[] { "Account2ResetCreditsValue", "Account2ResetCreditsDetail", "Account2SubscriptionValue" })
@@ -2123,6 +2126,380 @@ namespace CodexUsageMeter
             }
             Require(cut.Count == 0, "Claude reset texts are cut off:\n" + String.Join("\n", cut));
             report("PASS Claude resets: two resets, unknown and listed none fit the full and widget cards (automatic and initial layout) at normal and narrow widths, 100/150%");
+        }
+
+        // The text size really drawn: the font size times every layout and render transform up to the window root.
+        private static Size DrawnFont(TextBlock text, Visual root)
+        {
+            GeneralTransform transform = text.TransformToAncestor(root);
+            Point origin = transform.Transform(new Point());
+            return new Size(text.FontSize * (transform.Transform(new Point(1, 0)) - origin).Length, text.FontSize * (transform.Transform(new Point(0, 1)) - origin).Length);
+        }
+
+        private static Rect Drawn(FrameworkElement element, Visual root) { return element.TransformToAncestor(root).TransformBounds(new Rect(element.RenderSize)); }
+
+        private static LayoutItemSettings Item(string id, double x, double y, double width, double height)
+        { return new LayoutItemSettings { Id = id, X = x, Y = y, Width = width, Height = height }; }
+
+        // Item positions a user saved at 476x1031 with 150% text: Claude (2), Antigravity (3) and, on the second page, Codex (1).
+        private static LayoutSettings UserWidgetLayout()
+        {
+            LayoutSettings settings = LayoutSettings.Defaults();
+            LayoutModeSettings widget = settings.Widget;
+            widget.Cards = new[] { "account2", "account3", "account1", "account4", "pc" }.Select(widget.Card).ToList();
+            foreach (LayoutCardSettings card in widget.Cards) card.Size = 0;
+            widget.Card("account4").Visible = false;
+            widget.Card("account2").ItemLayouts = new List<LayoutItemSettings> { Item("header", 0, 0, 1, .2196), Item("weekly", 0, .2609, .3036, .6147), Item("short", .3065, .2609, .3198, .5858),
+                Item("countdown", .6264, .3219, .3736, .4925), Item("subscription", .0796, .9005, .4919, .0995), Item("credits", .6867, .9005, .2530, .0995) };
+            widget.Card("account3").ItemLayouts = new List<LayoutItemSettings> { Item("header", 0, 0, 1, .1852), Item("weekly", 0, .2415, .3097, .5434), Item("short", .3097, .2415, .3097, .5434),
+                Item("countdown", .6132, .2557, .3868, .4886), Item("subscription", .0514, .8544, .5165, .1044), Item("credits", .6633, .8544, .2866, .1127) };
+            widget.Card("account1").ItemLayouts = new List<LayoutItemSettings> { Item("header", 0, .0046, 1, .1955), Item("weekly", .0108, .2150, .3727, .7044),
+                Item("countdown", .3835, .3071, .6165, .5202), Item("subscription", 0, .9194, .5064, .0806), Item("credits", .5422, .9194, .4578, .0806) };
+            widget.Card("account1").HiddenItems.Add("short");
+            widget.Card("pc").ItemLayouts = LayoutSettings.Initial().Widget.Card("pc").ItemLayouts;
+            return settings;
+        }
+
+        private static DashboardLayoutView View(Fixture fixture)
+        { return (DashboardLayoutView)typeof(DashboardController).GetField("_layoutView", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(fixture.Controller); }
+
+        // Claude, Antigravity and Codex in slots 2, 3 and 1, each with the given resets and subscription.
+        private sealed class CardState
+        {
+            internal string Name;
+            internal int? Count = 0;                    // null: the provider gave no answer
+            internal TimeSpan? Left;
+            internal string Kind = "renewal", Plan;     // null kind: no date
+            internal int Days = 28;
+            internal bool Stale, SignedOut;
+            internal void Apply(Fixture fixture)
+            {
+                foreach (AccountState account in fixture.Accounts.Take(3))
+                {
+                    AccountProvider provider = account.Number == 2 ? AccountProviders.Claude : account.Number == 3 ? AccountProviders.Antigravity : AccountProviders.Codex;
+                    AccountSnapshot snapshot = account.LastSnapshot;
+                    if (account.Client.Provider.Id != provider.Id) account.Client = new UnsupportedUsageAccount(provider);
+                    snapshot.ProviderId = provider.Id; snapshot.IsAuthenticated = !SignedOut;
+                    List<ResetCreditInfo> credits = Enumerable.Range(0, Count ?? 0).Select(n => new ResetCreditInfo { Title = "전체 초기화",
+                        ExpiresAt = Left.HasValue ? (DateTime?)DateTime.Now.Add(Left.Value).AddSeconds(30) : null, Clears = new List<string> { "seven_day" } }).ToList();
+                    snapshot.ResetCreditCount = provider == AccountProviders.Claude ? null : Count; snapshot.ResetCredits = credits;
+                    snapshot.ChromeResets = provider != AccountProviders.Claude || !Count.HasValue ? null : new ResetInventory { CheckedAtUtc = DateTime.UtcNow.AddMinutes(-3), Credits = credits };
+                    snapshot.Subscription = Kind == null ? null : new AccountSubscriptionInfo { Date = DateTime.Today.AddDays(Days), Kind = Kind, NextPlan = Plan, IsStale = Stale, CheckedAt = DateTime.Now };
+                }
+            }
+        }
+
+        // The size of both lines of a widget card must be what their boxes state, whatever they say, and each must be complete,
+        // inside the card and clear of everything else on it. sizes keeps the first (short) state of each cell.
+        private static void CheckCardLines(Visual root, LayoutTile tile, string where, Dictionary<string, double> sizes, List<string> failures)
+        {
+            Rect inner = tile.Card.TransformToAncestor(root).TransformBounds(CardContentLayout.InnerBounds(tile));
+            List<LayoutContentItem> items = tile.ContentItems().Where(item => item.Element.IsVisible && item.Element.ActualWidth > 0).ToList();
+            var drawn = new Dictionary<string, double>();
+            foreach (LayoutContentItem item in items.Where(value => value.Id == "credits" || value.Id == "subscription"))
+            {
+                TextBlock line = (TextBlock)item.Element;
+                string name = where + " " + tile.Settings.Id + " " + item.Id + " '" + line.Text + "'";
+                Size font = DrawnFont(line, root);
+                Rect bounds = Drawn(line, root);
+                drawn[item.Id] = font.Height;
+                if (Math.Abs(font.Width / font.Height - 1) > 0.01) failures.Add(name + " is distorted: " + font);
+                string key = tile.Settings.Id + item.Id;
+                if (!sizes.ContainsKey(key)) sizes.Add(key, font.Height);
+                if (Math.Abs(font.Height / sizes[key] - 1) > 0.01)
+                    failures.Add(name + " is drawn at " + font.Height.ToString("0.0") + "px instead of " + sizes[key].ToString("0.0") + "px");
+                TextBlock free = new TextBlock { Text = line.Text, FontFamily = line.FontFamily, FontSize = line.FontSize, FontWeight = line.FontWeight, Padding = line.Padding };
+                TextOptions.SetTextFormattingMode(free, TextOptions.GetTextFormattingMode(line));
+                free.Measure(new Size(Double.PositiveInfinity, Double.PositiveInfinity));
+                if (free.DesiredSize.Width > line.ActualWidth + 1 || free.DesiredSize.Height > line.ActualHeight + 1) failures.Add(name + " is cut off");
+                if (bounds.Left < inner.Left - 1 || bounds.Right > inner.Right + 1 || bounds.Top < inner.Top - 1 || bounds.Bottom > inner.Bottom + 1)
+                    failures.Add(name + " leaves its card: " + bounds + " / " + inner);
+                IEnumerable<FrameworkElement> others = items.Where(value => value != item && value.Id != "header").Select(value => value.Element)
+                    .Concat(Descendants<FrameworkElement>(tile.Header).Where(value => value.IsVisible && (value is TextBlock || value is Button)));
+                foreach (FrameworkElement other in others)
+                {
+                    Rect overlap = Rect.Intersect(bounds, Drawn(other, root));
+                    if (!overlap.IsEmpty && overlap.Width > 1 && overlap.Height > 1) failures.Add(name + " overlaps " + other.Name + other.GetType().Name + " by " + overlap.Size);
+                }
+            }
+            if (drawn.Count < 2) { failures.Add(where + " " + tile.Settings.Id + " does not show both lines"); return; }
+            LayoutItemSettings credits = tile.Settings.ItemLayouts.FirstOrDefault(item => item.Id == "credits"), subscription = tile.Settings.ItemLayouts.FirstOrDefault(item => item.Id == "subscription");
+            double expected = credits == null || subscription == null ? 1 : credits.Height / subscription.Height;
+            if (Math.Abs(drawn["credits"] / drawn["subscription"] / expected - 1) > 0.015)
+                failures.Add(where + " " + tile.Settings.Id + " draws the resets at " + drawn["credits"].ToString("0.0") + "px beside a subscription at " + drawn["subscription"].ToString("0.0") + "px");
+        }
+
+        private static readonly CardState[] TextStates = {
+            new CardState { Name = "none" },
+            new CardState { Name = "signed-out", SignedOut = true },
+            new CardState { Name = "two", Count = 2, Left = new TimeSpan(1, 9, 30, 0) },
+            new CardState { Name = "longest", Count = 12, Left = new TimeSpan(75, 23, 30, 0), Kind = "change", Plan = "prolite", Days = 25 },
+            new CardState { Name = "unknown-chip", Count = null, Kind = null },
+            new CardState { Name = "hours-stale-change", Count = 12, Left = new TimeSpan(23, 59, 0), Kind = "change", Plan = "prolite", Days = 25, Stale = true },
+            new CardState { Name = "unknown", Count = null },
+            new CardState { Name = "twelve", Count = 12, Left = new TimeSpan(75, 23, 30, 0) },
+            new CardState { Name = "twelve-chip", Count = 12, Left = new TimeSpan(75, 23, 30, 0), Kind = null },
+            new CardState { Name = "hours", Count = 1, Left = new TimeSpan(23, 59, 0) },
+            new CardState { Name = "minutes", Count = 3, Left = new TimeSpan(0, 59, 0) },
+            new CardState { Name = "count-only", Count = 12 },
+            new CardState { Name = "none-change", Kind = "change", Plan = "plus", Days = 25 },
+            new CardState { Name = "two-end-today", Count = 2, Left = new TimeSpan(1, 9, 30, 0), Kind = "end", Days = 0 },
+            new CardState { Name = "twelve-end", Count = 12, Left = new TimeSpan(75, 23, 30, 0), Kind = "end", Days = 362 },
+            new CardState { Name = "twelve-period", Count = 12, Left = new TimeSpan(75, 23, 30, 0), Kind = "period", Days = 362 },
+            new CardState { Name = "twelve-stale", Count = 12, Left = new TimeSpan(75, 23, 30, 0), Stale = true },
+            new CardState { Name = "none-stale-change", Kind = "change", Plan = "prolite", Days = 25, Stale = true } };
+
+        // v1.11.21 drew "초기화권 2개 · 1일 9시간 남음" at half size: an item with a saved position was scaled until it fitted the box saved with
+        // a shorter text, and no check looked at the drawn size.
+        private static void VerifyDrawnTextSize(Action<string> report, string previewDirectory)
+        {
+            List<string> failures = new List<string>(), measured = new List<string>();
+            using (Fixture fixture = new Fixture())
+            {
+                Func<string, TextBlock> find = name => (TextBlock)fixture.Window.FindName(name);
+                Action<LayoutSettings, bool> capture = (settings, compact) => {
+                    foreach (LayoutTile tile in View(fixture).Tiles(compact).Where(item => item.Card.IsVisible)) tile.Settings.ItemLayouts = CardContentLayout.Capture(tile);
+                };
+                foreach (string layout in new[] { "user", "initial", "automatic", "captured", "full-automatic", "full-captured" })
+                    foreach (double scale in new[] { 1.5, 1.0 })
+                        foreach (int width in layout.StartsWith("full") ? new[] { 1280, 900 } : new[] { 476, 320 })
+                        {
+                            bool compact = !layout.StartsWith("full");
+                            int height = compact ? 1031 : 820;
+                            LayoutSettings settings = layout == "user" ? UserWidgetLayout() : layout == "initial" ? LayoutSettings.Initial() : LayoutSettings.Defaults();
+                            fixture.FontScale(scale); TextStates[0].Apply(fixture);
+                            for (int page = 0; page < 2; page++)
+                            {
+                                fixture.Layout(settings, compact); fixture.Page(page); fixture.Render(width, height);
+                                if (layout.EndsWith("captured")) capture(settings, compact);
+                                // Queued render work that is never drained makes the next editor check take a minute.
+                                Pump();
+                                string saved = settings.ToJson();
+                                var sizes = new Dictionary<string, double>(); var cards = new Dictionary<string, Rect>();
+                                foreach (CardState state in TextStates.Take(layout == "user" ? TextStates.Length : 6))
+                                {
+                                    state.Apply(fixture); fixture.Layout(settings, compact); fixture.Page(page); fixture.Render(width, height);
+                                    string where = layout + " " + width + " " + scale * 100 + "% " + state.Name;
+                                    foreach (LayoutTile tile in View(fixture).Tiles(compact).Where(item => item.Card.IsVisible && item.Settings.Id != "pc" && item.Settings.Id != "account4"))
+                                    {
+                                        if (compact)
+                                        {
+                                            CheckCardLines(fixture.Root, tile, where, sizes, failures);
+                                            if (!cards.ContainsKey(tile.Settings.Id)) cards.Add(tile.Settings.Id, tile.Bounds);
+                                            if (cards[tile.Settings.Id] != tile.Bounds) failures.Add(where + " changed the card " + tile.Settings.Id);
+                                            if (layout == "user" && width == 476 && scale == 1.5)
+                                                measured.Add(state.Name + " " + tile.Settings.Id + ": " + String.Join(" | ", tile.ContentItems().Where(item => item.Id == "credits" || item.Id == "subscription")
+                                                    .Select(item => "'" + ((TextBlock)item.Element).Text + "' " + DrawnFont((TextBlock)item.Element, fixture.Root).Height.ToString("0.0") + "px")));
+                                            continue;
+                                        }
+                                        string prefix = Object.ReferenceEquals(tile.Card, fixture.First.Container) ? "Account1" : "Account2";
+                                        foreach (string name in new[] { "ResetCreditsValue", "ResetCreditsDetail", "SubscriptionValue" })
+                                        {
+                                            TextBlock text = find(prefix + name);
+                                            Rect bounds = Drawn(text, fixture.Root), card = Drawn(tile.Card, fixture.Root);
+                                            double font = DrawnFont(text, fixture.Root).Height;
+                                            string key = tile.Settings.Id + name;
+                                            if (!sizes.ContainsKey(key)) sizes.Add(key, font);
+                                            // A signed-out card has fewer rows, so the whole automatic card is drawn a little larger.
+                                            if (font / sizes[key] < 0.99 || font / sizes[key] > (state.SignedOut && layout == "full-automatic" ? 1.15 : 1.01))
+                                                failures.Add(where + " " + key + " is drawn at " + font.ToString("0.0") + "px instead of " + sizes[key].ToString("0.0") + "px");
+                                            if (!card.Contains(bounds)) failures.Add(where + " " + key + " leaves its card");
+                                        }
+                                    }
+                                    if (settings.ToJson() != saved) failures.Add(where + " rewrote the saved positions");
+                                    if (previewDirectory != null && layout == "user" && width == 476 && scale == 1.5)
+                                        fixture.Capture(Path.Combine(previewDirectory, "text-size-user-476-150-page" + (page + 1) + "-" + state.Name + ".png"));
+                                }
+                            }
+                        }
+                VerifyDrawnBlockSize(fixture, failures);
+            }
+            VerifyWindowsWidgetTextSize(failures);
+            if (previewDirectory != null) File.WriteAllLines(Path.Combine(previewDirectory, "text-size-user-476-150.txt"), measured);
+            Require(failures.Count == 0, failures.Count + " card texts are drawn at a size their content decides:\n" + String.Join("\n", failures.Take(60)));
+            VerifyLineEditing(report);
+            report("PASS drawn text size: resets and subscription of Claude, Antigravity and Codex keep the size of their saved boxes in every state at 476/320 widths and 100/150% text, complete, inside the card and without overlap; full cards at 1280/900 and the Windows widget too");
+            report("PASS drawn block size: weekly ring, calendar, status and PC readings keep their text size when a model limit line, an error or a device comes and goes");
+        }
+
+        // Items whose height, not width, follows the content.
+        private static void VerifyDrawnBlockSize(Fixture fixture, List<string> failures)
+        {
+            TextStates[0].Apply(fixture);
+            AccountSnapshot claude = fixture.Accounts[1].LastSnapshot;
+            var fable = new List<RateWindow> { new RateWindow { Name = "Fable", UsedPercent = 23, RemainingPercent = 77, DurationMinutes = 10080, ResetsAt = DateTime.Now.AddDays(3) } };
+            foreach (string layout in new[] { "user", "initial", "captured", "full-captured" })
+                foreach (double scale in new[] { 1.5, 1.0 })
+                    foreach (int width in layout.StartsWith("full") ? new[] { 1280, 900 } : new[] { 476, 320 })
+                        foreach (bool savedWithLine in new[] { true, false })
+                        {
+                            bool compact = !layout.StartsWith("full");
+                            LayoutSettings settings = layout == "user" ? UserWidgetLayout() : layout == "initial" ? LayoutSettings.Initial() : LayoutSettings.Defaults();
+                            string prefix = (compact ? "CompactAccount" : "Account") + (layout == "user" ? 1 : 2);
+                            Func<string, double> size = name => DrawnFont((TextBlock)fixture.Window.FindName(prefix + name), fixture.Root).Height;
+                            string[] names = compact ? new[] { "SecondaryValue", "SecondaryName" } : new[] { "SecondaryValue", "SecondaryReset", "CalendarTitle", "WeeklyUsageValue" };
+                            Action show = () => { fixture.Layout(settings, compact); fixture.Render(width, compact ? 1031 : 820); };
+                            Pump(); fixture.FontScale(scale); claude.ScopedLimits = savedWithLine ? fable : null; claude.UsageError = null; claude.Error = null; show();
+                            if (layout.EndsWith("captured"))
+                                foreach (LayoutTile tile in View(fixture).Tiles(compact).Where(item => item.Card.IsVisible)) tile.Settings.ItemLayouts = CardContentLayout.Capture(tile);
+                            show();
+                            double[] before = names.Select(size).ToArray();
+                            foreach (bool line in new[] { !savedWithLine, savedWithLine })
+                            {
+                                claude.ScopedLimits = line ? fable : null; show();
+                                for (int n = 0; n < names.Length; n++)
+                                    if (Math.Abs(size(names[n]) / before[n] - 1) > 0.03)
+                                        failures.Add(layout + " " + width + " " + scale * 100 + "% saved " + (savedWithLine ? "with" : "without") + " the Fable line, now " + (line ? "with" : "without") + ": " + names[n] + " " + size(names[n]).ToString("0.0") + "px instead of " + before[n].ToString("0.0") + "px");
+                                if (compact)
+                                {
+                                    LayoutTile tile = View(fixture).Tiles(true).Single(item => item.Settings.Id == "account2");
+                                    CheckCardLines(fixture.Root, tile, layout + " fable " + line, new Dictionary<string, double>(), failures);
+                                }
+                            }
+                            claude.ScopedLimits = null;
+                            if (compact || !savedWithLine) continue;
+                            // A one-line status saved with the card, then a long error.
+                            claude.UsageError = "x"; settings = LayoutSettings.Defaults(); show();
+                            foreach (LayoutTile tile in View(fixture).Tiles(false).Where(item => item.Card.IsVisible)) tile.Settings.ItemLayouts = CardContentLayout.Capture(tile);
+                            show();
+                            TextBlock status = (TextBlock)fixture.Window.FindName(prefix + "Status");
+                            double oneLine = DrawnFont(status, fixture.Root).Height, calendar = size("CalendarTitle");
+                            claude.UsageError = null; claude.Error = "이 계정의 사용량을 갱신하지 못했습니다. 연결 상태를 확인해 주세요. 잠시 뒤 자동으로 다시 시도합니다. 같은 오류가 이어지면 다시 로그인해 주세요."; show();
+                            Rect bounds = Drawn(status, fixture.Root), card = Drawn(fixture.Second.Container, fixture.Root);
+                            if (Math.Abs(DrawnFont(status, fixture.Root).Height / oneLine - 1) > 0.01 || Math.Abs(size("CalendarTitle") / calendar - 1) > 0.01 || !card.Contains(bounds) || Convert.ToString(status.ToolTip) != claude.Error)
+                                failures.Add("full " + width + " " + scale * 100 + "% long error: status " + DrawnFont(status, fixture.Root).Height.ToString("0.0") + "px instead of " + oneLine.ToString("0.0") + "px, calendar " + size("CalendarTitle").ToString("0.0") + "/" + calendar.ToString("0.0") + ", " + bounds + " in " + card + ", tooltip " + status.ToolTip);
+                            claude.Error = null; fixture.Layout(LayoutSettings.Defaults(), false); fixture.Render(width, 820);
+                            if (status.ToolTip != null || !Double.IsPositiveInfinity(status.MaxHeight)) failures.Add("an automatic card kept the line limit of its status");
+
+                            // Devices beside a saved PC card come and go, also across the switch to two columns.
+                            Func<int, SystemSnapshot> system = disks => {
+                                SystemSnapshot value = new SystemSnapshot { CpuPercent = 28, MemoryPercent = 63, MemoryUsedGb = 20, MemoryTotalGb = 32 };
+                                value.Gpus.Add(new GpuSnapshot { Key = "gpu:0", Name = "예시 GPU", Percent = 41 });
+                                for (int n = 0; n < disks; n++) value.Disks.Add(new DiskSnapshot { Index = n, Key = "disk:" + n, Name = "디스크 " + n, Percent = 12, Detail = "예시 SSD" });
+                                value.Networks.Add(new NetworkSnapshot { Key = "network:0", Name = "네트워크", Connected = true, Percent = 4 });
+                                return value;
+                            };
+                            foreach (int disks in new[] { 1, 2, 3 })
+                            {
+                                settings = LayoutSettings.Defaults(); fixture.UpdatePc(system(disks)); show();
+                                LayoutTile pc = View(fixture).Tiles(false).Single(item => item.Settings.Id == "pc");
+                                pc.Settings.ItemLayouts = CardContentLayout.Capture(pc); show();
+                                Func<double> cpu = () => DrawnFont(Descendants<TextBlock>(pc.ContentItems().Single(item => item.Id == "cpu").Element).First(text => text.Text == "CPU"), fixture.Root).Height;
+                                double normal = cpu();
+                                foreach (int now in new[] { disks - 1, disks + 1, disks })
+                                {
+                                    fixture.UpdatePc(system(now)); fixture.Render(width, 820);
+                                    // Crossing to two columns can only enlarge a cell that was wider than half the card.
+                                    if (Math.Abs(cpu() / normal - 1) > 0.02)
+                                        failures.Add("full " + width + " " + scale * 100 + "% PC card saved with " + disks + " disks, now " + now + ": " + cpu().ToString("0.0") + "px instead of " + normal.ToString("0.0") + "px");
+                                }
+                            }
+                            fixture.UpdatePc(false);
+                        }
+        }
+
+        // The Win+W picture draws the same cards at 300 DIPs and three heights.
+        private static void VerifyWindowsWidgetTextSize(List<string> failures)
+        {
+            using (Fixture fixture = new Fixture())
+            using (WindowsWidgetRenderer renderer = new WindowsWidgetRenderer())
+            {
+                FrameworkElement root = (FrameworkElement)renderer.Window.FindName("CompactLayout");
+                while (VisualTreeHelper.GetParent(root) is FrameworkElement) root = (FrameworkElement)VisualTreeHelper.GetParent(root);
+                foreach (string id in new[] { "account2", "account3", "account1" })
+                    foreach (string layout in new[] { "user", "automatic" })
+                        foreach (double scale in new[] { 1.0, 1.5 })
+                        {
+                            LayoutSettings settings = layout == "user" ? UserWidgetLayout() : LayoutSettings.Defaults();
+                            foreach (LayoutCardSettings card in settings.Widget.Cards) card.Visible = card.Id == id;
+                            Pump();
+                            var sizes = WindowsWidgetRenderer.Heights.ToDictionary(height => height, height => new Dictionary<string, double>());
+                            foreach (CardState state in TextStates.Where(state => !state.SignedOut).Take(5))
+                            {
+                                state.Apply(fixture); foreach (AccountState account in fixture.Accounts) account.LastSnapshot.UpdatedAt = DateTime.Now;
+                                renderer.Render(fixture.Accounts.Where(account => "account" + account.Number == id), settings, null, scale, DateTime.UtcNow);
+                                foreach (int height in WindowsWidgetRenderer.Heights)
+                                {
+                                    root.Measure(new Size(300, height)); root.Arrange(new Rect(0, 0, 300, height)); root.UpdateLayout();
+                                    LayoutTile tile = renderer.Layout.Tiles(true).Single(item => item.Card.IsVisible);
+                                    CheckCardLines(root, tile, "Win+W " + height + " " + layout + " " + scale * 100 + "% " + state.Name, sizes[height], failures);
+                                }
+                            }
+                        }
+            }
+        }
+
+        // What the editor saves is the size the user chose, never the size or width of the text shown at that moment.
+        private static void VerifyLineEditing(Action<string> report)
+        {
+            using (Fixture fixture = new Fixture())
+            {
+                LayoutSettings original = UserWidgetLayout(), accepted = null;
+                string untouched = original.ToJson();
+                CardState two = TextStates.Single(state => state.Name == "two"), none = TextStates[0], longest = TextStates.Single(state => state.Name == "longest");
+                two.Apply(fixture); fixture.FontScale(1.5); fixture.Layout(original, true); fixture.Render(476, 1031);
+                LayoutEditor editor = fixture.Editor(original, true, state => { }, state => accepted = state);
+                RenderEditor(editor, root => {
+                    editor.SetItemEditing(true); root.UpdateLayout();
+                    Func<LayoutTile> tile = () => View(fixture).Tiles(true).Single(item => item.Settings.Id == "account2" && item.Card.IsVisible);
+                    Func<string, LayoutItemSettings> saved = id => editor.Draft.Widget.Card("account2").ItemLayouts.Single(item => item.Id == id);
+                    Func<string, FrameworkElement> element = id => tile().ContentItems().Single(item => item.Id == id).Element;
+                    Func<string, double> font = id => DrawnFont((TextBlock)element(id), fixture.Root).Height;
+                    Func<string, string, Thumb> handle = (kind, id) => Descendants<Thumb>(Descendants<LayoutContentAdorner>(root).Single()).Single(thumb => Convert.ToString(thumb.Tag) == kind + ":" + id);
+                    Action<CardState> say = state => { state.Apply(fixture); fixture.Call("BindAccountPage"); root.UpdateLayout(); };
+                    double height = saved("credits").Height, neighbour = saved("subscription").Height, size = font("credits");
+                    string others = String.Join("|", editor.Draft.Widget.Cards.SelectMany(card => card.ItemLayouts).Where(item => item.Id != "credits").Select(item => item.X + "," + item.Y + "," + item.Width + "," + item.Height));
+                    Descendants<LayoutContentAdorner>(root).Single().ReadModifiers = () => ModifierKeys.Alt;
+                    Require(((TextBlock)element("credits")).Text == "초기화권 2개 · 1일 9시간 남음", "The user's row has no room for the full reset text: " + ((TextBlock)element("credits")).Text);
+                    // Moving up out of the shared row, with the text changing between the moves.
+                    foreach (CardState state in new[] { two, longest, none, two, longest, none })
+                    {
+                        say(state);
+                        Rect before = Drawn(element("credits"), root);
+                        DragItem(root, handle("move", "credits"), 0, -3);
+                        Require(Math.Abs(saved("credits").Height - height) < 0.000001 && Math.Abs(font("credits") / size - 1) < 0.001, "Moving a line after its text changed altered its size: " + saved("credits").Height + "/" + height);
+                        Require(Math.Abs(Drawn(element("credits"), root).Top - before.Top + 3) < 1, "A moved line did not follow the pointer.");
+                    }
+                    Require(others == String.Join("|", editor.Draft.Widget.Cards.SelectMany(card => card.ItemLayouts).Where(item => item.Id != "credits").Select(item => item.X + "," + item.Y + "," + item.Width + "," + item.Height)), "Moving one line changed other saved items.");
+                    // A deliberate resize sets the size for every later text, also when the long text already reaches the card edge.
+                    foreach (double change in new[] { 0.2, -0.3 })
+                    {
+                        say(two); height = saved("credits").Height; size = font("credits");
+                        Rect shown = Drawn(element("credits"), root);
+                        DragItem(root, handle("resize", "credits"), shown.Width * change, shown.Height * change);
+                        double factor = saved("credits").Height / height;
+                        Require(Math.Abs(factor - 1 - change) < 0.05, "The resize handle did not change the size of a long line: " + factor + " for " + change);
+                        foreach (CardState state in new[] { two, none, longest })
+                        { say(state); Require(Math.Abs(font("credits") / size / factor - 1) < 0.01, "A resized line is not drawn at its new size: " + state.Name + " " + font("credits") + " / " + size * factor); }
+                    }
+                    Require(saved("subscription").Height == neighbour, "Resizing one line changed its neighbour.");
+                    // Magnetic lines meet the text as it is drawn.
+                    say(two); Descendants<LayoutContentAdorner>(root).Single().ReadModifiers = () => ModifierKeys.None;
+                    editor.EditItem("credits", 0.5, 0.05, 0.3, 0.08); root.UpdateLayout();
+                    double edge = tile().Card.TransformToAncestor(root).TransformBounds(CardContentLayout.InnerBounds(tile())).Right;
+                    DragItem(root, handle("move", "credits"), edge - Drawn(element("credits"), root).Right - 3, 0);
+                    Require(Math.Abs(Drawn(element("credits"), root).Right - edge) < 1, "A long line did not snap to the card edge.");
+                    Descendants<Button>(root).Single(button => Convert.ToString(button.Content) == "카드 안쪽 모두 원래대로").RaiseEvent(new RoutedEventArgs(Button.ClickEvent)); root.UpdateLayout();
+                    Require(((TextBlock)element("credits")).Text == "초기화권 2개 · 1일 9시간 남음" && ((TextBlock)element("credits")).RenderTransform.Value.IsIdentity, "The automatic layout kept a shortened line.");
+                    editor.EditItem("credits", 0.6, 0.85, 0.3, 0.1); root.UpdateLayout();
+                }, null, 1220, 1200);
+                Require(editor.TrySave() && original.ToJson() == untouched, "The edited lines were not saved, or editing changed the settings in use."); editor.Close();
+                string kept = accepted.ToJson();
+                foreach (CardState state in new[] { longest, none, two })
+                {
+                    state.Apply(fixture); fixture.Layout(accepted, true); fixture.Render(476, 1031);
+                    LayoutSettings again = null;
+                    LayoutEditor reopened = fixture.Editor(accepted, true, value => { }, value => again = value);
+                    RenderEditor(reopened, root => { reopened.SetItemEditing(true); root.UpdateLayout(); }, null);
+                    Require(reopened.TrySave() && CanonicalJson(again.ToJson()) == CanonicalJson(kept), "Opening and saving the editor with another text changed the saved positions."); reopened.Close();
+                    LayoutSettings restored = null;
+                    LayoutEditor cancelled = fixture.Editor(accepted, true, value => restored = value, value => { throw new InvalidOperationException("cancel saved"); });
+                    RenderEditor(cancelled, root => { cancelled.SetItemEditing(true); root.UpdateLayout(); cancelled.EditItem("credits", 0.1, 0.1, 0.5, 0.2); root.UpdateLayout(); }, null);
+                    cancelled.Close();
+                    Require(CanonicalJson(restored.ToJson()) == CanonicalJson(kept), "Cancelling did not restore the saved positions.");
+                }
+            }
+            report("PASS line editing: text changes between repeated moves never change the saved size, a resize sets it for every text, and snap, reset, save, reopen and cancel keep working");
         }
 
         private static void Wait(TimeSpan time)

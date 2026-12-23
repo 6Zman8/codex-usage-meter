@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Net;
 using System.Security.Cryptography;
 using System.Text;
@@ -31,14 +32,21 @@ namespace CodexUsageMeter
 
         public static bool IsMissing(AccountSubscriptionInfo value, DateTime today) { return Format(value, today) == UnavailableText; }
 
-        public static string Format(AccountSubscriptionInfo value, DateTime today)
+        public static string Format(AccountSubscriptionInfo value, DateTime today) { return Wordings(value, today)[0]; }
+
+        // The full text first, then shorter ones for a widget row without room. A date to check again is never shown as a sure one.
+        internal static string[] Wordings(AccountSubscriptionInfo value, DateTime today)
         {
-            if (value == null || !value.Date.HasValue || (!value.IsStale && value.Date.Value.Date < today.Date)) return UnavailableText;
+            string[] unavailable = { UnavailableText };
+            if (value == null || !value.Date.HasValue || (!value.IsStale && value.Date.Value.Date < today.Date)) return unavailable;
             string label = value.Kind == "renewal" ? "구독 갱신 " : value.Kind == "end" ? "구독 종료 " : value.Kind == "period" ? "이용기간 " : value.Kind == "change" ? "플랜 변경 " : null;
-            if (label == null) return UnavailableText;
+            if (label == null) return unavailable;
+            string date = label + value.Date.Value.ToString("M/d", CultureInfo.InvariantCulture) + (value.Kind == "period" ? "까지" : "");
+            string full = date + (value.Kind == "change" ? " → " + PlanName(value.NextPlan) : "");
+            if (value.IsStale) return new[] { full + " · 재확인 필요", date + " · 재확인 필요", label + "재확인 필요" }.Distinct().ToArray();
             int days = (value.Date.Value.Date - today.Date).Days;
-            return label + value.Date.Value.ToString("M/d", CultureInfo.InvariantCulture) + (value.Kind == "period" ? "까지" : value.Kind == "change" ? " → " + PlanName(value.NextPlan) : "") +
-                " · " + (value.IsStale ? "재확인 필요" : days == 0 ? "오늘" : days.ToString(CultureInfo.InvariantCulture) + "일 남음");
+            string left = days == 0 ? "오늘" : days.ToString(CultureInfo.InvariantCulture) + "일";
+            return new[] { full + " · " + left + (days == 0 ? "" : " 남음"), full + " · " + left, full, date }.Distinct().ToArray();
         }
 
         internal static string PlanName(string plan)

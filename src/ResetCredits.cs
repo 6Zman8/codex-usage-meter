@@ -110,6 +110,9 @@ namespace CodexUsageMeter
         internal const string ClaudeUsagePage = "claude.ai 설정 → 사용량";
         internal int? Count;
         internal string Value, Detail, Compact, ToolTip;
+        // Shorter wordings of Compact for a widget row without room; the tooltip and the full card keep the details.
+        private string[] _shorter = new string[0];
+        internal string[] CompactWordings { get { return new[] { Compact }.Concat(_shorter).ToArray(); } }
 
         internal static ResetCreditsText For(AccountSnapshot snapshot, DateTime now)
         {
@@ -129,10 +132,19 @@ namespace CodexUsageMeter
         private static ResetCreditsText Held(int count, List<ResetCreditInfo> credits, DateTime now)
         {
             DateTime? nearest = credits == null ? null : credits.Min(credit => credit.ExpiresAt);
-            return new ResetCreditsText { Count = count, Value = "초기화권 " + count + "개 보유",
-                Detail = nearest.HasValue ? "최근 만료 " + nearest.Value.ToString("MM'/'dd HH:mm") + " · " + DashboardController.FormatRemaining(nearest.Value, now)
+            string held = "초기화권 " + count + "개", remaining = nearest.HasValue ? DashboardController.FormatRemaining(nearest.Value, now) : null;
+            ResetCreditsText text = new ResetCreditsText { Count = count, Value = held + " 보유",
+                Detail = nearest.HasValue ? "최근 만료 " + nearest.Value.ToString("MM'/'dd HH:mm") + " · " + remaining
                     : "보유 개수만 제공됨 · 만료 상세 없음",
-                Compact = "초기화권 " + count + "개" + (nearest.HasValue ? " · " + DashboardController.FormatRemaining(nearest.Value, now) : String.Empty) };
+                Compact = held + (nearest.HasValue ? " · " + remaining : String.Empty) };
+            const string Left = " 남음";
+            if (remaining != null && remaining.EndsWith(Left, StringComparison.Ordinal))
+            {
+                string time = remaining.Substring(0, remaining.Length - Left.Length);
+                text._shorter = new[] { held + " · " + time, held + " · " + time.Split(' ')[0], held }.Distinct().ToArray();
+            }
+            else if (remaining != null) text._shorter = new[] { held };
+            return text;
         }
 
         // Claude's list is the newer of the meter's own reading and Chrome's; resets leave it at their expiry without a new
@@ -166,7 +178,7 @@ namespace CodexUsageMeter
             }
             else
             {
-                text = new ResetCreditsText { Value = "초기화권 확인 필요", Detail = ClaudeUsagePage + "에서 확인", Compact = "초기화권 claude.ai에서 확인" };
+                text = new ResetCreditsText { Value = "초기화권 확인 필요", Detail = ClaudeUsagePage + "에서 확인", Compact = "초기화권 확인 필요" };
                 text.ToolTip = listed == null
                     ? Lines("이 계정의 초기화권 목록을 아직 받지 못했습니다. " + ClaudeUsagePage + "에서 확인해 주세요.",
                         "구독 날짜를 눌러 크롬 연결 스크립트(1.5.0 이상)를 설치하면 크롬에서 claude.ai를 열 때 여기에 표시됩니다.")

@@ -25,8 +25,8 @@ using Forms = System.Windows.Forms;
 
 [assembly: AssemblyTitle("Codex Usage Meter")]
 [assembly: AssemblyProduct("Codex Usage Meter")]
-[assembly: AssemblyVersion("1.11.21.0")]
-[assembly: AssemblyFileVersion("1.11.21.0")]
+[assembly: AssemblyVersion("1.11.22.0")]
+[assembly: AssemblyFileVersion("1.11.22.0")]
 
 namespace CodexUsageMeter
 {
@@ -3421,7 +3421,7 @@ namespace CodexUsageMeter
                 view.CompactSecondaryTimeBar.Value = 0.0;
                 view.CompactSecondaryTimeValue.Text = "--";
                 view.CompactSecondaryRecommendationRing.Data = Geometry.Empty;
-                resetValue.Text = "초기화권 --";
+                CardLine.Show(resetValue, "초기화권 --");
                 resetValue.ToolTip = null;
                 return;
             }
@@ -3456,7 +3456,7 @@ namespace CodexUsageMeter
         internal static void RenderCompactResets(TextBlock value, AccountSnapshot snapshot, DateTime now)
         {
             ResetCreditsText text = ResetCreditsText.For(snapshot, now);
-            value.Text = text.Compact;
+            CardLine.Show(value, text.CompactWordings);
             SetToolTip(value, text.ToolTip);
         }
 
@@ -3598,7 +3598,7 @@ namespace CodexUsageMeter
             // A connected account without a date invites the Chrome connection instead of reporting a dead end.
             bool manual = provider.Supports(AccountCapabilities.ManualSubscription);
             bool chip = authenticated && (manual || provider.Supports(AccountCapabilities.ChromeSubscription)) && AccountSubscription.IsMissing(subscription, DateTime.Today);
-            string text = !authenticated ? "구독 날짜 --" : chip ? (manual ? ManualSubscriptionChipText : SubscriptionChipText) : AccountSubscription.Format(subscription, DateTime.Today);
+            string[] wordings = !authenticated ? new[] { "구독 날짜 --" } : chip ? new[] { manual ? ManualSubscriptionChipText : SubscriptionChipText } : AccountSubscription.Wordings(subscription, DateTime.Today);
             string detail = subscription == null ? (manual ? "구독 갱신일을 직접 입력하면 남은 날짜를 표시합니다." : "계정의 구독 정보를 확인한 뒤 표시합니다.") : subscription.Error;
             if (subscription != null && subscription.Date.HasValue)
                 detail = subscription.Date.Value.ToString(manual ? "yyyy-MM-dd" : "yyyy-MM-dd HH:mm") + " · " + (manual ? "직접 입력한 갱신일입니다." :
@@ -3606,7 +3606,7 @@ namespace CodexUsageMeter
                     (String.IsNullOrWhiteSpace(subscription.Error) ? "" : "\n" + subscription.Error);
             foreach (TextBlock label in new[] { view.SubscriptionValue, view.CompactSubscriptionValue })
             {
-                label.Text = text;
+                CardLine.Show(label, wordings);
                 label.ToolTip = (detail ?? "") + (manual ? "\n클릭하여 갱신일 입력·변경" : "\n클릭하여 크롬 열기 · 탬퍼몽키 연결 스크립트 최초 1회 설치");
                 // Runs every second with the countdown; the look changes only when the chip state does.
                 if (Object.ReferenceEquals(label.Tag, SubscriptionChipTag) == chip) continue;

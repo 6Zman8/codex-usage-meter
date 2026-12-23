@@ -1299,7 +1299,7 @@ namespace CodexUsageMeter
             // Only Claude can tell where its unknown resets are listed.
             Require(text("Account1ResetCreditsValue") == "초기화권 정보 없음" && text("CompactAccount1ResetValue") == "초기화권 정보 없음" &&
                 text("Account2ResetCreditsValue") == "초기화권 확인 필요" && text("Account2ResetCreditsDetail") == "claude.ai 설정 → 사용량에서 확인" &&
-                text("CompactAccount2ResetValue") == "초기화권 claude.ai에서 확인" && text("Account2SubscriptionValue") == DashboardController.SubscriptionChipText &&
+                text("CompactAccount2ResetValue") == "초기화권 확인 필요" && Convert.ToString(((TextBlock)window.FindName("CompactAccount2ResetValue")).ToolTip).Contains("claude.ai 설정 → 사용량에서 확인") && text("Account2SubscriptionValue") == DashboardController.SubscriptionChipText &&
                 ((TextBlock)window.FindName("Account2SubscriptionValue")).ToolTip.ToString().EndsWith("클릭하여 크롬 열기 · 탬퍼몽키 연결 스크립트 최초 1회 설치") &&
                 ((TextBlock)window.FindName("Account1SubscriptionValue")).ToolTip.ToString() == ((TextBlock)window.FindName("Account2SubscriptionValue")).ToolTip.ToString(),
                 "Missing Claude data does not use the Codex missing-data texts and Chrome guidance.");

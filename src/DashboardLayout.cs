@@ -78,6 +78,8 @@ namespace CodexUsageMeter
         public bool ShowingHistory { get { return History != null && History.Visibility == Visibility.Visible; } }
         public Func<List<LayoutContentItem>> ContentItems;
         public readonly Dictionary<FrameworkElement, Visibility> SuppressedItems = new Dictionary<FrameworkElement, Visibility>();
+        // Items whose content found no room at their saved size, with the factor they are drawn at.
+        public readonly Dictionary<string, double> ShrunkItems = new Dictionary<string, double>();
         public LayoutCardSettings Settings;
         public double MinimumHeight;
         public bool KeepNaturalHeight;
@@ -246,6 +248,7 @@ namespace CodexUsageMeter
                     // Saved free placements retain their original natural coordinate space.
                     double bodyHeight = Math.Max(1, innerHeight - headerHeight);
                     tile.Content.Height = Math.Max(bodyHeight, tile.Content.DesiredSize.Height);
+                    if (custom) tile.Content.Height = CardContentLayout.BodyHeight(tile, innerWidth, innerHeight, tile.Content.Height);
                     tile.Surface.Width = innerWidth;
                     tile.Surface.Height = tile.ShowingHistory ? Math.Max(170, innerHeight) : tile.FitNaturalContent && !custom ? Math.Max(innerHeight, tile.Content.Height + headerHeight) : innerHeight;
                     tile.Surface.ClipToBounds = custom;
@@ -367,6 +370,14 @@ namespace CodexUsageMeter
                 quota.SetBinding(FrameworkElement.WidthProperty, new System.Windows.Data.Binding("Width") { Source = card });
             }
             foreach (LayoutTile tile in _tiles) tile.ContentItems = delegate { return DescribeItems(tile); };
+            // A line that appears inside a fixed row is measured after the panel gave the stretching row its height.
+            for (int index = 0; index < 3; index++)
+            {
+                Grid content = _tiles[0, index].Content;
+                foreach (FrameworkElement child in content.Children)
+                    if (!content.RowDefinitions[Grid.GetRow(child)].Height.IsStar)
+                        child.SizeChanged += (sender, e) => { if (e.HeightChanged) _panels[0].InvalidateMeasure(); };
+            }
             // Fit the chart row, not the entire PC card: the header must retain
             // the full viewport width even when the natural chart is taller.
             Grid pcContent = _tiles[1, 2].Content;
@@ -387,11 +398,14 @@ namespace CodexUsageMeter
         private List<LayoutContentItem> DescribeItems(LayoutTile tile)
         {
             var result = new List<LayoutContentItem>();
-            Action<string, string, FrameworkElement> add = (id, label, element) => {
-                if (element != null) result.Add(new LayoutContentItem { Id = id, Label = label, Element = element });
+            Func<string, string, FrameworkElement, LayoutContentItem> add = (id, label, element) => {
+                LayoutContentItem item = new LayoutContentItem { Id = id, Label = label, Element = element };
+                if (element != null) result.Add(item);
+                return item;
             };
             bool compact = tile == _tiles[1, 0] || tile == _tiles[1, 1] || tile == _tiles[1, 2];
             bool pc = tile == _tiles[0, 2] || tile == _tiles[1, 2];
+            string account = (compact ? "CompactAccount" : "Account") + (tile == _tiles[0, 0] || tile == _tiles[1, 0] ? 1 : 2);
             Grid body = tile.Content;
             add("header", pc ? "제목·상태" : "제목·계정 버튼", tile.Header);
             if (!pc && !compact)
@@ -399,7 +413,14 @@ namespace CodexUsageMeter
                 string[] keys = { "header", "short", "weekly", "credits", "stats", "calendar", "status" };
                 string[] names = { "제목", "5시간 한도", "주간 한도", "초기화권·구독", "사용 통계", "달력·7일", "상태 안내" };
                 foreach (FrameworkElement child in body.Children)
-                    if (Grid.GetRow(child) > 0) add(keys[Grid.GetRow(child)], names[Grid.GetRow(child)], child);
+                {
+                    string key = keys[Grid.GetRow(child)];
+                    if (key == "header") continue;
+                    LayoutContentItem item = add(key, names[Grid.GetRow(child)], child);
+                    if (key == "weekly") item.Extra = Find<FrameworkElement>(account + "ScopedLimit");
+                    if (key == "calendar") item.Fills = true;
+                    if (key == "status") item.Wrapped = (TextBlock)child;
+                }
             }
             else if (!pc)
             {
@@ -407,11 +428,11 @@ namespace CodexUsageMeter
                 foreach (FrameworkElement child in _compactQuotas[slot].Children)
                 {
                     int column = Grid.GetColumn(child);
-                    add(column == 0 ? "weekly" : column == 2 ? "short" : "countdown", column == 0 ? "주간 원형 게이지" : column == 2 ? "5시간 원형 게이지" : "갱신까지", child);
+                    LayoutContentItem item = add(column == 0 ? "weekly" : column == 2 ? "short" : "countdown", column == 0 ? "주간 원형 게이지" : column == 2 ? "5시간 원형 게이지" : "갱신까지", child);
+                    if (column == 0) item.Extra = Find<FrameworkElement>(account + "ScopedLimit");
                 }
-                string prefix = "CompactAccount" + (slot + 1);
-                add("credits", "초기화권", Find<TextBlock>(prefix + "ResetValue"));
-                add("subscription", "구독 날짜", Find<TextBlock>(prefix + "SubscriptionValue"));
+                add("credits", "초기화권", Find<TextBlock>(account + "ResetValue")).Line = true;
+                add("subscription", "구독 날짜", Find<TextBlock>(account + "SubscriptionValue")).Line = true;
             }
             else
             {
@@ -423,14 +444,14 @@ namespace CodexUsageMeter
                     string key = compact ? keys[i] : Convert.ToString(child.Tag);
                     string label = compact ? names[i] : System.Windows.Automation.AutomationProperties.GetName(child);
                     if (String.IsNullOrWhiteSpace(label)) label = key == "memory" ? "RAM" : key.ToUpperInvariant();
-                    add(key, label, child);
+                    add(key, label, child).Fills = !compact;
                 }
                 if (compact)
                 {
                     add("networkDown", "내려받기", Find<Grid>("CompactNetworkDownGauge"));
                     add("networkUp", "올리기", Find<Grid>("CompactNetworkUpGauge"));
                 }
-                else add("status", "상태 안내", body.Children.OfType<FrameworkElement>().FirstOrDefault(child => Grid.GetRow(child) == 2));
+                else add("status", "상태 안내", body.Children.OfType<FrameworkElement>().FirstOrDefault(child => Grid.GetRow(child) == 2)).Wrapped = Find<TextBlock>("SystemStatus");
             }
             return result;
         }
@@ -544,7 +565,9 @@ namespace CodexUsageMeter
                 item.Visibility = tile.Settings.Shows(key) && tile.Settings.ShowsItem(Convert.ToString(item.Tag)) ? Visibility.Visible : Visibility.Collapsed;
             }
             int count = items.Children.Cast<UIElement>().Count(item => item.Visibility == Visibility.Visible);
-            items.Columns = count >= 6 ? 2 : 1;
+            // Saved cells keep the columns they were placed in when a device comes or goes; a cell of one column is wider than half the card.
+            LayoutItemSettings[] placed = tile.Settings.ItemLayouts.Where(item => item.Id != "header" && item.Id != "status").ToArray();
+            items.Columns = placed.Length >= 6 || (count >= 6 && !placed.Any(item => item.Width > 0.5)) ? 2 : 1;
             tile.MinimumHeight = 100 * Math.Max(1, fontScale / 1.3) + Math.Max(1, (int)Math.Ceiling(count / (double)items.Columns)) * 87 * Math.Max(1, fontScale / 1.5);
         }
         private void ApplyCompactPc(LayoutTile tile, double fontScale)

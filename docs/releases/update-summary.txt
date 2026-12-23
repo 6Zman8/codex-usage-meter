@@ -1,1 +1,1 @@
-Claude limit resets are no longer shown as none when Claude withholds the list. The Chrome connection now reads the real resets.
+Limit reset and subscription texts in the widget keep their normal size; a longer text no longer shrinks to fit its saved box.
