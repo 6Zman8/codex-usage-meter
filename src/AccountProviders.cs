@@ -129,6 +129,39 @@ namespace CodexUsageMeter
                 snapshot.RemoteAccountId, snapshot.RemoteOrganizationId) : null;
         }
 
+        // A server-requested wait and a slot without a sign-in are their own states, not failures.
+        internal static bool RefreshFailed(AccountSnapshot snapshot)
+        {
+            return snapshot != null && !String.IsNullOrEmpty(snapshot.Error) && !snapshot.NotLinked &&
+                snapshot.ErrorKind != AccountErrorKind.RateLimited;
+        }
+
+        internal static string FailureText(AccountSnapshot snapshot) { return "조회 실패 · " + FailureReason(snapshot); }
+
+        private static string FailureReason(AccountSnapshot snapshot)
+        {
+            switch (snapshot.ErrorKind)
+            {
+                case AccountErrorKind.InstallNeeded: return "앱 없음";
+                case AccountErrorKind.LoginRequired:
+                case AccountErrorKind.RenewalBlocked: return "다시 로그인 필요";
+                case AccountErrorKind.UnsupportedAuthentication: return "지원 안 되는 로그인";
+                case AccountErrorKind.ScopeDenied: return "조회 권한 없음";
+                case AccountErrorKind.Timeout: return "응답 시간 초과";
+                case AccountErrorKind.Canceled: return "조회 중단됨";
+                case AccountErrorKind.IdentityUnavailable: return "계정 확인 불가";
+                case AccountErrorKind.IdentityMismatch: return "계정 불일치";
+                case AccountErrorKind.Storage: return "파일 접근 오류";
+                case AccountErrorKind.Network: return "연결 오류";
+                case AccountErrorKind.InvalidResponse: return "응답 형식 오류";
+                case AccountErrorKind.UnknownProvider: return "공급자 선택 필요";
+                case AccountErrorKind.QuotaUnavailable: return "한도 정보 없음";
+            }
+            // Codex leaves its permanent errors unclassified so that they are not retried.
+            return snapshot.Error == CodexRpcClient.SignInNeededMessage ? "다시 로그인 필요" :
+                snapshot.Error.Contains(CodexRpcClient.MissingCodexMessage) ? "Codex 앱 없음" : "기타 오류";
+        }
+
         internal static Task<AccountSnapshot> RefreshSafelyAsync(IUsageAccount account)
         { return RefreshSafelyAsync(account, milliseconds => Task.Delay(milliseconds)); }
 

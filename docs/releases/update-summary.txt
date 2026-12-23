@@ -1,1 +1,1 @@
-Phone remote app 1.1.5: a PC shut down from the app now shows a single Power on button.
+Failed account refreshes are now shown on the card and in the footer, and startup no longer asks to connect again.

@@ -56,6 +56,8 @@ namespace CodexUsageMeter
         public List<QuotaGroup> QuotaGroups { get; set; }
         // Which family Primary/Secondary show; only a card's display copy differs from 0.
         public int QuotaGroupIndex { get; set; }
+        // Display states, kept out of the saved reading: no first result yet / no sign-in in this slot to read with.
+        internal bool Pending, NotLinked;
         internal AccountSnapshot ShallowCopy() { return (AccountSnapshot)MemberwiseClone(); }
     }
 
@@ -368,7 +370,7 @@ namespace CodexUsageMeter
                 string codexPath = _codexPathResolver();
                 if (String.IsNullOrWhiteSpace(codexPath) || !File.Exists(codexPath))
                 {
-                    throw new FileNotFoundException("현재 설치된 codex.exe를 찾을 수 없습니다.", codexPath);
+                    throw new FileNotFoundException("현재 설치된 " + MissingCodexMessage, codexPath);
                 }
 
                 ProcessStartInfo start = new ProcessStartInfo();
@@ -858,6 +860,9 @@ namespace CodexUsageMeter
             return AccountErrorKind.None;
         }
 
+        internal const string SignInNeededMessage = "계정 연결이 필요합니다.";
+        internal const string MissingCodexMessage = "codex.exe를 찾을 수 없습니다.";
+
         private static string FriendlyError(Exception error)
         {
             if (error == null)
@@ -867,7 +872,7 @@ namespace CodexUsageMeter
             string message = error.Message;
             if (message != null && message.IndexOf("authentication required", StringComparison.OrdinalIgnoreCase) >= 0)
             {
-                return "계정 연결이 필요합니다.";
+                return SignInNeededMessage;
             }
             return String.IsNullOrWhiteSpace(message) ? "알 수 없는 오류" : message;
         }
@@ -1037,7 +1042,7 @@ namespace CodexUsageMeter
                 }
             }
 
-            throw new FileNotFoundException("codex.exe를 찾을 수 없습니다. Codex 데스크톱 앱 또는 CLI가 필요합니다.");
+            throw new FileNotFoundException(CodexRpcClient.MissingCodexMessage + " Codex 데스크톱 앱 또는 CLI가 필요합니다.");
         }
     }
 }

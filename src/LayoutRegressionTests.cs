@@ -32,6 +32,7 @@ namespace CodexUsageMeter
         public static void Run(Action<string> report, string previewDirectory, string evidenceDirectory)
         {
             LayoutSettings itemLayout = LayoutSettings.Parse("{\"Version\":1,\"Widget\":{\"Columns\":1,\"Cards\":[{\"Id\":\"account1\",\"Visible\":true,\"Span\":1,\"Size\":1,\"ItemLayouts\":[{\"Id\":\"weekly\",\"X\":0.2,\"Y\":0.3,\"Width\":0.4,\"Height\":0.5}]}]}}");
+            VerifyRefreshStates(report, previewDirectory, evidenceDirectory);
             VerifyVerticalShrink(report);
             VerifySavedLowHeader(report);
             VerifyCardEdges(report);
@@ -1938,6 +1939,143 @@ namespace CodexUsageMeter
                 Require(!restored.Widget.Card("account1").ShowsItem("subscription"), "cancel did not restore hidden items");
             }
             report("PASS item visibility: header/gauge/subscription/PC hide and restore, saved draft isolation, cancel, per-account/mode independence");
+        }
+
+        private static void VerifyRefreshStates(Action<string> report, string previewDirectory, string evidenceDirectory)
+        {
+            const string Register = "오른쪽 위 '연결 ▾'을 눌러 계정을 등록하세요.", Warning = "#FCD34D", Muted = "#A1A1AA", Green = "#2F9E7E";
+            using (Fixture fixture = new Fixture())
+            {
+                Func<string, FrameworkElement> find = name => (FrameworkElement)fixture.Window.FindName(name);
+                Func<string, string> text = name => ((TextBlock)find(name)).Text;
+                Func<string, bool> shown = name => find(name).Visibility == Visibility.Visible;
+                Action<AccountSnapshot, AccountSnapshot> bind = (first, second) => {
+                    fixture.Accounts[0].LastSnapshot = first; fixture.Accounts[1].LastSnapshot = second;
+                    fixture.Layout(LayoutSettings.Defaults(), true); fixture.Call("UpdateFooter");
+                };
+                Action<string, string> footer = (pattern, dot) => {
+                    foreach (string prefix in new[] { "", "Compact" })
+                    {
+                        Require(System.Text.RegularExpressions.Regex.IsMatch(text(prefix + "FooterStatus"), "^" + pattern + "$"), "Wrong footer: " + text(prefix + "FooterStatus"));
+                        RequireColor(((System.Windows.Shapes.Ellipse)find(prefix + "FooterStatusDot")).Fill, dot, "footer dot");
+                    }
+                };
+                Action<string, string, string, string> card = (slot, identity, color, tip) => {
+                    TextBlock line = (TextBlock)find("CompactAccount" + slot + "Identity");
+                    Require(line.Text == identity && (tip == null ? line.ToolTip == null : Convert.ToString(line.ToolTip) == tip), "Wrong card line: " + line.Text + " / " + line.ToolTip);
+                    RequireColor(line.Foreground, color, "card line of account " + slot);
+                };
+                AccountSnapshot good = fixture.Accounts[0].LastSnapshot, other = fixture.Accounts[1].LastSnapshot;
+                const string NetworkError = "이 계정의 사용량을 갱신하지 못했습니다. 연결 상태를 확인해 주세요.", LoginError = "Claude 인증이 만료되었거나 취소되었습니다. 연결에서 다시 로그인해 주세요.";
+                AccountSnapshot network = new AccountSnapshot { ProviderId = "codex", IsAuthenticated = true, Email = "person@example.test", PlanType = "plus",
+                    ErrorKind = AccountErrorKind.Network, Error = NetworkError };
+                AccountSnapshot login = new AccountSnapshot { ProviderId = "claude", ErrorKind = AccountErrorKind.LoginRequired, Error = LoginError };
+
+                bind(good, other);
+                footer(@"계정 사용량 \d\d:\d\d:\d\d 갱신", Green);
+                RequireColor(((TextBlock)find("CompactAccount1Identity")).Foreground, Muted, "healthy card line");
+
+                bind(network, login);
+                card("1", "조회 실패 · 연결 오류", Warning, NetworkError); card("2", "조회 실패 · 다시 로그인 필요", Warning, LoginError);
+                Require(!shown("CompactAccount1LoginButton") && shown("CompactAccount2LoginButton"), "A failed slot offers the wrong connect button.");
+                footer(@"계정 1, 2 조회 실패 · \d\d:\d\d 시도", Warning);
+                fixture.Call("SetFooterText", "계정 사용량을 확인하는 중…"); footer("계정 사용량을 확인하는 중…", Warning);
+                fixture.Call("UpdateFooter");
+                CheckRefreshTextFits(fixture, previewDirectory, "failed");
+
+                bind(good, login);
+                Require(text("CompactAccount1Identity").Contains(good.Email) && text("CompactAccount1SecondaryValue") == "98%", "One failure hid the other account's reading.");
+                RequireColor(((TextBlock)find("CompactAccount1Identity")).Foreground, Muted, "card line after recovery");
+                footer(@"계정 2 조회 실패 · \d\d:\d\d 시도", Warning);
+
+                AccountSnapshot limited = good.ShallowCopy();
+                limited.ErrorKind = AccountErrorKind.RateLimited; limited.Error = "요청 제한"; limited.RetryAfterUtc = DateTime.UtcNow.AddMinutes(10);
+                bind(limited, other);
+                card("1", "요청 제한 대기 · " + limited.RetryAfterUtc.Value.ToLocalTime().ToString("HH:mm") + " 이후 재확인", Muted, "요청 제한");
+                Require(text("CompactAccount1SecondaryValue") == "98%", "A rate-limit wait dropped the kept reading.");
+                footer(@"계정 사용량 \d\d:\d\d:\d\d 갱신", Green);
+
+                AccountSnapshot same = good.ShallowCopy(), twin = other.ShallowCopy();
+                same.RemoteAccountId = twin.RemoteAccountId = "same";
+                bind(same, twin);
+                footer("주의: 여러 칸에 같은 계정이 연결되어 있습니다\\.", Green);
+
+                bind(null, null);
+                foreach (string slot in new[] { "1", "2" })
+                {
+                    card(slot, "연결 확인 중…", Muted, null);
+                    Require(text("Account" + slot + "Identity") == "연결 확인 중…" && !shown("CompactAccount" + slot + "LoginButton") &&
+                        !shown("Account" + slot + "LoginButton") && !shown("Account" + slot + "Status"), "A slot without a first result asks to connect.");
+                }
+                fixture.Call("SetFooterText", "계정 사용량을 확인하는 중…");
+                CheckRefreshTextFits(fixture, previewDirectory, "pending");
+
+                bind(new AccountSnapshot(), null);
+                card("1", Register, Muted, null);
+                Require(shown("CompactAccount1LoginButton") && shown("Account1LoginButton") && text("Account1Identity") == "연결되지 않음" &&
+                    text("Account1Status") == "연결 버튼으로 이 칸 전용 계정을 등록하세요." && text("CompactAccount2Identity") == "연결 확인 중…",
+                    "The first result of an unconnected slot did not restore the connection entry.");
+                footer(@"계정 사용량 \d\d:\d\d:\d\d 갱신", Green);
+                string empty = Path.Combine(evidenceDirectory, "unlinked-" + Guid.NewGuid().ToString("N"));
+                foreach (Func<IUsageAccount> create in new Func<IUsageAccount>[] { () => new ClaudeUsageAccount(empty), () => new AntigravityUsageAccount(empty) })
+                    using (IUsageAccount account = create())
+                    {
+                        AccountSnapshot unlinked = account.RefreshAsync().GetAwaiter().GetResult();
+                        bind(unlinked, other);
+                        card("1", unlinked.Error, Muted, unlinked.Error);
+                        Require(shown("CompactAccount1LoginButton"), "An unconnected " + account.Provider.Id + " slot lost its connect button.");
+                        footer(@"계정 사용량 \d\d:\d\d:\d\d 갱신", Green);
+                    }
+
+                // The fixture has no account switcher, so the refresh throws before any slot gets a result.
+                bind(null, other);
+                var dispatcher = System.Windows.Threading.Dispatcher.CurrentDispatcher;
+                var context = System.Threading.SynchronizationContext.Current;
+                fixture.Set("_accountOperationGate", new System.Threading.SemaphoreSlim(1, 1));
+                using (var resume = new ResumeRefreshScheduler(dispatcher, () => false, () => System.Threading.Tasks.Task.FromResult(0), TimeSpan.FromSeconds(5)))
+                    try
+                    {
+                        fixture.Set("_resumeRefresh", resume);
+                        System.Threading.SynchronizationContext.SetSynchronizationContext(new System.Windows.Threading.DispatcherSynchronizationContext(dispatcher));
+                        var refresh = (System.Threading.Tasks.Task)fixture.Call("RefreshAccountsAsync", false);
+                        for (int wait = 0; wait < 100 && !refresh.IsCompleted; wait++) Wait(TimeSpan.FromMilliseconds(50));
+                        Require(refresh.IsCompleted, "The throwing refresh did not finish."); refresh.GetAwaiter().GetResult();
+                    }
+                    finally { System.Threading.SynchronizationContext.SetSynchronizationContext(context); }
+                Require(text("CompactAccount1Identity") == "조회 실패 · 기타 오류" && shown("CompactAccount1LoginButton") && shown("Account1LoginButton") &&
+                    ReferenceEquals(fixture.Accounts[1].LastSnapshot, other), "A first refresh that throws leaves the slot pending or drops another reading.");
+                footer("계정 갱신 실패: .+", Warning);
+            }
+            report("PASS refresh states: failed, mixed, rate-limited, duplicate, first-refresh pending, unconnected and a throwing first refresh; failed/pending text fits at 100/150%");
+        }
+
+        private static void CheckRefreshTextFits(Fixture fixture, string previewDirectory, string state)
+        {
+            foreach (bool compact in new[] { true, false })
+                foreach (double scale in new[] { 1.0, 1.5 })
+                {
+                    fixture.FontScale(scale); fixture.Layout(LayoutSettings.Defaults(), compact);
+                    int width = compact ? 476 : 1280, height = compact ? 1032 : 820;
+                    fixture.Render(width, height);
+                    if (previewDirectory != null)
+                        fixture.Capture(Path.Combine(previewDirectory, "refresh-" + state + (compact ? "-widget-" : "-full-") + (scale * 100) + ".png"));
+                    string prefix = compact ? "Compact" : "";
+                    foreach (string name in new[] { prefix + "Account1Identity", prefix + "Account2Identity", prefix + "FooterStatus", "Account1Status", "Account2Status" })
+                    {
+                        TextBlock line = (TextBlock)fixture.Window.FindName(name);
+                        if (!line.IsVisible) continue;
+                        TextBlock free = new TextBlock { Text = line.Text, FontFamily = line.FontFamily, FontSize = line.FontSize, FontWeight = line.FontWeight };
+                        TextOptions.SetTextFormattingMode(free, TextOptions.GetTextFormattingMode(line));
+                        free.Measure(new Size(line.TextWrapping == TextWrapping.NoWrap ? Double.PositiveInfinity : line.ActualWidth, Double.PositiveInfinity));
+                        Require(free.DesiredSize.Width <= line.ActualWidth + 1 && free.DesiredSize.Height <= line.ActualHeight + 1,
+                            state + " text is cut off: " + name + " at " + scale + " needs " + free.DesiredSize + ", has " + line.RenderSize);
+                    }
+                    FrameworkElement status = (FrameworkElement)fixture.Window.FindName(prefix + "FooterStatus"),
+                        next = (FrameworkElement)fixture.Window.FindName(compact ? "CompactAccountPageButton" : "AccountPagePreviousButton");
+                    Require(status.TranslatePoint(new Point(status.ActualWidth, 0), fixture.Root).X <= next.TranslatePoint(new Point(0, 0), fixture.Root).X,
+                        "The footer text runs under the page button at " + scale);
+                }
+            fixture.FontScale(1.5);
         }
 
         private static void Wait(TimeSpan time)

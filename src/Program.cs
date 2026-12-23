@@ -25,8 +25,8 @@ using Forms = System.Windows.Forms;
 
 [assembly: AssemblyTitle("Codex Usage Meter")]
 [assembly: AssemblyProduct("Codex Usage Meter")]
-[assembly: AssemblyVersion("1.11.18.0")]
-[assembly: AssemblyFileVersion("1.11.18.0")]
+[assembly: AssemblyVersion("1.11.19.0")]
+[assembly: AssemblyFileVersion("1.11.19.0")]
 
 namespace CodexUsageMeter
 {
@@ -551,7 +551,11 @@ namespace CodexUsageMeter
         private bool _editingLayout;
         internal bool StartInTray, StartMaximized, StartFull;
         private bool _windowInitialized;
+        private const string WarningColor = "#FCD34D";
+        private const string PendingText = "연결 확인 중…";
         private readonly TextBlock _footerStatus;
+        private readonly System.Windows.Shapes.Ellipse _footerStatusDot;
+        private readonly System.Windows.Shapes.Ellipse _compactFooterStatusDot;
         private readonly UniformGrid _performanceItemsPanel;
         private readonly TextBlock _performanceCountText;
         private readonly TextBlock _systemStatus;
@@ -698,6 +702,8 @@ namespace CodexUsageMeter
             _trayLimitComboBox = Find<ComboBox>("TrayLimitComboBox");
             _trayUsageOptions = Find<StackPanel>("TrayUsageOptions");
             _footerStatus = Find<TextBlock>("FooterStatus");
+            _footerStatusDot = Find<System.Windows.Shapes.Ellipse>("FooterStatusDot");
+            _compactFooterStatusDot = Find<System.Windows.Shapes.Ellipse>("CompactFooterStatusDot");
             _performanceItemsPanel = Find<UniformGrid>("PerformanceItemsPanel");
             _performanceCountText = Find<TextBlock>("PerformanceCountText");
             _systemStatus = Find<TextBlock>("SystemStatus");
@@ -2263,7 +2269,7 @@ namespace CodexUsageMeter
             AccountSnapshot snapshot = state.LastSnapshot;
             if (snapshot == null)
             {
-                snapshot = new AccountSnapshot { ProviderId = state.Client.Provider.Id,
+                snapshot = new AccountSnapshot { ProviderId = state.Client.Provider.Id, Pending = true,
                     ResetCredits = new List<ResetCreditInfo>(), DailyUsage = new List<DailyUsageBucket>() };
             }
             UpdateAccount(view, snapshot);
@@ -2377,6 +2383,12 @@ namespace CodexUsageMeter
             }
             catch (Exception ex)
             {
+                // Without a first result these slots would stay on the pending text with no connect button.
+                AccountState[] pending = _accounts.Where(state => state.LastSnapshot == null).ToArray();
+                foreach (AccountState state in pending)
+                    state.LastSnapshot = new AccountSnapshot { ProviderId = state.Client.Provider.Id, UpdatedAt = DateTime.Now, Error = ex.Message };
+                if (pending.Length > 0) BindAccountPage();
+                SetFooterWarning(true);
                 SetFooterText("계정 갱신 실패: " + ex.Message);
             }
             finally
@@ -3147,18 +3159,18 @@ namespace CodexUsageMeter
             view.LoginButton.Visibility = Visibility.Visible;
             if (!snapshot.IsAuthenticated)
             {
-                view.Identity.Text = "연결되지 않음";
-                view.LoginButton.Visibility = Visibility.Visible;
+                view.Identity.Text = snapshot.Pending ? PendingText : "연결되지 않음";
+                view.LoginButton.Visibility = snapshot.Pending ? Visibility.Collapsed : Visibility.Visible;
                 view.CodexLoginButton.Visibility = Visibility.Collapsed;
                 view.CompactCodexLoginButton.Visibility = Visibility.Collapsed;
                 view.LogoutButton.Visibility = Visibility.Collapsed;
                 ClearWindow(view.PrimaryName, view.PrimaryValue, view.PrimaryBar, view.PrimaryPaceBar, view.PrimaryPace, view.PrimaryTimeBar, view.PrimaryReset, view.PrimaryRemaining, "단기 한도", false);
                 ClearWindow(view.SecondaryName, view.SecondaryValue, view.SecondaryBar, view.SecondaryPaceBar, view.SecondaryPace, view.SecondaryTimeBar, view.SecondaryReset, view.SecondaryRemaining, "장기 한도", true);
                 ClearAccountExtras(view, provider);
-                view.Status.Text = String.IsNullOrWhiteSpace(snapshot.Error)
+                view.Status.Text = snapshot.Pending ? String.Empty : String.IsNullOrWhiteSpace(snapshot.Error)
                     ? "연결 버튼으로 이 칸 전용 계정을 등록하세요."
                     : snapshot.Error;
-                view.Status.Visibility = Visibility.Visible;
+                view.Status.Visibility = snapshot.Pending ? Visibility.Hidden : Visibility.Visible;
                 UpdateCompactAccount(view, snapshot);
                 return;
             }
@@ -3267,7 +3279,7 @@ namespace CodexUsageMeter
             ((Button)window.FindName(prefix + "CodexLoginButton")).Visibility =
                 snapshot != null && snapshot.IsAuthenticated && provider.Supports(AccountCapabilities.AppSwitch) ? Visibility.Visible : Visibility.Collapsed;
             ((Button)window.FindName(prefix + "LoginButton")).Visibility =
-                snapshot != null && !snapshot.IsAuthenticated ? Visibility.Visible : Visibility.Collapsed;
+                snapshot != null && !snapshot.IsAuthenticated && !snapshot.Pending ? Visibility.Visible : Visibility.Collapsed;
             string primaryLabel = snapshot == null || snapshot.Primary == null ? "5시간" : snapshot.Primary.Name.Replace(" 한도", "");
             string secondaryLabel = snapshot == null || snapshot.Secondary == null ? "주간" : snapshot.Secondary.Name.Replace(" 한도", "");
             ((TextBlock)window.FindName(prefix + "PrimaryName")).Text = primaryLabel;
@@ -3275,9 +3287,15 @@ namespace CodexUsageMeter
             ((TextBlock)window.FindName(prefix + "SecondaryName")).Text = secondaryLabel;
             ((TextBlock)window.FindName(prefix + "SecondaryTimeName")).Text = secondaryLabel;
 
+            bool failed = AccountProviders.RefreshFailed(snapshot);
+            if (failed) identity.Foreground = BrushFromHex(WarningColor);
+            else identity.ClearValue(TextBlock.ForegroundProperty);
             if (snapshot == null || !snapshot.IsAuthenticated)
             {
-                identity.Text = snapshot != null && !String.IsNullOrEmpty(snapshot.Error) ? snapshot.Error : "오른쪽 위 '연결 ▾'을 눌러 계정을 등록하세요.";
+                string error = snapshot == null || String.IsNullOrEmpty(snapshot.Error) ? null : snapshot.Error;
+                identity.Text = failed ? AccountProviders.FailureText(snapshot) :
+                    snapshot != null && snapshot.Pending ? PendingText : error ?? "오른쪽 위 '연결 ▾'을 눌러 계정을 등록하세요.";
+                identity.ToolTip = error;
                 primaryValue.Text = "--";
                 secondaryValue.Text = "--";
                 view.CompactPrimaryRing.Data = Geometry.Empty;
@@ -3299,6 +3317,7 @@ namespace CodexUsageMeter
             }
             identity.Text = accountName;
             identity.ToolTip = String.IsNullOrEmpty(snapshot.Error) ? accountName : snapshot.Error;
+            if (failed) identity.Text = AccountProviders.FailureText(snapshot);
             if (snapshot.ErrorKind == AccountErrorKind.RateLimited)
                 identity.Text = snapshot.RetryAfterUtc.HasValue
                     ? "요청 제한 대기 · " + snapshot.RetryAfterUtc.Value.ToLocalTime().ToString("HH:mm") + " 이후 재확인"
@@ -3862,14 +3881,29 @@ namespace CodexUsageMeter
                 .Where(delegate(IGrouping<string, AccountState> group) { return group.Count() > 1; })
                 .Select(delegate(IGrouping<string, AccountState> group) { return group.Key; })
                 .FirstOrDefault();
+            string[] failed = _accounts.Where(state => AccountProviders.RefreshFailed(state.LastSnapshot))
+                .Select(state => WindowsWidgetBridge.Shown(state).ToString()).ToArray();
+            SetFooterWarning(failed.Length > 0);
             if (!String.IsNullOrWhiteSpace(duplicatedIdentity))
             {
                 SetFooterText("주의: 여러 칸에 같은 계정이 연결되어 있습니다.");
+            }
+            else if (failed.Length > 0)
+            {
+                SetFooterText("계정 " + String.Join(", ", failed) + " 조회 실패 · " + DateTime.Now.ToString("HH:mm") + " 시도");
             }
             else
             {
                 SetFooterText("계정 사용량 " + DateTime.Now.ToString("HH:mm:ss") + " 갱신");
             }
+        }
+
+        // The dot keeps the last refresh's outcome while other messages pass through the footer text.
+        private void SetFooterWarning(bool warning)
+        {
+            Brush fill = BrushFromHex(warning ? WarningColor : "#2F9E7E");
+            _footerStatusDot.Fill = fill;
+            _compactFooterStatusDot.Fill = fill;
         }
 
         private void SetFooterText(string text)
@@ -3937,7 +3971,7 @@ namespace CodexUsageMeter
             int actual = (int)Math.Round(remainingPercent), recommended = (int)Math.Round(recommendedPercent);
             bool over = actual < recommended;
             pace.Text = "권장 " + recommended.ToString("0") + "% · " + (over ? "-" + (recommended - actual).ToString("0") + "%p 과속" : "여유");
-            pace.Foreground = BrushFromHex(over ? "#FCD34D" : "#8DE0C4");
+            pace.Foreground = BrushFromHex(over ? WarningColor : "#8DE0C4");
             pace.Visibility = Visibility.Visible;
         }
 

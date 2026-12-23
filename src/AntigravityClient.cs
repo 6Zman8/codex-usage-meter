@@ -148,6 +148,7 @@ namespace CodexUsageMeter
                 snapshot.Primary = null; snapshot.Secondary = null; snapshot.QuotaGroups = null; snapshot.HistoryKey = null;
                 snapshot.IdentityVerified = false; snapshot.RateLimitsObservedAtUtc = default(DateTime);
                 if (safe.Kind == AccountErrorKind.LoginRequired || safe.Kind == AccountErrorKind.UnsupportedAuthentication) snapshot.IsAuthenticated = false;
+                snapshot.NotLinked = raw == null && safe.Kind == AccountErrorKind.LoginRequired;
                 // Renewal and plan reloads rewrite the sign-in during a poll; the text now on disk is the one to block.
                 string current = session != null ? session.Credentials.Raw : raw;
                 if (current != null && (safe.Kind == AccountErrorKind.LoginRequired || safe.Kind == AccountErrorKind.ScopeDenied ||

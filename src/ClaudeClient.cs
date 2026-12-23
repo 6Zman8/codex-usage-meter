@@ -550,6 +550,7 @@ namespace CodexUsageMeter
                 snapshot.IdentityVerified = false; snapshot.RateLimitsObservedAtUtc = default(DateTime);
                 if (safe.Kind == AccountErrorKind.LoginRequired || safe.Kind == AccountErrorKind.UnsupportedAuthentication ||
                     safe.Kind == AccountErrorKind.InstallNeeded) snapshot.IsAuthenticated = false;
+                snapshot.NotLinked = raw == null && safe.Kind == AccountErrorKind.LoginRequired;
                 if (raw != null && (safe.Kind == AccountErrorKind.LoginRequired || safe.Kind == AccountErrorKind.ScopeDenied ||
                     safe.Kind == AccountErrorKind.RenewalBlocked || safe.Kind == AccountErrorKind.IdentityMismatch))
                 { _terminalCredentials = raw; _terminalError = safe; }
