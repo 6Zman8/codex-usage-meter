@@ -1,1 +1,1 @@
-Limit reset and subscription texts in the widget keep their normal size; a longer text no longer shrinks to fit its saved box.
+Limit reset texts in the widget are drawn at least as large as the subscription text beside them, also in layouts edited earlier.

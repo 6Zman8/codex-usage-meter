@@ -2160,6 +2160,16 @@ namespace CodexUsageMeter
             return settings;
         }
 
+        // The same cards after their user enlarged the tiny resets as far as the v1.11.21 editor allowed: still below the subscription.
+        private static LayoutSettings EnlargedWidgetLayout()
+        {
+            LayoutSettings settings = UserWidgetLayout();
+            Action<string, LayoutItemSettings> place = (card, item) => { var items = settings.Widget.Card(card).ItemLayouts; items.RemoveAll(value => value.Id == item.Id); items.Add(item); };
+            place("account2", Item("subscription", 0, .9005, .4495, .0995)); place("account2", Item("credits", .5895, .9196, .4105, .0804));
+            place("account3", Item("subscription", 0, .8956, .4720, .1044)); place("account3", Item("credits", .7256, .8873, .2744, .1127));
+            return settings;
+        }
+
         private static DashboardLayoutView View(Fixture fixture)
         { return (DashboardLayoutView)typeof(DashboardController).GetField("_layoutView", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(fixture.Controller); }
 
@@ -2224,7 +2234,7 @@ namespace CodexUsageMeter
             }
             if (drawn.Count < 2) { failures.Add(where + " " + tile.Settings.Id + " does not show both lines"); return; }
             LayoutItemSettings credits = tile.Settings.ItemLayouts.FirstOrDefault(item => item.Id == "credits"), subscription = tile.Settings.ItemLayouts.FirstOrDefault(item => item.Id == "subscription");
-            double expected = credits == null || subscription == null ? 1 : credits.Height / subscription.Height;
+            double expected = credits == null || subscription == null ? 1 : Math.Max(1, credits.Height / subscription.Height);
             if (Math.Abs(drawn["credits"] / drawn["subscription"] / expected - 1) > 0.015)
                 failures.Add(where + " " + tile.Settings.Id + " draws the resets at " + drawn["credits"].ToString("0.0") + "px beside a subscription at " + drawn["subscription"].ToString("0.0") + "px");
         }
@@ -2260,13 +2270,13 @@ namespace CodexUsageMeter
                 Action<LayoutSettings, bool> capture = (settings, compact) => {
                     foreach (LayoutTile tile in View(fixture).Tiles(compact).Where(item => item.Card.IsVisible)) tile.Settings.ItemLayouts = CardContentLayout.Capture(tile);
                 };
-                foreach (string layout in new[] { "user", "initial", "automatic", "captured", "full-automatic", "full-captured" })
+                foreach (string layout in new[] { "user", "user-enlarged", "initial", "automatic", "captured", "full-automatic", "full-captured" })
                     foreach (double scale in new[] { 1.5, 1.0 })
                         foreach (int width in layout.StartsWith("full") ? new[] { 1280, 900 } : new[] { 476, 320 })
                         {
                             bool compact = !layout.StartsWith("full");
                             int height = compact ? 1031 : 820;
-                            LayoutSettings settings = layout == "user" ? UserWidgetLayout() : layout == "initial" ? LayoutSettings.Initial() : LayoutSettings.Defaults();
+                            LayoutSettings settings = layout == "user" ? UserWidgetLayout() : layout == "user-enlarged" ? EnlargedWidgetLayout() : layout == "initial" ? LayoutSettings.Initial() : LayoutSettings.Defaults();
                             fixture.FontScale(scale); TextStates[0].Apply(fixture);
                             for (int page = 0; page < 2; page++)
                             {
@@ -2307,8 +2317,8 @@ namespace CodexUsageMeter
                                         }
                                     }
                                     if (settings.ToJson() != saved) failures.Add(where + " rewrote the saved positions");
-                                    if (previewDirectory != null && layout == "user" && width == 476 && scale == 1.5)
-                                        fixture.Capture(Path.Combine(previewDirectory, "text-size-user-476-150-page" + (page + 1) + "-" + state.Name + ".png"));
+                                    if (previewDirectory != null && layout.StartsWith("user") && width == 476 && scale == 1.5)
+                                        fixture.Capture(Path.Combine(previewDirectory, "text-size-" + layout + "-476-150-page" + (page + 1) + "-" + state.Name + ".png"));
                                 }
                             }
                         }
@@ -2463,7 +2473,7 @@ namespace CodexUsageMeter
                     }
                     Require(others == String.Join("|", editor.Draft.Widget.Cards.SelectMany(card => card.ItemLayouts).Where(item => item.Id != "credits").Select(item => item.X + "," + item.Y + "," + item.Width + "," + item.Height)), "Moving one line changed other saved items.");
                     // A deliberate resize sets the size for every later text, also when the long text already reaches the card edge.
-                    foreach (double change in new[] { 0.2, -0.3 })
+                    foreach (double change in new[] { 0.2, -0.1 })
                     {
                         say(two); height = saved("credits").Height; size = font("credits");
                         Rect shown = Drawn(element("credits"), root);
@@ -2473,6 +2483,13 @@ namespace CodexUsageMeter
                         foreach (CardState state in new[] { two, none, longest })
                         { say(state); Require(Math.Abs(font("credits") / size / factor - 1) < 0.01, "A resized line is not drawn at its new size: " + state.Name + " " + font("credits") + " / " + size * factor); }
                     }
+                    // Beside the subscription the resets stop at its size.
+                    say(two); editor.EditItem("credits", 0.6, 0.8805, 0.35, 0.1195); root.UpdateLayout();
+                    Rect large = Drawn(element("credits"), root);
+                    Require(font("credits") > font("subscription") * 1.15, "The line was not enlarged beside its neighbour.");
+                    DragItem(root, handle("resize", "credits"), large.Width * -0.5, large.Height * -0.5);
+                    Require(Math.Abs(font("credits") / font("subscription") - 1) < 0.01 && Math.Abs(saved("credits").Height / neighbour - 1) < 0.01,
+                        "The resets were resized below the subscription beside them: " + font("credits") + " / " + font("subscription"));
                     Require(saved("subscription").Height == neighbour, "Resizing one line changed its neighbour.");
                     // Magnetic lines meet the text as it is drawn.
                     say(two); Descendants<LayoutContentAdorner>(root).Single().ReadModifiers = () => ModifierKeys.None;

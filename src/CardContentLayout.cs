@@ -199,6 +199,7 @@ namespace CodexUsageMeter
                 }
                 placements.Add(new Placement { Item = item, Basis = basis, Layout = layout, UndoLayout = undoLayout, Natural = natural, Target = target, Saved = saved != null });
             }
+            RaiseResets(tile, placements);
             foreach (Placement block in placements.Where(value => !value.Item.Line)) FitBlock(tile, block, placements);
             FitLines(tile, placements);
             foreach (Placement placed in placements)
@@ -210,6 +211,25 @@ namespace CodexUsageMeter
                 if (Math.Abs(next.M11 - current.M11) > 0.00001 || Math.Abs(next.OffsetX - current.OffsetX) > 0.0001 || Math.Abs(next.OffsetY - current.OffsetY) > 0.0001)
                     placed.Item.Element.RenderTransform = new MatrixTransform(next);
             }
+        }
+
+        // Beside the subscription the resets are never drawn smaller than it. Editors before 1.11.24 could not enlarge a long
+        // line that reached the card edge, so saved boxes state such a smaller size without anyone wanting it.
+        private static void RaiseResets(LayoutTile tile, List<Placement> placements)
+        {
+            Placement resets = placements.FirstOrDefault(value => value.Item.Id == "credits" && value.Item.Line), subscription = placements.FirstOrDefault(value => value.Item.Id == "subscription" && value.Item.Line);
+            if (resets == null || subscription == null || resets.Target.Height >= subscription.Target.Height || !SameRow(resets.Target, subscription.Target)) return;
+            double height = subscription.Target.Height, top = resets.Target.Y - (height - resets.Target.Height) / 2;
+            resets.Target = new Rect(resets.Target.X, Math.Max(0, Math.Min(tile.Surface.ActualHeight - height, top)), resets.Target.Width, height);
+        }
+
+        // The smallest height the editor may give an item, in the card's inner bounds.
+        internal static double MinimumHeight(LayoutTile tile, LayoutContentItem item)
+        {
+            LayoutContentItem subscription = item.Id == "credits" && item.Line ? VisibleItems(tile).FirstOrDefault(value => value.Id == "subscription") : null;
+            if (subscription == null) return 0.02;
+            LayoutItemSettings own = EditStart(tile, item), other = EditStart(tile, subscription);
+            return SameRow(new Rect(own.X, own.Y, own.Width, own.Height), new Rect(other.X, other.Y, other.Width, other.Height)) ? Math.Min(own.Height, other.Height) : 0.02;
         }
 
         // A block keeps its size when its extra lines appear; they use the free room above and below its box.
@@ -477,14 +497,14 @@ namespace CodexUsageMeter
             }
             thumb.Template = new ControlTemplate(typeof(Thumb)) { VisualTree = border };
             if (resize) { thumb.Width = 22; thumb.Height = 22; thumb.HorizontalAlignment = HorizontalAlignment.Right; thumb.VerticalAlignment = VerticalAlignment.Bottom; }
-            LayoutItemSettings initial = null; Point anchor = new Point(), start = new Point(); double scaleX = 1, scaleY = 1; Rect inner = Rect.Empty;
+            LayoutItemSettings initial = null; Point anchor = new Point(), start = new Point(); double scaleX = 1, scaleY = 1, minimum = 0.02; Rect inner = Rect.Empty;
             thumb.PreviewMouseLeftButtonDown += delegate { _select(item.Id); };
             thumb.DragStarted += delegate(object sender, DragStartedEventArgs e) {
                 ClearGuides();
                 _select(item.Id); initial = null;
                 LayoutContentItem current = CardContentLayout.VisibleItems(_tile).FirstOrDefault(value => value.Id == item.Id);
                 if (current == null) return;
-                initial = CardContentLayout.EditStart(_tile, current); inner = CardContentLayout.InnerBounds(_tile);
+                initial = CardContentLayout.EditStart(_tile, current); minimum = CardContentLayout.MinimumHeight(_tile, current); inner = CardContentLayout.InnerBounds(_tile);
                 anchor = new Point(e.HorizontalOffset, e.VerticalOffset); start = thumb.TransformToAncestor(_dragSurface).Transform(anchor);
                 GeneralTransform transform = _tile.Card.TransformToAncestor(_dragSurface);
                 Point origin = transform.Transform(new Point());
@@ -501,7 +521,7 @@ namespace CodexUsageMeter
                     double horizontal = dx / width, vertical = dy / height;
                     double factor = 1 + (Math.Abs(horizontal) >= Math.Abs(vertical) ? horizontal : vertical);
                     // A line whose longer text reaches the card edge can still be enlarged; it moves or is worded shorter.
-                    factor = Math.Max(Math.Max(0.025 / width, 0.02 / height), Math.Min(factor, Math.Min((item.Line ? 1 : 1 - x) / width, (1 - y) / height)));
+                    factor = Math.Max(Math.Max(0.025 / width, minimum / height), Math.Min(factor, Math.Min((item.Line ? 1 : 1 - x) / width, (1 - y) / height)));
                     width *= factor; height *= factor;
                 }
                 else { x = Math.Max(0, Math.Min(1 - width, x + dx)); y = Math.Max(0, Math.Min(1 - height, y + dy)); }
