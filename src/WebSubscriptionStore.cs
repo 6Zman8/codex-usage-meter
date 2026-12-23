@@ -125,7 +125,7 @@ namespace CodexUsageMeter
 
         internal static void Save(string root, WebSubscriptionRecord record) { Save(PathFor(root), root, record); }
 
-        internal static void Save(string path, string root, WebSubscriptionRecord record)
+        internal static void Save(string path, string root, object record)
         {
             lock (Gate)
             {
@@ -152,40 +152,54 @@ namespace CodexUsageMeter
     }
 
     // claude.ai subscription date observed by the Tampermonkey script in the person's own Chrome (same bridge as ChatGPT).
-    // Only email, organization uuid, status and billing dates arrive; cookies and tokens never leave the page.
+    // Only email, organization uuid, status, billing dates and the reset list arrive; cookies and tokens never leave the page.
     // Field meanings follow CodexBar docs/claude.md (/api/organizations/{org}/subscription_details).
     internal static class ClaudeSubscriptionStore
     {
         private static readonly object Gate = new object();
         internal static string PathFor(string root) { return Path.Combine(root, "subscription-claude.json"); }
-        private static string Key(string account, string organization) { return account.ToLowerInvariant() + "/" + organization.ToLowerInvariant(); }
+        internal static string Key(string account, string organization) { return account.ToLowerInvariant() + "/" + organization.ToLowerInvariant(); }
+
+        // The entry of a payload list ("organizations", "resets") for the slot's own organization, when the payload's email
+        // and that organization match the slot's verified OAuth owner; else null.
+        internal static Dictionary<string, object> OwnEntry(string list, string root, string account, string organization, string email, string json,
+            out Dictionary<string, object> body)
+        {
+            body = null;
+            if (String.IsNullOrEmpty(json) || json.Length > 65536 || String.IsNullOrWhiteSpace(account) ||
+                String.IsNullOrWhiteSpace(email) || String.IsNullOrWhiteSpace(root)) return null;
+            Guid expected;
+            if (!Guid.TryParse(organization, out expected)) return null;
+            try { body = AccountSubscription.ParseJson(json); }
+            catch (ArgumentException) { return null; }
+            catch (InvalidOperationException) { return null; }
+            if (Convert.ToString(AccountSubscription.Get(body, "version"), System.Globalization.CultureInfo.InvariantCulture) != "1" ||
+                AccountSubscription.Text(body, "kind") != "claude") return null;
+            string pageEmail = AccountSubscription.Text(body, "email");
+            if (pageEmail == null || !String.Equals(pageEmail.Trim(), email.Trim(), StringComparison.OrdinalIgnoreCase)) return null;
+            foreach (object item in JsonValue.AsItems(AccountSubscription.Get(body, list)))
+            {
+                Dictionary<string, object> entry = AccountSubscription.Map(item);
+                Guid id;
+                if (Guid.TryParse(AccountSubscription.Text(entry, "uuid"), out id) && id == expected) return entry;
+            }
+            return null;
+        }
+
+        // The page's reading time, refused when it lies in the future or more than ten minutes back.
+        internal static DateTime? Observed(Dictionary<string, object> source, DateTime now)
+        {
+            DateTime? observed = AccountSubscription.Timestamp(AccountSubscription.Get(source, "observedAt"));
+            DateTime utcNow = now.ToUniversalTime();
+            return observed.HasValue && observed.Value <= utcNow.AddSeconds(30) && observed.Value >= utcNow.AddMinutes(-10) ? observed : null;
+        }
 
         // Stores the slot's own organization entry when the payload's email and organization match its verified OAuth owner.
         internal static bool Accept(string root, string account, string organization, string email, string json, DateTime now)
         {
-            if (String.IsNullOrEmpty(json) || json.Length > 65536 || String.IsNullOrWhiteSpace(account) ||
-                String.IsNullOrWhiteSpace(email) || String.IsNullOrWhiteSpace(root)) return false;
-            Guid expected;
-            if (!Guid.TryParse(organization, out expected)) return false;
-            Dictionary<string, object> body;
-            try { body = AccountSubscription.ParseJson(json); }
-            catch (ArgumentException) { return false; }
-            catch (InvalidOperationException) { return false; }
-            if (Convert.ToString(AccountSubscription.Get(body, "version"), System.Globalization.CultureInfo.InvariantCulture) != "1" ||
-                AccountSubscription.Text(body, "kind") != "claude") return false;
-            DateTime? observed = AccountSubscription.Timestamp(AccountSubscription.Get(body, "observedAt"));
-            DateTime utcNow = now.ToUniversalTime();
-            if (!observed.HasValue || observed.Value > utcNow.AddSeconds(30) || observed.Value < utcNow.AddMinutes(-10)) return false;
-            string pageEmail = AccountSubscription.Text(body, "email");
-            if (pageEmail == null || !String.Equals(pageEmail.Trim(), email.Trim(), StringComparison.OrdinalIgnoreCase)) return false;
-            Dictionary<string, object> match = null;
-            foreach (object item in JsonValue.AsItems(AccountSubscription.Get(body, "organizations")))
-            {
-                Dictionary<string, object> entry = AccountSubscription.Map(item);
-                Guid id;
-                if (Guid.TryParse(AccountSubscription.Text(entry, "uuid"), out id) && id == expected) { match = entry; break; }
-            }
-            if (match == null) return false;
+            Dictionary<string, object> body, match = OwnEntry("organizations", root, account, organization, email, json, out body);
+            DateTime? observed = match == null ? null : Observed(body, now);
+            if (!observed.HasValue) return false;
             string key = Key(account, organization), path = PathFor(root);
             lock (Gate)
             {
@@ -243,6 +257,62 @@ namespace CodexUsageMeter
                 !DateTimeOffset.TryParse(text, System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.None, out parsed)) return false;
             date = parsed.UtcDateTime.ToLocalTime();
             return true;
+        }
+    }
+
+    // The reset list the same script read on claude.ai, kept per slot and owner like the subscription date but in its own
+    // file, so neither can damage the other. Only a list Claude really gave is stored: an unknown one keeps the last with its time.
+    internal static class ClaudeResetStore
+    {
+        private const int MaximumLength = 65536;
+        private static readonly object Gate = new object();
+        internal static string PathFor(string root) { return Path.Combine(root, "resets-claude.json"); }
+
+        internal sealed class Record
+        {
+            public string AccountId { get; set; }
+            public ResetInventory Resets { get; set; }
+        }
+
+        internal static bool Accept(string root, string account, string organization, string email, string json, DateTime now)
+        {
+            Dictionary<string, object> body, entry = ClaudeSubscriptionStore.OwnEntry("resets", root, account, organization, email, json, out body);
+            DateTime? observed = entry == null ? null : ClaudeSubscriptionStore.Observed(entry, now);
+            ResetInventory resets = observed.HasValue ? ClaudeResets.Parse(entry, observed.Value) : null;
+            if (resets == null) return false;
+            lock (Gate)
+            {
+                ResetInventory previous = Read(root, account, organization, now);
+                if (previous != null && previous.CheckedAtUtc > resets.CheckedAtUtc) return false;
+                WebSubscriptionStore.Save(PathFor(root), root, new Record { AccountId = ClaudeSubscriptionStore.Key(account, organization), Resets = resets });
+            }
+            return true;
+        }
+
+        // Null until Chrome has delivered this owner's list.
+        internal static ResetInventory Read(string root, string account, string organization, DateTime now)
+        {
+            if (String.IsNullOrWhiteSpace(root) || String.IsNullOrWhiteSpace(account) || String.IsNullOrWhiteSpace(organization)) return null;
+            lock (Gate)
+            {
+                try
+                {
+                    string path = PathFor(root);
+                    if (!File.Exists(path) || new FileInfo(path).Length > MaximumLength) return null;
+                    Record record = new JavaScriptSerializer().Deserialize<Record>(File.ReadAllText(path));
+                    ResetInventory resets = record == null || record.AccountId != ClaudeSubscriptionStore.Key(account, organization) ? null : record.Resets;
+                    if (resets == null || resets.Credits == null || resets.Credits.Count > ClaudeResets.MaximumResets || resets.Credits.Contains(null) ||
+                        resets.CheckedAtUtc > now.ToUniversalTime().AddMinutes(1)) return null;
+                    // JavaScriptSerializer restores instants as UTC; the display counts down in local time.
+                    foreach (ResetCreditInfo credit in resets.Credits)
+                    {
+                        if (credit.GrantedAt.HasValue) credit.GrantedAt = credit.GrantedAt.Value.ToLocalTime();
+                        if (credit.ExpiresAt.HasValue) credit.ExpiresAt = credit.ExpiresAt.Value.ToLocalTime();
+                    }
+                    return resets;
+                }
+                catch (Exception) { return null; }
+            }
         }
     }
 }

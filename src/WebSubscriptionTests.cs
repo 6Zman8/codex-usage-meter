@@ -142,7 +142,7 @@ namespace CodexUsageMeter
                         File.ReadAllText(Path.Combine(root, "auth.json")) == authBefore, "Timeout did not preserve auth and apply retry cooldown.");
                     report.AppendLine("PASS initialization cancellation and silent timeout preserve auth and retry cooldown");
                     await RunUserScript(Path.Combine(evidence, "userscript-fixture"));
-                    report.AppendLine("PASS Tampermonkey script 1.4.1: claude.ai same-origin reads post only email/organization/status/dates and route to the matching Claude slot; ChatGPT payload unchanged");
+                    report.AppendLine("PASS Tampermonkey script 1.5.0: claude.ai same-origin reads post only email/organization/status/dates/reset list, a reset used on the page follows by itself, and both route to the matching Claude slot; ChatGPT payload unchanged");
                     code = 0;
                 }
                 catch (Exception error) { report.AppendLine("FAIL " + error); }
@@ -160,7 +160,7 @@ namespace CodexUsageMeter
             string script;
             using (Stream resource = typeof(WebSubscriptionTests).Assembly.GetManifestResourceStream("CodexUsageMeter.UserScript.js"))
             using (StreamReader reader = new StreamReader(resource, Encoding.UTF8)) script = reader.ReadToEnd();
-            Require(script.Contains("// @version      1.4.1") && script.Contains("// @match        https://chatgpt.com/*") &&
+            Require(script.Contains("// @version      1.5.0") && script.Contains("// @match        https://chatgpt.com/*") &&
                 script.Contains("// @match        https://claude.ai/*") && script.Contains("// @updateURL    " + ChromeSubscriptionBridge.ScriptUrl) &&
                 script.Contains("// @downloadURL  " + ChromeSubscriptionBridge.ScriptUrl) && script.Contains("// @name         Codex 미터기 · ChatGPT 구독 연결"),
                 "Userscript header changed in a way Tampermonkey cannot auto-update.");
@@ -171,6 +171,11 @@ namespace CodexUsageMeter
                 "function GM_xmlhttpRequest(o){window.__posted.push({url:o.url,method:o.method,headers:o.headers,data:o.data,anonymous:o.anonymous});" +
                 "setTimeout(function(){o.onload({status:200})},0)}\n";
             List<string> requests = new List<string>();
+            string usage;
+            using (Stream resource = typeof(WebSubscriptionTests).Assembly.GetManifestResourceStream("CodexUsageMeter.ClaudeResetsFixture.json"))
+            using (StreamReader reader = new StreamReader(resource, Encoding.UTF8))
+                usage = new System.Web.Script.Serialization.JavaScriptSerializer().Serialize(AccountSubscription.ParseJson(reader.ReadToEnd())["usage"])
+                    .Replace("2026-12-25T07:59:00", DateTime.UtcNow.AddDays(2).ToString("yyyy-MM-ddTHH:mm:ss")).Replace("2027-03-09T07:59:00", DateTime.UtcNow.AddDays(70).ToString("yyyy-MM-ddTHH:mm:ss"));
             Window host = new Window { Width = 320, Height = 240, ShowInTaskbar = false, ShowActivated = false, WindowStyle = WindowStyle.None, Left = -20000, Top = -20000 };
             IntPtr handle = new System.Windows.Interop.WindowInteropHelper(host).EnsureHandle();
             try { CoreWebView2Environment.SetLoaderDllFolderPath(WebViewRuntime.LoaderFolder()); } catch (Exception) { /* Already set by an earlier window. */ }
@@ -182,7 +187,7 @@ namespace CodexUsageMeter
                 web.AddWebResourceRequestedFilter("*", CoreWebView2WebResourceContext.All);
                 web.WebResourceRequested += delegate(object sender, CoreWebView2WebResourceRequestedEventArgs e) {
                     Uri uri = new Uri(e.Request.Uri);
-                    lock (requests) requests.Add(uri.Host + uri.AbsolutePath);
+                    lock (requests) requests.Add(e.Request.Method + " " + uri.Host + uri.PathAndQuery);
                     string body = "<!doctype html><meta charset='utf-8'><p>fixture</p>", type = "text/html"; int status = 200;
                     if (uri.Host == "claude.ai" && uri.AbsolutePath == "/api/account")
                     {
@@ -196,6 +201,7 @@ namespace CodexUsageMeter
                         body = "{\"status\":\"active\",\"next_charge_at\":\"" + charge + "\",\"next_charge_date\":null,\"plan_ending_at\":null,\"plan_ending_before\":null," +
                             "\"billing_email\":\"bill@example.test\",\"payment_method\":{\"last4\":\"4242\"}}";
                     }
+                    else if (uri.Host == "claude.ai" && uri.PathAndQuery == "/api/organizations/" + org + "/usage?cedar_ember=1") { type = "application/json"; body = usage; }
                     else if (uri.Host == "claude.ai" && uri.AbsolutePath.StartsWith("/api/")) { type = "application/json"; status = 403; body = "{}"; }
                     else if (uri.Host == "chatgpt.com" && WebSubscriptionWindow.IsAccountResponse(e.Request.Uri))
                     { type = "application/json"; body = AccountSubscriptionRegressionTests.Body("account-web", "plus", true, DateTime.UtcNow.AddDays(20).ToString("o"), null, null, null); }
@@ -212,19 +218,29 @@ namespace CodexUsageMeter
                 string data = (string)claude["data"];
                 Dictionary<string, object> payload = AccountSubscription.ParseJson(data);
                 Dictionary<string, object> entry = (Dictionary<string, object>)JsonValue.AsItems(payload["organizations"]).Single();
-                Require(payload.Keys.OrderBy(k => k, StringComparer.Ordinal).SequenceEqual(new[] { "email", "kind", "observedAt", "organizations", "version" }) && (string)payload["kind"] == "claude" &&
+                Dictionary<string, object> list = (Dictionary<string, object>)JsonValue.AsItems(payload["resets"]).Single(), grant = (Dictionary<string, object>)JsonValue.AsItems(list["grants"]).First();
+                Func<Dictionary<string, object>, string> keys = value => String.Join(",", value.Keys.OrderBy(k => k, StringComparer.Ordinal));
+                Require(keys(payload) == "email,kind,observedAt,organizations,resets,version" && (string)payload["kind"] == "claude" &&
                     (string)payload["email"] == "web@example.test" && (string)entry["uuid"] == org && (string)entry["status"] == "active" && (string)entry["next_charge_at"] == charge &&
-                    entry.Keys.OrderBy(k => k, StringComparer.Ordinal).SequenceEqual(new[] { "next_charge_at", "next_charge_date", "plan_ending_at", "plan_ending_before", "status", "uuid" }) &&
-                    !data.Contains("Private") && !data.Contains("bill@") && !data.Contains("4242") && !data.Contains(accountId), "claude.ai payload carries more than the needed fields: " + data);
+                    keys(entry) == "next_charge_at,next_charge_date,plan_ending_at,plan_ending_before,status,uuid" && (string)list["uuid"] == org &&
+                    keys(list) == "eligible,grants,ineligible_reason,observedAt,uuid" && keys(grant) == "clears,ends_at,label,paused,resets_left,starts_at" &&
+                    !data.Contains("Private") && !data.Contains("PRIVATE") && !data.Contains("bill@") && !data.Contains("4242") && !data.Contains(accountId), "claude.ai payload carries more than the needed fields: " + data);
                 Require(new System.Web.Script.Serialization.JavaScriptSerializer().Deserialize<string>(await web.ExecuteScriptAsync("location.hash")) == "" &&
-                    requests.Contains("claude.ai/api/account") && requests.Contains("claude.ai/api/organizations/" + apiOrg + "/subscription_details"),
+                    requests.Contains("GET claude.ai/api/account") && requests.Contains("GET claude.ai/api/organizations/" + apiOrg + "/subscription_details") &&
+                    requests.Count(request => request.EndsWith(org + "/usage?cedar_ember=1")) == 1 && requests.All(request => request.StartsWith("GET ")),
                     "Connection key stayed in the address or organizations were not read same-origin.");
                 string slot = Path.Combine(root, "claude-slot");
                 Directory.CreateDirectory(slot);
                 ChromeSubscriptionBridge.Stop();
                 ChromeSubscriptionBridge.RegisterClaude(slot, accountId, org, "web@example.test");
-                Require(ChromeSubscriptionBridge.Route(data, DateTime.UtcNow) == 1 && ClaudeSubscriptionStore.Read(slot, accountId, org, DateTime.UtcNow).Kind == "renewal",
+                Func<int?> count = () => ResetCreditsText.For(new AccountSnapshot { ProviderId = "claude", ChromeResets = ClaudeResetStore.Read(slot, accountId, org, DateTime.UtcNow) }, DateTime.Now).Count;
+                Require(ChromeSubscriptionBridge.Route(data, DateTime.UtcNow) == 1 && ClaudeSubscriptionStore.Read(slot, accountId, org, DateTime.UtcNow).Kind == "renewal" && count() == 2,
                     "The script's claude.ai payload is not accepted by the meter.");
+                // The page's own request after a reset was used there: its answer is delivered without a further usage request.
+                usage = usage.Replace("\"resets_left\":1", "\"resets_left\":0");
+                Dictionary<string, object> used = await NextPost(web, null, 1, "fetch('/api/organizations/" + org + "/usage?cedar_ember=1').then(r=>r.json()).then(v=>{window.__page=v.cedar_ember.grants.length})");
+                Require(ChromeSubscriptionBridge.Route((string)used["data"], DateTime.UtcNow) == 1 && count() == 0 && await web.ExecuteScriptAsync("window.__page") == "2" &&
+                    requests.Count(request => request.EndsWith(org + "/usage?cedar_ember=1")) == 2, "A reset used on the page did not reach the meter, or the page lost its own answer.");
                 ChromeSubscriptionBridge.Stop();
 
                 Dictionary<string, object> chatGpt = await NextPost(web, "https://chatgpt.com/settings/billing#codex-meter-connect=" + key);
@@ -236,18 +252,19 @@ namespace CodexUsageMeter
             finally { controller.Close(); host.Close(); }
         }
 
-        private static async Task<Dictionary<string, object>> NextPost(CoreWebView2 web, string url)
+        private static async Task<Dictionary<string, object>> NextPost(CoreWebView2 web, string url, int index = 0, string run = null)
         {
-            web.Navigate(url);
+            if (url != null) web.Navigate(url);
+            if (run != null) await web.ExecuteScriptAsync(run);
             System.Web.Script.Serialization.JavaScriptSerializer json = new System.Web.Script.Serialization.JavaScriptSerializer();
             for (int attempt = 0; attempt < 80; attempt++)
             {
                 await Task.Delay(250);
                 string posted = json.Deserialize<string>(await web.ExecuteScriptAsync("JSON.stringify(window.__posted||[])"));
                 object[] items = json.Deserialize<object[]>(posted);
-                if (items != null && items.Length > 0) return (Dictionary<string, object>)items[0];
+                if (items != null && items.Length > index) return (Dictionary<string, object>)items[index];
             }
-            throw new InvalidOperationException("The userscript posted nothing for " + new Uri(url).Host + ".");
+            throw new InvalidOperationException("The userscript posted nothing for " + (url ?? "the page's own request") + ".");
         }
 
         private static void Require(bool value, string message) { if (!value) throw new InvalidOperationException(message); }

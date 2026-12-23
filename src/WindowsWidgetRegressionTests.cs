@@ -244,6 +244,23 @@ namespace CodexUsageMeter
                                 throw new InvalidOperationException("Claude widget lost the reset credits shown on Codex cards");
                     }
                 }
+                // The Claude card's resets come from Chrome or stay unknown; a withheld list is never drawn as none.
+                foreach (ResetInventory chrome in new[] { null, new ResetInventory { CheckedAtUtc = now, Credits = new List<ResetCreditInfo> {
+                    new ResetCreditInfo { Title = "전체 초기화", ExpiresAt = now.ToLocalTime().AddDays(3) }, new ResetCreditInfo { Title = "Fable 초기화", ExpiresAt = now.ToLocalTime().AddDays(70) } } },
+                    new ResetInventory { CheckedAtUtc = now, Credits = new List<ResetCreditInfo>() } })
+                {
+                    accounts[1].LastSnapshot.ResetCreditCount = 0; accounts[1].LastSnapshot.ChromeResets = chrome;
+                    string expected = chrome == null ? "초기화권 claude.ai에서 확인" : chrome.Credits.Count == 0 ? "초기화권 없음" : "초기화권 2개 · ";
+                    pages = renderer.Render(accounts, mixed, system, 1.5, now);
+                    foreach (var sizePages in pages)
+                    {
+                        int index = sizePages.Value.FindIndex(page => page["alt"].Contains("✳ Claude · 계정 2"));
+                        if (index < 0 || !sizePages.Value[index]["alt"].Contains(expected))
+                            throw new InvalidOperationException("The Claude widget does not show its resets: " + expected);
+                        File.WriteAllBytes(Path.Combine(directory, "claude-resets-" + (chrome == null ? "unknown" : chrome.Credits.Count == 0 ? "none" : "two") + "-" + sizePages.Key + ".png"),
+                            Convert.FromBase64String(sizePages.Value[index]["image"].Substring("data:image/png;base64,".Length)));
+                    }
+                }
                 // A connected account without a subscription date shows the chip; its pill must match the laid-out text.
                 TextBlock[] chips = new[] { "CompactAccount1SubscriptionValue", "CompactAccount2SubscriptionValue" }
                     .Select(name => (TextBlock)renderer.Window.FindName(name))

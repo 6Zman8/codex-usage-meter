@@ -178,9 +178,9 @@ namespace CodexUsageMeter
         internal const string TokenEndpoint = "https://platform.claude.com/v1/oauth/token";
         internal const string OAuthClientId = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
         internal const string ProfileEndpoint = "https://api.anthropic.com/api/oauth/profile";
-        // cedar_ember=1 adds the reset-credit inventory to the same usage response (still one request per poll).
+        // cedar_ember=1 adds the reset-credit list to the same usage response (still one request per poll). Claude usually
+        // withholds it from this client; the person's Chrome delivers it then (ClaudeResetStore).
         internal const string UsageEndpoint = "https://api.anthropic.com/api/oauth/usage?cedar_ember=1";
-        private const int MaximumResets = 50;
         private const int MaximumBytes = 1024 * 1024;
         // One usage request per three 60-second ticks. Polled every minute, the usage endpoint answered 429 within 7-30 minutes,
         // again and again; at this pace it held. Under 180 s so tick jitter never skips a poll and the tray/widget 3-minute
@@ -306,17 +306,19 @@ namespace CodexUsageMeter
         private AccountSnapshot FromShared(SharedClaudeReading reading)
         {
             AccountSnapshot own = _ownGood;
-            return new AccountSnapshot {
+            AccountSnapshot shown = new AccountSnapshot {
                 ProviderId = Provider.Id, UpdatedAt = _now().ToLocalTime(), IsAuthenticated = true, IdentityVerified = true,
                 Email = own.Email, PlanType = own.PlanType, PlanTier = own.PlanTier, RemoteAccountId = own.RemoteAccountId,
                 RemoteOrganizationId = own.RemoteOrganizationId, HistoryKey = own.HistoryKey, ModelShares = own.ModelShares,
-                ScopedLimits = own.ScopedLimits, ResetCredits = own.ResetCredits, ResetCreditCount = own.ResetCreditCount, ResetCreditsNote = own.ResetCreditsNote,
+                ScopedLimits = own.ScopedLimits,
                 RateLimitsObservedAtUtc = reading.ObservedUtc,
                 Primary = reading.FiveUsed.HasValue ? new RateWindow { Name = "5시간 한도", UsedPercent = reading.FiveUsed.Value,
                     RemainingPercent = 100 - reading.FiveUsed.Value, DurationMinutes = 300, ResetsAt = reading.FiveReset } : null,
                 Secondary = new RateWindow { Name = "주간 한도", UsedPercent = reading.WeekUsed, RemainingPercent = 100 - reading.WeekUsed,
                     DurationMinutes = 10080, ResetsAt = reading.WeekReset }
             };
+            CopyResets(own, shown);
+            return shown;
         }
 
         // Mixdog's reading replaces own polls until a poll interval after it, never past the own refresh deadline.
@@ -395,12 +397,13 @@ namespace CodexUsageMeter
         // Only the provider's own fields; the dashboard adds subscription and statistics to the snapshots it receives.
         private static AccountSnapshot Stored(AccountSnapshot reading)
         {
-            return new AccountSnapshot {
+            AccountSnapshot stored = new AccountSnapshot {
                 ProviderId = reading.ProviderId, UpdatedAt = reading.UpdatedAt, IsAuthenticated = true, IdentityVerified = true, Email = reading.Email,
                 PlanType = reading.PlanType, PlanTier = reading.PlanTier, RemoteAccountId = reading.RemoteAccountId, RemoteOrganizationId = reading.RemoteOrganizationId,
                 HistoryKey = reading.HistoryKey, RateLimitsObservedAtUtc = reading.RateLimitsObservedAtUtc, Primary = reading.Primary, Secondary = reading.Secondary,
-                ModelShares = reading.ModelShares, ScopedLimits = reading.ScopedLimits, ResetCredits = reading.ResetCredits,
-                ResetCreditCount = reading.ResetCreditCount, ResetCreditsNote = reading.ResetCreditsNote, UsageError = reading.UsageError };
+                ModelShares = reading.ModelShares, ScopedLimits = reading.ScopedLimits, UsageError = reading.UsageError };
+            CopyResets(reading, stored);
+            return stored;
         }
 
         // A server-requested wait holds only for the sign-in that was throttled: a sign-in replaced since (a new login,
@@ -432,10 +435,18 @@ namespace CodexUsageMeter
                 (reading.ModelShares != null && reading.ModelShares.Any(share => share == null || String.IsNullOrWhiteSpace(share.Name) ||
                     !(share.Percent >= 0 && share.Percent <= 100))) ||
                 (reading.ResetCredits != null && reading.ResetCredits.Any(credit => credit == null)) ||
-                (reading.ResetCreditCount.HasValue && reading.ResetCreditCount.Value < 0)) return null;
+                (reading.ResetCreditCount.HasValue && reading.ResetCreditCount.Value < 0) ||
+                (reading.ResetCreditsCheckedAtUtc.HasValue && reading.ResetCreditsCheckedAtUtc.Value > now.AddMinutes(1))) return null;
             reading.UpdatedAt = reading.UpdatedAt.ToLocalTime();
             foreach (RateWindow window in new[] { reading.Primary, reading.Secondary }.Concat(reading.ScopedLimits ?? new List<RateWindow>()))
                 if (window != null && window.ResetsAt.HasValue) window.ResetsAt = window.ResetsAt.Value.ToLocalTime();
+            // Versions that took every empty answer for none saved a count of 0 without the time of the list.
+            if (!reading.ResetCreditsCheckedAtUtc.HasValue)
+            {
+                reading.ResetCreditsNote = null;
+                if (reading.ResetCreditCount.HasValue && reading.ResetCreditCount.Value > 0) reading.ResetCreditsCheckedAtUtc = reading.RateLimitsObservedAtUtc;
+                else reading.ResetCreditCount = null;
+            }
             foreach (ResetCreditInfo credit in reading.ResetCredits ?? new List<ResetCreditInfo>())
             {
                 if (credit.GrantedAt.HasValue) credit.GrantedAt = credit.GrantedAt.Value.ToLocalTime();
@@ -464,6 +475,7 @@ namespace CodexUsageMeter
                 if (state.WaitCredentialHash == signIn && state.RetryAtUtc <= now.AddDays(1))
                 { _retryAt = state.RetryAtUtc; _rateLimitStreak = state.RateLimitStreak; _retryCredentialHash = signIn; }
                 if (own == null || state.CredentialHash != signIn) return;
+                CopyResets(own, shown);
                 RememberOwn(own); _lastGood = shown; _lastGoodCredentials = raw;
                 _nextPoll = own.RateLimitsObservedAtUtc + PollInterval;
                 if (!Object.ReferenceEquals(shown, own)) PostponePoll(shown.RateLimitsObservedAtUtc);
@@ -536,6 +548,8 @@ namespace CodexUsageMeter
                 snapshot.IdentityVerified = true;
                 snapshot.HistoryKey = UsageHistoryStore.ProviderAccountKey(Provider.Id, after.Account, after.Organization);
                 snapshot.RateLimitsObservedAtUtc = observed;
+                // An answer without the list keeps this account's last listed resets with their own time.
+                if (!snapshot.ResetCreditCount.HasValue && _ownGood != null && _ownGood.HistoryKey == snapshot.HistoryKey) CopyResets(_ownGood, snapshot);
                 if (snapshot.Primary == null && snapshot.Secondary == null)
                     snapshot.UsageError = "Claude가 유효한 단기·주간 한도를 제공하지 않았습니다.";
                 RememberOwn(snapshot); _lastGoodCredentials = raw; _rateLimitStreak = 0;
@@ -570,8 +584,7 @@ namespace CodexUsageMeter
                     // Same credential, so the verified owner still identifies statistics and the web connection; no new history is written.
                     snapshot.RemoteAccountId = _lastGood.RemoteAccountId; snapshot.RemoteOrganizationId = _lastGood.RemoteOrganizationId;
                     snapshot.ModelShares = _lastGood.ModelShares; snapshot.ScopedLimits = _lastGood.ScopedLimits;
-                    snapshot.ResetCredits = _lastGood.ResetCredits; snapshot.ResetCreditCount = _lastGood.ResetCreditCount;
-                    snapshot.ResetCreditsNote = _lastGood.ResetCreditsNote;
+                    CopyResets(_lastGood, snapshot);
                     snapshot.Error = "Claude 요청 제한으로 " + _lastGood.RateLimitsObservedAtUtc.ToLocalTime().ToString("HH:mm") + "에 받은 값을 표시합니다. " +
                         (snapshot.RetryAfterUtc.HasValue ? snapshot.RetryAfterUtc.Value.ToLocalTime().ToString("HH:mm") + " 이후" : "잠시 후") + " 다시 확인합니다.";
                 }
@@ -604,7 +617,7 @@ namespace CodexUsageMeter
         {
             CancellationTokenSource cancellation = _loginCancellation;
             return new AccountLoginPrompt { Completion = _login, Cancel = () => cancellation.Cancel(), VerificationUrl = _loginUrl,
-                Message = "브라우저에서 Claude 구독 계정으로 로그인해 주세요. 로그인이 끝나면 브라우저를 닫아도 사용량·초기화 시간·초기화권이 자동 갱신됩니다.\n\nAPI 키·Console 계정은 지원하지 않습니다." };
+                Message = "브라우저에서 Claude 구독 계정으로 로그인해 주세요. 로그인이 끝나면 브라우저를 닫아도 사용량·초기화 시간이 자동 갱신됩니다. 초기화권과 구독 날짜는 카드의 구독 날짜를 눌러 크롬을 연결하면 표시됩니다.\n\nAPI 키·Console 계정은 지원하지 않습니다." };
         }
 
         private async Task CompleteLoginAsync(ClaudeLoopbackLogin browser, CancellationToken cancellation)
@@ -737,54 +750,19 @@ namespace CodexUsageMeter
             catch (UnauthorizedAccessException) { return null; }
         }
 
-        // cedar_ember block of the usage response: usable resets are started, unpaused and unexpired grants.
-        // eligible=false (e.g. "surface": redeemable only on claude.ai) still lists the person's grants, so they count.
         internal static void ApplyResetCredits(AccountSnapshot snapshot, Dictionary<string, object> body, DateTime nowUtc)
         {
-            nowUtc = nowUtc.ToUniversalTime();
-            snapshot.ResetCredits = new List<ResetCreditInfo>(); snapshot.ResetCreditCount = null; snapshot.ResetCreditsNote = null;
-            Dictionary<string, object> block = JsonValue.AsObject(JsonValue.Get(body, "cedar_ember"));
-            object rawGrants = JsonValue.Get(block, "grants");
-            // Without a grants list the inventory is unknown, which is not the same as having none.
-            if (block == null || !(rawGrants is System.Collections.IList)) return;
-            List<ResetCreditInfo> credits = new List<ResetCreditInfo>();
-            foreach (object item in JsonValue.AsItems(rawGrants))
-            {
-                Dictionary<string, object> grant = JsonValue.AsObject(item);
-                object left = JsonValue.Get(grant, "resets_left"), paused = JsonValue.Get(grant, "paused");
-                DateTime? starts, ends;
-                // An unreadable grant is dropped; other grants stay valid.
-                if (grant == null || !(left is int) || (int)left <= 0 || (paused != null && !(paused is bool)) || (paused is bool && (bool)paused) ||
-                    !OptionalInstant(JsonValue.Get(grant, "starts_at"), out starts) || !OptionalInstant(JsonValue.Get(grant, "ends_at"), out ends) ||
-                    (starts.HasValue && starts.Value > nowUtc) || (ends.HasValue && ends.Value <= nowUtc)) continue;
-                string label = Text(grant, "label");
-                for (int index = 0; index < (int)left && credits.Count <= MaximumResets; index++)
-                    credits.Add(new ResetCreditInfo { Status = "available", Title = String.IsNullOrWhiteSpace(label) ? null : label.Trim(),
-                        // Local like the 5-hour/weekly resets: the display subtracts DateTime.Now.
-                        GrantedAt = starts.HasValue ? (DateTime?)starts.Value.ToLocalTime() : null,
-                        ExpiresAt = ends.HasValue ? (DateTime?)ends.Value.ToLocalTime() : null });
-            }
-            if (credits.Count > MaximumResets) return;
-            snapshot.ResetCredits = credits; snapshot.ResetCreditCount = credits.Count;
-            if (Object.Equals(JsonValue.Get(block, "eligible"), false))
-            {
-                string reason = Text(block, "ineligible_reason");
-                snapshot.ResetCreditsNote = "초기화권은 claude.ai의 설정 → 사용량에서 사용합니다." +
-                    (String.IsNullOrWhiteSpace(reason) || reason == "surface" ? "" : "\nclaude.ai에서 현재 사용할 수 없는 상태입니다(" + reason.Trim() + ").");
-            }
+            ResetInventory listed = ClaudeResets.Parse(JsonValue.AsObject(JsonValue.Get(body, "cedar_ember")), nowUtc);
+            snapshot.ResetCredits = listed == null ? new List<ResetCreditInfo>() : listed.Credits;
+            snapshot.ResetCreditCount = listed == null ? (int?)null : listed.Credits.Count;
+            snapshot.ResetCreditsCheckedAtUtc = listed == null ? (DateTime?)null : listed.CheckedAtUtc;
+            snapshot.ResetCreditsNote = listed == null ? null : listed.Note;
         }
 
-        private static bool OptionalInstant(object value, out DateTime? instant)
+        private static void CopyResets(AccountSnapshot from, AccountSnapshot to)
         {
-            instant = null;
-            if (value == null) return true;
-            string text = value as string;
-            DateTimeOffset parsed;
-            if (text == null || text.Length > 64 || !(text.EndsWith("Z", StringComparison.OrdinalIgnoreCase) ||
-                System.Text.RegularExpressions.Regex.IsMatch(text, @"[+-]\d{2}:?\d{2}$")) ||
-                !DateTimeOffset.TryParse(text, CultureInfo.InvariantCulture, DateTimeStyles.None, out parsed)) return false;
-            instant = parsed.UtcDateTime;
-            return true;
+            to.ResetCredits = from.ResetCredits; to.ResetCreditCount = from.ResetCreditCount;
+            to.ResetCreditsCheckedAtUtc = from.ResetCreditsCheckedAtUtc; to.ResetCreditsNote = from.ResetCreditsNote;
         }
 
         private Identity BoundIdentity(string raw)

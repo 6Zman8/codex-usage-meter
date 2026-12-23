@@ -13,7 +13,7 @@ using Microsoft.Win32;
 
 namespace CodexUsageMeter
 {
-    // Receives only allowlisted billing fields from the user's Tampermonkey script.
+    // Receives only allowlisted billing and reset-list fields from the user's Tampermonkey script.
     // This listener never reads browser cookies, passwords or authentication headers.
     internal sealed class ChromeSubscriptionBridge : IDisposable
     {
@@ -119,14 +119,27 @@ namespace CodexUsageMeter
             if (IsClaudePayload(json))
             {
                 List<ClaudeTarget> claude; lock (Sync) claude = new List<ClaudeTarget>(ClaudeTargets.Values);
-                foreach (ClaudeTarget target in claude)
-                    if (ClaudeSubscriptionStore.Accept(target.Root, target.Account, target.Organization, target.Email, json, now)) count++;
+                foreach (ClaudeTarget target in claude) if (AcceptClaude(target, json, now)) count++;
                 return count;
             }
             List<Target> targets; lock (Sync) targets = new List<Target>(Targets.Values);
             foreach (Target target in targets)
                 if (Accept(target.Root, target.Account, target.Email, target.Plan, json, now)) count++;
             return count;
+        }
+        // The subscription date and the reset list are independent parts: one that is missing, refused or cannot be saved
+        // does not keep the other from being stored.
+        private static bool AcceptClaude(ClaudeTarget target, string json, DateTime now)
+        {
+            Exception failure = null; bool stored = false;
+            foreach (Func<bool> part in new Func<bool>[] {
+                () => ClaudeSubscriptionStore.Accept(target.Root, target.Account, target.Organization, target.Email, json, now),
+                () => ClaudeResetStore.Accept(target.Root, target.Account, target.Organization, target.Email, json, now) })
+                try { stored |= part(); }
+                catch (IOException error) { failure = error; }
+                catch (UnauthorizedAccessException error) { failure = error; }
+            if (!stored && failure != null) throw failure;
+            return stored;
         }
         private static bool IsClaudePayload(string json)
         {

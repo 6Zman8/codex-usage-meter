@@ -67,6 +67,8 @@ namespace CodexUsageMeter
             report("PASS real loopback POST, rejected key/host/CORS/oversize, DPAPI key reuse and credential preservation");
             ClaudeRouting(Path.Combine(evidence, "chrome-claude-fixture"), root, now);
             report("PASS claude.ai payloads reach only the Claude slot whose OAuth email+organization match; mismatch/unknown/logged-out slots and ChatGPT slots ignore them");
+            ClaudeResetRouting(Path.Combine(evidence, "chrome-resets-fixture"));
+            report("PASS claude.ai reset list: script payload to stored list to full/widget card texts and tooltip, expiry, use, unknown/older/foreign/malformed readings, independence from the subscription date");
         }
 
         private const string ClaudeAccountA = "11111111-1111-4111-8111-111111111111", ClaudeAccountB = "22222222-2222-4222-8222-222222222222";
@@ -155,6 +157,115 @@ namespace CodexUsageMeter
             }
             finally { ChromeSubscriptionBridge.Stop(); }
         }
+
+        private static Dictionary<string, object> ResetList(string uuid, DateTime at, object eligible, string reason, params object[] grants)
+        {
+            return new Dictionary<string, object> { { "uuid", uuid }, { "observedAt", at.ToString("o") }, { "eligible", eligible }, { "ineligible_reason", reason }, { "grants", grants } };
+        }
+        private static Dictionary<string, object> Grant(int left, string ends, params string[] clears)
+        {
+            return new Dictionary<string, object> { { "resets_left", left }, { "starts_at", null }, { "ends_at", ends }, { "paused", false }, { "clears", clears }, { "label", "fixture" } };
+        }
+        private static string ResetPayload(DateTime at, string email, object[] organizations, params object[] resets)
+        {
+            Dictionary<string, object> body = AccountSubscription.ParseJson(ClaudePayload(at, email, organizations));
+            body["resets"] = resets; return new JavaScriptSerializer().Serialize(body);
+        }
+
+        // The payload is the one browser/claude.test.cjs gets from the real script for claude.ai's two-reset answer.
+        private static void ClaudeResetRouting(string root)
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, true);
+            string slot = Path.Combine(root, "account-1"), other = Path.Combine(root, "account-2");
+            foreach (string path in new[] { slot, other }) Directory.CreateDirectory(path);
+            Dictionary<string, object> fixture;
+            using (Stream resource = typeof(ChromeSubscriptionTests).Assembly.GetManifestResourceStream("CodexUsageMeter.ClaudeResetsFixture.json"))
+            using (StreamReader reader = new StreamReader(resource, Encoding.UTF8)) fixture = AccountSubscription.ParseJson(reader.ReadToEnd());
+            string payload = new JavaScriptSerializer().Serialize(fixture["payload"]);
+            DateTime now = new DateTime(2026, 12, 23, 22, 10, 0, DateTimeKind.Utc);
+            const string FullEnds = "2026-12-25T07:59:00+00:00", FableEnds = "2027-03-09T07:59:00+00:00";
+            DateTime full = new DateTime(2026, 12, 25, 7, 59, 0, DateTimeKind.Utc), fable = new DateTime(2027, 3, 9, 7, 59, 0, DateTimeKind.Utc);
+            object[] nothing = new object[0], subscription = { ClaudeOrganization(ClaudeOrgA, "active", "2027-01-05T03:00:00Z", null, null, null) };
+            string[] week = { "five_hour", "seven_day", "seven_day_overage_included" }, model = { "five_hour", "seven_day_overage_included" };
+            Func<DateTime, string, string> clock = (utc, format) => utc.ToLocalTime().ToString(format, System.Globalization.CultureInfo.InvariantCulture);
+            Func<string> stored = () => File.ReadAllText(ClaudeResetStore.PathFor(slot));
+            Func<string> date = () => File.ReadAllText(ClaudeSubscriptionStore.PathFor(slot));
+            Func<string, DateTime, int> route = (json, at) => ChromeSubscriptionBridge.Route(json, at);
+            System.Windows.Window window = DashboardController.LoadWindow();
+            Func<string, System.Windows.Controls.TextBlock> find = name => (System.Windows.Controls.TextBlock)window.FindName(name);
+            AccountView view = new AccountView { ResetCreditsValue = find("Account1ResetCreditsValue"), ResetCreditsDetail = find("Account1ResetCreditsDetail") };
+            // The meter's own answer keeps withholding the list the whole time.
+            Func<DateTime, string> card = at => {
+                AccountSnapshot snapshot = new AccountSnapshot { ProviderId = "claude", IsAuthenticated = true, ChromeResets = ClaudeResetStore.Read(slot, ClaudeAccountA, ClaudeOrgA, at) };
+                ClaudeUsageAccount.ApplyResetCredits(snapshot, AccountSubscription.ParseJson("{\"cedar_ember\":{\"eligible\":false,\"ineligible_reason\":\"surface\",\"at_limit\":false,\"exhausted\":[]," +
+                    "\"grants\":[],\"next_grant_id\":null,\"weekly_resets_at\":null,\"cooldown_until\":null,\"event_props\":null}}"), at);
+                DashboardController.UpdateResetCredits(view, snapshot, at.ToLocalTime());
+                DashboardController.RenderCompactResets(find("CompactAccount1ResetValue"), snapshot, at.ToLocalTime());
+                Require(Convert.ToString(find("CompactAccount1ResetValue").ToolTip) == Convert.ToString(view.ResetCreditsValue.ToolTip) &&
+                    Convert.ToString(view.ResetCreditsDetail.ToolTip) == Convert.ToString(view.ResetCreditsValue.ToolTip), "Full and widget card tooltips differ.");
+                return String.Join("|", new[] { view.ResetCreditsValue.Text, view.ResetCreditsDetail.Text, find("CompactAccount1ResetValue").Text, Convert.ToString(view.ResetCreditsValue.ToolTip) });
+            };
+            Action<string, string, string> shows = (actual, expected, message) => Require(actual == expected, message + "\n" + actual + "\nexpected\n" + expected);
+            const string Unknown = "초기화권 확인 필요|claude.ai 설정 → 사용량에서 확인|초기화권 claude.ai에서 확인|";
+            string fableLine = "Fable 초기화 · " + clock(fable, "yyyy'/'MM'/'dd HH:mm") + " 만료\n   Fable 한도와 5시간 한도만 다시 채웁니다. 주간 한도 전체는 채우지 않습니다.\n";
+            string read = "Chrome에서 " + clock(now, "M'/'d HH:mm") + " 마지막 확인", use = "claude.ai 설정 → 사용량에서 사용합니다.\n";
+            string two = "초기화권 2개 보유|최근 만료 " + clock(full, "MM'/'dd HH:mm") + " · 1일 9시간 남음|초기화권 2개 · 1일 9시간 남음|전체 초기화 · " + clock(full, "MM'/'dd HH:mm") + " 만료\n" + fableLine + use + read;
+            ChromeSubscriptionBridge.Stop();
+            try
+            {
+                ChromeSubscriptionBridge.RegisterClaude(slot, ClaudeAccountA, ClaudeOrgA, "a@example.test");
+                ChromeSubscriptionBridge.RegisterClaude(other, ClaudeAccountB, ClaudeOrgB, "b@example.test");
+                shows(card(now), Unknown + "이 계정의 초기화권 목록을 아직 받지 못했습니다. claude.ai 설정 → 사용량에서 확인해 주세요.\n구독 날짜를 눌러 크롬 연결 스크립트(1.5.0 이상)를 설치하면 크롬에서 claude.ai를 열 때 여기에 표시됩니다.",
+                    "A withheld list without a Chrome reading is not shown as unknown.");
+                Require(route(payload, now) == 1 && ClaudeSubscriptionStore.Read(slot, ClaudeAccountA, ClaudeOrgA, now).Kind == "renewal", "The script's payload was not stored with its subscription date.");
+                shows(card(now), two, "The two resets are not shown with their names, count and expiry.");
+                Require(!File.Exists(ClaudeResetStore.PathFor(other)) && ClaudeResetStore.Read(slot, ClaudeAccountB, ClaudeOrgA, now) == null && ClaudeResetStore.Read(slot, ClaudeAccountA, ClaudeOrgB, now) == null,
+                    "Another slot or owner received the resets.");
+                Require(!stored().Contains("example.test") && !stored().Contains("label"), "The stored list contains the email or the page's own fields.");
+
+                // Expiry passes while nothing new is read.
+                shows(card(full), "초기화권 1개 보유|최근 만료 " + clock(fable, "MM'/'dd HH:mm") + " · 74일 0시간 남음|초기화권 1개 · 74일 0시간 남음|" + fableLine + use + read, "An expired reset stayed.");
+                shows(card(fable), Unknown + "마지막으로 확인한 초기화권은 모두 만료되었습니다. 새로 받은 초기화권은 claude.ai 설정 → 사용량에서 확인해 주세요.\n" + read, "Expired resets became none.");
+
+                // Unknown, malformed, foreign, older, stale and future readings, and payloads of older scripts, keep the list and its time.
+                string list = stored();
+                DateTime later = now.AddMinutes(1);
+                object grant = Grant(1, FullEnds, week);
+                foreach (object resets in new object[] { ResetList(ClaudeOrgA, later, false, "surface"), ResetList(ClaudeOrgA, later, null, null), ResetList(ClaudeOrgA, later, true, null, "x", null),
+                    ResetList(ClaudeOrgA, later, true, null, Grant(51, FullEnds, week)), ResetList(ClaudeOrgA, later, true, null, Grant(1, "2126-12-25T07:59:00+00:00", week)),
+                    ResetList(ClaudeOrgA, now.AddSeconds(-1), true, null, grant), ResetList(ClaudeOrgA, now.AddMinutes(-11), true, null, grant), ResetList(ClaudeOrgA, later.AddMinutes(1), true, null, grant),
+                    ResetList(ClaudeOrgB, later, true, null, grant), ResetList("x", later, true, null, grant), new Dictionary<string, object> { { "uuid", ClaudeOrgA }, { "eligible", true }, { "grants", new[] { grant } } }, "x", null })
+                    Require(route(ResetPayload(later, "a@example.test", nothing, resets), later) == 0 && stored() == list, "An unknown, malformed, foreign or older reset list was accepted: " + new JavaScriptSerializer().Serialize(resets));
+                Require(route(ResetPayload(later, "b@example.test", nothing, ResetList(ClaudeOrgA, later, true, null, grant)), later) == 0 && stored() == list && !File.Exists(ClaudeResetStore.PathFor(other)), "Another account's resets were stored.");
+                Require(route(ClaudePayload(later, "a@example.test", subscription), later) == 1 && stored() == list, "A payload without resets changed the stored ones.");
+                shows(card(now), two, "Refused readings changed the card.");
+
+                // One reset used on claude.ai, then none listed; the subscription date is not part of these readings.
+                string kept = date();
+                Require(route(ResetPayload(later, "a@example.test", nothing, ResetList(ClaudeOrgA, later, true, null, Grant(0, FullEnds, week), Grant(1, FableEnds, model))), later) == 1 && date() == kept, "A reset-only payload was refused or changed the date.");
+                Require(card(later).StartsWith("초기화권 1개 보유|") && !card(later).Contains("전체 초기화"), "A used reset stayed.");
+                later = later.AddMinutes(1);
+                Require(route(ResetPayload(later, "a@example.test", nothing, ResetList(ClaudeOrgA, later, true, null)), later) == 1, "A listed none was refused.");
+                shows(card(later.AddYears(1)), "초기화권 없음|사용 가능한 초기화권이 없습니다.|초기화권 없음|Claude가 알려 준 사용 가능한 초기화권이 없습니다.\nChrome에서 " + clock(later, "M'/'d HH:mm") + " 마지막 확인", "A listed none is not shown.");
+
+                // One part that cannot be saved, or whose file is damaged, does not affect the other.
+                later = later.AddMinutes(1); list = stored(); kept = date();
+                Directory.CreateDirectory(ClaudeResetStore.PathFor(slot) + ".new");
+                Require(route(ResetPayload(later, "a@example.test", subscription, ResetList(ClaudeOrgA, later, true, null, grant)), later) == 1 && stored() == list && date() != kept, "A failed reset save blocked the date.");
+                Directory.Delete(ClaudeResetStore.PathFor(slot) + ".new");
+                Directory.CreateDirectory(ClaudeSubscriptionStore.PathFor(slot) + ".new"); kept = date();
+                Require(route(ResetPayload(later, "a@example.test", subscription, ResetList(ClaudeOrgA, later, true, null, grant)), later) == 1 && stored() != list && date() == kept, "A failed date save blocked the resets.");
+                Directory.Delete(ClaudeSubscriptionStore.PathFor(slot) + ".new");
+                foreach (string damaged in new[] { "{", "null", list.Replace("\"Credits\":[]", "\"Credits\":[null]"), list.Replace("\"Credits\":[]", "\"Credits\":null"), new string(' ', 70000) })
+                {
+                    File.WriteAllText(ClaudeResetStore.PathFor(slot), damaged);
+                    Require(card(later).StartsWith(Unknown) && ClaudeSubscriptionStore.Read(slot, ClaudeAccountA, ClaudeOrgA, later) != null, "A damaged reset file was used or hid the date.");
+                }
+                Require(route(payload, now) == 1 && ClaudeResetStore.Read(slot, ClaudeAccountA, ClaudeOrgA, now).Credits.Count == 2, "A damaged reset file blocked the next reading.");
+            }
+            finally { ChromeSubscriptionBridge.Stop(); window.Close(); }
+        }
+
         private static string Payload(DateTime at, string account, string plan, string date)
         {
             var data = AccountSubscription.ParseJson(AccountSubscriptionRegressionTests.Body(account, plan, date == null ? (bool?)null : true, date, null, null, null));

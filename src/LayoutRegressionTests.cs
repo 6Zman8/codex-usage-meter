@@ -34,6 +34,7 @@ namespace CodexUsageMeter
         {
             LayoutSettings itemLayout = LayoutSettings.Parse("{\"Version\":1,\"Widget\":{\"Columns\":1,\"Cards\":[{\"Id\":\"account1\",\"Visible\":true,\"Span\":1,\"Size\":1,\"ItemLayouts\":[{\"Id\":\"weekly\",\"X\":0.2,\"Y\":0.3,\"Width\":0.4,\"Height\":0.5}]}]}}");
             VerifyRefreshStates(report, previewDirectory, evidenceDirectory);
+            VerifyClaudeResets(report, previewDirectory);
             VerifyVerticalShrink(report);
             VerifySavedLowHeader(report);
             VerifyCardEdges(report);
@@ -2077,6 +2078,51 @@ namespace CodexUsageMeter
                         "The footer text runs under the page button at " + scale);
                 }
             fixture.FontScale(1.5);
+        }
+
+        // The Claude card with resets from Chrome, without any list and with a listed none, beside a Codex card.
+        private static void VerifyClaudeResets(Action<string> report, string previewDirectory)
+        {
+            List<string> cut = new List<string>();
+            using (Fixture fixture = new Fixture())
+            {
+                Func<string, TextBlock> find = name => (TextBlock)fixture.Window.FindName(name);
+                AccountSnapshot claude = fixture.Accounts[1].LastSnapshot;
+                claude.ProviderId = AccountProviders.Claude.Id; claude.ResetCredits = new List<ResetCreditInfo>(); claude.ResetCreditCount = null;
+                fixture.Accounts[1].Client = new UnsupportedUsageAccount(AccountProviders.Claude);
+                DateTime read = DateTime.UtcNow.AddMinutes(-20);
+                ResetInventory two = new ResetInventory { CheckedAtUtc = read, Credits = new List<ResetCreditInfo> {
+                    new ResetCreditInfo { Title = "Fable 초기화", ExpiresAt = DateTime.Now.AddDays(75).AddHours(10), Clears = new List<string> { "five_hour", "seven_day_overage_included" } },
+                    new ResetCreditInfo { Title = "전체 초기화", ExpiresAt = DateTime.Now.AddDays(11).AddHours(10).AddMinutes(30), Clears = new List<string> { "five_hour", "seven_day" } } } };
+                foreach (var state in new[] { Tuple.Create("two", two, "초기화권 2개 보유", "초기화권 2개 · 11일 10시간 남음"),
+                    Tuple.Create("unknown", (ResetInventory)null, "초기화권 확인 필요", "초기화권 claude.ai에서 확인"),
+                    Tuple.Create("none", new ResetInventory { CheckedAtUtc = read, Credits = new List<ResetCreditInfo>() }, "초기화권 없음", "초기화권 없음") })
+                    foreach (string layout in new[] { "full", "widget", "widget-initial" })
+                        foreach (double scale in new[] { 1.0, 1.5 })
+                            foreach (int width in layout == "full" ? new[] { 1280, 900 } : new[] { 476, 320 })
+                            {
+                                bool compact = layout != "full";
+                                claude.ChromeResets = state.Item2;
+                                fixture.FontScale(scale); fixture.Layout(layout == "widget-initial" ? LayoutSettings.Initial() : LayoutSettings.Defaults(), compact);
+                                fixture.Render(width, compact ? 1032 : 820); fixture.Render(width, compact ? 1032 : 820);
+                                string where = state.Item1 + "-" + layout + "-" + width + "-" + scale * 100;
+                                Require(find("Account2ResetCreditsValue").Text == state.Item3 && find("CompactAccount2ResetValue").Text == state.Item4,
+                                    "Wrong Claude reset text: " + find("Account2ResetCreditsValue").Text + " / " + find("CompactAccount2ResetValue").Text);
+                                foreach (string name in compact ? new[] { "CompactAccount2ResetValue", "CompactAccount2SubscriptionValue" } :
+                                    new[] { "Account2ResetCreditsValue", "Account2ResetCreditsDetail", "Account2SubscriptionValue" })
+                                {
+                                    TextBlock line = find(name);
+                                    TextBlock free = new TextBlock { Text = line.Text, FontFamily = line.FontFamily, FontSize = line.FontSize, FontWeight = line.FontWeight, Padding = line.Padding };
+                                    TextOptions.SetTextFormattingMode(free, TextOptions.GetTextFormattingMode(line));
+                                    free.Measure(new Size(line.TextWrapping == TextWrapping.NoWrap ? Double.PositiveInfinity : line.ActualWidth, Double.PositiveInfinity));
+                                    if (!line.IsVisible || free.DesiredSize.Width > line.ActualWidth + 1 || free.DesiredSize.Height > line.ActualHeight + 1)
+                                        cut.Add(where + " " + name + " needs " + free.DesiredSize + ", has " + line.RenderSize);
+                                }
+                                if (previewDirectory != null) fixture.Capture(Path.Combine(previewDirectory, "resets-" + where + ".png"));
+                            }
+            }
+            Require(cut.Count == 0, "Claude reset texts are cut off:\n" + String.Join("\n", cut));
+            report("PASS Claude resets: two resets, unknown and listed none fit the full and widget cards (automatic and initial layout) at normal and narrow widths, 100/150%");
         }
 
         private static void Wait(TimeSpan time)

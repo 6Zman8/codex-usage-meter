@@ -1,1 +1,1 @@
-Click a PC status bar to open that metric's history. Total memory, which never changes, is no longer in the history list.
+Claude limit resets are no longer shown as none when Claude withholds the list. The Chrome connection now reads the real resets.

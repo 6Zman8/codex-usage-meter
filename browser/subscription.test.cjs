@@ -86,4 +86,5 @@ const fixture = {accounts: {'account-test': {account: {account_id: 'account-test
     assert.equal(warning.style.border, '1px solid #57515f'); assert.equal(warning.children.find(child => child.textContent === '×').style.display, 'none');
     assert.equal(h.timeouts.size, 0);
     console.log('PASS 200 OK notice turns green with a top-right x and fades out after 4 seconds; warnings stay');
+    require('./claude.test.cjs');
 })().catch(error => { console.error(error); process.exitCode = 1; });

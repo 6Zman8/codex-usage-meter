@@ -25,8 +25,8 @@ using Forms = System.Windows.Forms;
 
 [assembly: AssemblyTitle("Codex Usage Meter")]
 [assembly: AssemblyProduct("Codex Usage Meter")]
-[assembly: AssemblyVersion("1.11.20.0")]
-[assembly: AssemblyFileVersion("1.11.20.0")]
+[assembly: AssemblyVersion("1.11.21.0")]
+[assembly: AssemblyFileVersion("1.11.21.0")]
 
 namespace CodexUsageMeter
 {
@@ -2416,7 +2416,7 @@ namespace CodexUsageMeter
                 .Select(state => new KeyValuePair<int, string>(state.Number, state.Client.ProfileRoot)).ToList();
         }
 
-        // Claude: the subscription date the person's Chrome delivered for this slot's verified owner (same bridge as ChatGPT).
+        // Claude: the subscription date and reset list the person's Chrome delivered for this slot's verified owner (same bridge as ChatGPT).
         // Claude and Antigravity: statistics from this meter's own weekly-limit history. Neither sends an OAuth request.
         private void ApplyProviderExtras(AccountSnapshot snapshot, IUsageAccount client)
         {
@@ -2427,6 +2427,7 @@ namespace CodexUsageMeter
                 ChromeSubscriptionBridge.RegisterClaude(client.ProfileRoot, snapshot.RemoteAccountId, snapshot.RemoteOrganizationId, snapshot.Email);
                 snapshot.Subscription = ClaudeSubscriptionStore.Read(client.ProfileRoot, snapshot.RemoteAccountId, snapshot.RemoteOrganizationId, DateTime.UtcNow) ??
                     AccountSubscription.Unavailable("크롬에서 claude.ai를 열면 구독 날짜가 자동으로 반영됩니다.", DateTime.UtcNow);
+                snapshot.ChromeResets = ClaudeResetStore.Read(client.ProfileRoot, snapshot.RemoteAccountId, snapshot.RemoteOrganizationId, DateTime.UtcNow);
             }
             else if (!snapshot.IsAuthenticated) return;
             snapshot.UsageUnit = UsageHistoryStats.WeeklyPercentUnit;
@@ -3310,7 +3311,7 @@ namespace CodexUsageMeter
             }
             if (extras)
             {
-                UpdateResetCredits(view, snapshot);
+                UpdateResetCredits(view, snapshot, DateTime.Now);
                 UpdateUsage(view, snapshot);
             }
             if (!String.IsNullOrWhiteSpace(snapshot.Error))
@@ -3421,6 +3422,7 @@ namespace CodexUsageMeter
                 view.CompactSecondaryTimeValue.Text = "--";
                 view.CompactSecondaryRecommendationRing.Data = Geometry.Empty;
                 resetValue.Text = "초기화권 --";
+                resetValue.ToolTip = null;
                 return;
             }
 
@@ -3448,33 +3450,19 @@ namespace CodexUsageMeter
                 view.CompactPrimaryTimeValue.Text = "미제공";
             }
 
-            resetValue.ToolTip = snapshot.ResetCreditsNote;
-            if (!snapshot.ResetCreditCount.HasValue)
-            {
-                resetValue.Text = "초기화권 정보 없음";
-            }
-            else if (snapshot.ResetCreditCount.Value <= 0)
-            {
-                resetValue.Text = "초기화권 없음";
-            }
-            else
-            {
-                DateTime? nearestExpiry = null;
-                if (snapshot.ResetCredits != null)
-                {
-                    foreach (ResetCreditInfo credit in snapshot.ResetCredits)
-                    {
-                        if (credit.ExpiresAt.HasValue &&
-                            (!nearestExpiry.HasValue || credit.ExpiresAt.Value < nearestExpiry.Value))
-                        {
-                            nearestExpiry = credit.ExpiresAt.Value;
-                        }
-                    }
-                }
-                resetValue.Text = "초기화권 " + snapshot.ResetCreditCount.Value.ToString() + "개" +
-                    (nearestExpiry.HasValue ? " · " + FormatRemaining(nearestExpiry.Value) : String.Empty);
-            }
+            RenderCompactResets(resetValue, snapshot, DateTime.Now);
         }
+
+        internal static void RenderCompactResets(TextBlock value, AccountSnapshot snapshot, DateTime now)
+        {
+            ResetCreditsText text = ResetCreditsText.For(snapshot, now);
+            value.Text = text.Compact;
+            SetToolTip(value, text.ToolTip);
+        }
+
+        // Runs every second with the countdown; an unchanged text keeps an open tooltip open.
+        private static void SetToolTip(FrameworkElement element, string text)
+        { if (!Object.Equals(element.ToolTip, text)) element.ToolTip = text; }
 
         private void ChromeSubscriptionChanged()
         {
@@ -3946,42 +3934,14 @@ namespace CodexUsageMeter
             RenderUsageGrid(view, view.LastSnapshot == null ? null : view.LastSnapshot.DailyUsage, view.LastSnapshot == null ? null : view.LastSnapshot.UsageUnit);
         }
 
-        private static void UpdateResetCredits(AccountView view, AccountSnapshot snapshot)
+        internal static void UpdateResetCredits(AccountView view, AccountSnapshot snapshot, DateTime now)
         {
-            view.ResetCreditsValue.ToolTip = snapshot.ResetCreditsNote;
-            view.ResetCreditsDetail.ToolTip = snapshot.ResetCreditsNote;
-            if (!snapshot.ResetCreditCount.HasValue)
-            {
-                view.ResetCreditsValue.Text = "초기화권 정보 없음";
-                view.ResetCreditsValue.Foreground = new SolidColorBrush(Color.FromRgb(161, 161, 170));
-                view.ResetCreditsDetail.Text = String.IsNullOrWhiteSpace(snapshot.ResetCreditsNote)
-                    ? "현재 계정에서 상세 정보를 제공하지 않습니다." : snapshot.ResetCreditsNote.Split('\n')[0];
-                return;
-            }
-
-            int count = snapshot.ResetCreditCount.Value;
-            view.ResetCreditsValue.Text = count > 0 ? "초기화권 " + count.ToString() + "개 보유" : "초기화권 없음";
-            view.ResetCreditsValue.Foreground = count > 0
-                ? new SolidColorBrush(Color.FromRgb(141, 224, 196))
-                : new SolidColorBrush(Color.FromRgb(161, 161, 170));
-
-            DateTime? nearestExpiry = null;
-            if (snapshot.ResetCredits != null)
-            {
-                foreach (ResetCreditInfo credit in snapshot.ResetCredits)
-                {
-                    if (credit.ExpiresAt.HasValue &&
-                        (!nearestExpiry.HasValue || credit.ExpiresAt.Value < nearestExpiry.Value))
-                    {
-                        nearestExpiry = credit.ExpiresAt;
-                    }
-                }
-            }
-            view.ResetCreditsDetail.Text = count == 0
-                ? (String.IsNullOrWhiteSpace(snapshot.ResetCreditsNote) ? "사용 가능한 리셋권이 없습니다." : snapshot.ResetCreditsNote.Split('\n')[0])
-                : nearestExpiry.HasValue
-                    ? "최근 만료 " + nearestExpiry.Value.ToString("MM'/'dd HH:mm") + " · " + FormatRemaining(nearestExpiry.Value)
-                    : "보유 개수만 제공됨 · 만료 상세 없음";
+            ResetCreditsText text = ResetCreditsText.For(snapshot, now);
+            view.ResetCreditsValue.Text = text.Value;
+            view.ResetCreditsValue.Foreground = new SolidColorBrush(text.Count > 0 ? Color.FromRgb(141, 224, 196) : Color.FromRgb(161, 161, 170));
+            view.ResetCreditsDetail.Text = text.Detail;
+            SetToolTip(view.ResetCreditsValue, text.ToolTip);
+            SetToolTip(view.ResetCreditsDetail, text.ToolTip);
         }
 
         private void UpdateFooter()
@@ -4175,13 +4135,15 @@ namespace CodexUsageMeter
             }
             if (HasScopedLimits(snapshot))
                 RenderScopedLimits(_window, Object.ReferenceEquals(view, _account1) ? "Account1" : "Account2", snapshot, false);
-            UpdateResetCredits(view, snapshot);
+            UpdateResetCredits(view, snapshot, DateTime.Now);
             UpdateCompactAccount(view, snapshot);
         }
 
-        private static string FormatRemaining(DateTime target)
+        private static string FormatRemaining(DateTime target) { return FormatRemaining(target, DateTime.Now); }
+
+        internal static string FormatRemaining(DateTime target, DateTime now)
         {
-            TimeSpan remaining = target - DateTime.Now;
+            TimeSpan remaining = target - now;
             if (remaining.TotalSeconds <= 0.0)
             {
                 return "초기화 확인 중";

@@ -153,6 +153,8 @@ namespace CodexUsageMeter
                 Secondary = status == "ok" && !expired ? original.Secondary : null,
                 ResetCreditCount = status == "ok" ? original.ResetCreditCount : null,
                 ResetCredits = status == "ok" ? original.ResetCredits : null,
+                ResetCreditsCheckedAtUtc = status == "ok" ? original.ResetCreditsCheckedAtUtc : null,
+                ChromeResets = status == "ok" ? original.ChromeResets : null,
                 Subscription = status == "ok" ? original.Subscription : null
             };
             _views[slot - 1].LastSnapshot = display;

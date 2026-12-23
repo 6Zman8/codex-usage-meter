@@ -49,6 +49,8 @@ namespace CodexUsageMeter
         // Null: Usage/DailyUsage are tokens. "weekly-percent": % of the weekly limit derived from the meter's own history.
         public string UsageUnit { get; set; }
         public string ResetCreditsNote { get; set; }
+        // When Claude listed the resets; a count of 0 without it is an old saved reading, not a listed none.
+        public DateTime? ResetCreditsCheckedAtUtc { get; set; }
         public List<ModelUsageShare> ModelShares { get; set; }
         // Weekly limits of a single model beside Secondary (Claude Max's Fable); null or empty when the account has none.
         public List<RateWindow> ScopedLimits { get; set; }
@@ -58,6 +60,8 @@ namespace CodexUsageMeter
         public int QuotaGroupIndex { get; set; }
         // Display states, kept out of the saved reading: no first result yet / no sign-in in this slot to read with.
         internal bool Pending, NotLinked;
+        // The list the person's Chrome read on claude.ai; kept beside the provider's own fields, which are saved and shared.
+        internal ResetInventory ChromeResets;
         internal AccountSnapshot ShallowCopy() { return (AccountSnapshot)MemberwiseClone(); }
     }
 
@@ -80,6 +84,8 @@ namespace CodexUsageMeter
         public string Title { get; set; }
         public DateTime? GrantedAt { get; set; }
         public DateTime? ExpiresAt { get; set; }
+        // Claude: the limits this reset refills.
+        public List<string> Clears { get; set; }
     }
 
     internal sealed class UsageSummary

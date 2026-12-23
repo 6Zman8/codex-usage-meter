@@ -31,7 +31,7 @@ namespace CodexUsageMeter
         {
             RunCore(report, testRoot);
             ClaudeResetCredits();
-            report("PASS providers: cedar_ember grants (started/paused/expired/malformed), surface-ineligible note, absent inventory and local expiry");
+            report("PASS providers: Claude reset lists (names, order, expiry without a new reading, malformed), unknown versus listed none, newer of own and Chrome list");
             WeeklyPercentStats();
             report("PASS providers: Claude weekly-limit % statistics, weekly resets, redeemed resets, streaks and model shares");
             Views();
@@ -49,6 +49,7 @@ namespace CodexUsageMeter
             Renewal(root); report("PASS providers: encoded OAuth refresh contract, isolated atomic persistence and renewal blockers");
             ClaudePlanAndScopedLimits(root); report("PASS providers: Claude plan and Max level from the profile (hourly, manual, pre-plan binding, restart, renewal) and model-scoped weekly limits");
             Errors(root); report("PASS providers: per-account failure isolation, 401, scope denial, 429 backoff, one usage request per three minute ticks, last reading and wait kept across restarts, timeout, cancellation and safe errors");
+            ClaudeSavedResets(root); report("PASS providers: Claude resets across restarts, throttling and Mixdog readings: old saved zero is unknown, a listed none stays, an answer without the list keeps the last one");
             RefreshRetry(root); report("PASS providers: parsed quota recovery, five-second Codex-only delay, per-invocation cap, concurrent accounts and preserved credentials/exclusions");
             LoginAndEnvironment(root); report("PASS providers: browser PKCE login, forged callback rejection, code exchange, plan detection, logout and nonblocking login");
             SwitchFiltering(root); report("PASS providers: Codex detection, synchronization and switching exclude retained non-Codex slots");
@@ -653,7 +654,7 @@ namespace CodexUsageMeter
             using (ClaudeUsageAccount account = busy.Create())
             {
                 AccountSnapshot good = account.RefreshAsync().GetAwaiter().GetResult();
-                Require(good.ResetCreditCount == 1 && good.ResetCreditsNote.Contains("설정 → 사용량"), "Reset credits were not read from the usage response.");
+                Require(good.ResetCreditCount == 1 && good.ResetCreditsCheckedAtUtc == Initial, "Reset credits were not read from the usage response.");
                 busy.Now = Initial.AddSeconds(30);
                 Require(good.IdentityVerified && System.Object.ReferenceEquals(account.RefreshAsync().GetAwaiter().GetResult(), good) &&
                     busy.Requests.Count == 2, "Claude was polled again before the poll interval.");
@@ -661,7 +662,7 @@ namespace CodexUsageMeter
                 AccountSnapshot limited = account.RefreshAsync().GetAwaiter().GetResult();
                 Require(limited.ErrorKind == AccountErrorKind.RateLimited && limited.RetryAfterUtc == busy.Now.AddMinutes(2) &&
                     limited.Primary.RemainingPercent == 75 && limited.RateLimitsObservedAtUtc == Initial && limited.HistoryKey == null &&
-                    limited.ResetCreditCount == 1 && limited.ResetCreditsNote == good.ResetCreditsNote,
+                    limited.ResetCreditCount == 1 && limited.ResetCreditsCheckedAtUtc == Initial,
                     "Throttling hid the last reading, recorded it again or ignored Retry-After: 0.");
                 busy.Now = Initial.AddMinutes(10);
                 Require(account.RefreshAsync().GetAwaiter().GetResult().RetryAfterUtc == busy.Now.AddMinutes(4), "Repeated throttling did not back off.");
@@ -883,6 +884,69 @@ namespace CodexUsageMeter
             {
                 var results = Task.WhenAll(AccountProviders.RefreshSafelyAsync(broken), AccountProviders.RefreshSafelyAsync(healthy)).GetAwaiter().GetResult();
                 Require(results[0].Error != null && !results[0].Error.Contains("secret") && results[1].IdentityVerified, "One account failure prevented another refresh.");
+            }
+        }
+
+        // The live answer to the meter's own request for an account with two resets: Claude withholds the list.
+        private const string WithheldResets = "{\"eligible\":false,\"ineligible_reason\":\"surface\",\"at_limit\":false,\"exhausted\":[],\"grants\":[]," +
+            "\"next_grant_id\":null,\"weekly_resets_at\":null,\"cooldown_until\":null,\"event_props\":null}";
+
+        private static void ClaudeSavedResets(string root)
+        {
+            Func<string, string> usage = block => "{\"five_hour\":{\"utilization\":25,\"resets_at\":\"2030-01-02T16:00:00Z\"},\"seven_day\":{\"utilization\":40,\"resets_at\":\"2030-01-09T12:00:00Z\"},\"cedar_ember\":" + block + "}";
+            Func<AccountSnapshot, string> value = snapshot => ResetCreditsText.For(snapshot, Initial.ToLocalTime()).Value;
+            Fixture fixture = new Fixture(Path.Combine(root, "saved-resets")); fixture.Save("token", Initial.AddHours(2)); fixture.RetryAfter = "0";
+            string path = Path.Combine(fixture.Root, "meter-usage.json");
+            fixture.Usage = usage(WithheldResets);
+            using (ClaudeUsageAccount account = fixture.Create())
+            {
+                AccountSnapshot withheld = account.RefreshAsync().GetAwaiter().GetResult();
+                Require(withheld.IdentityVerified && !withheld.ResetCreditCount.HasValue && value(withheld) == "초기화권 확인 필요", "A withheld reset list was shown as none.");
+            }
+            // What versions that took the withheld list for none saved, in the own reading and in the Mixdog reading shown instead.
+            Dictionary<string, object> state = Object(File.ReadAllText(path)), reading = (Dictionary<string, object>)state["Reading"];
+            reading["ResetCreditCount"] = 0; reading["ResetCreditsNote"] = "초기화권은 claude.ai의 설정 → 사용량에서 사용합니다."; reading.Remove("ResetCreditsCheckedAtUtc");
+            state["Shown"] = new Dictionary<string, object>(reading);
+            File.WriteAllText(path, new JavaScriptSerializer().Serialize(state));
+            fixture.Now = Initial.AddMinutes(1);
+            using (ClaudeUsageAccount account = fixture.Create())
+            {
+                int polls = fixture.Requests.Count;
+                AccountSnapshot old = account.RefreshAsync().GetAwaiter().GetResult();
+                Require(fixture.Requests.Count == polls && old.Primary.RemainingPercent == 75 && !old.ResetCreditCount.HasValue && old.ResetCreditsNote == null && value(old) == "초기화권 확인 필요",
+                    "An old saved zero came back as none.");
+                fixture.Now = Initial.AddMinutes(3); fixture.Status = 429;
+                AccountSnapshot limited = account.RefreshAsync().GetAwaiter().GetResult();
+                Require(limited.ErrorKind == AccountErrorKind.RateLimited && limited.Primary.RemainingPercent == 75 && !limited.ResetCreditCount.HasValue, "Throttling turned an old saved zero into none.");
+                fixture.Status = 200; fixture.Now = Initial.AddMinutes(6); fixture.Usage = usage("{\"eligible\":true,\"ineligible_reason\":null,\"grants\":[]}");
+                Require(value(account.RefreshAsync().GetAwaiter().GetResult()) == "초기화권 없음", "A listed none was not shown.");
+            }
+            string cache = Path.Combine(fixture.Root, "mixdog-cache.json");
+            WriteMixdog(cache, MixdogRoute("x", Initial.AddMinutes(7), 25, "2030-01-02T16:00:10Z", 40, "2030-01-09T12:00:10Z"));
+            fixture.Now = Initial.AddMinutes(7).AddSeconds(5);
+            foreach (bool shared in new[] { false, true })
+                using (ClaudeUsageAccount account = fixture.Create(null, shared ? cache : null))
+                {
+                    AccountSnapshot none = account.RefreshAsync().GetAwaiter().GetResult();
+                    Require(none.RateLimitsObservedAtUtc == Initial.AddMinutes(shared ? 7 : 6) && none.ResetCreditCount == 0 && value(none) == "초기화권 없음" &&
+                        none.ResetCreditsCheckedAtUtc.Value.ToUniversalTime() == Initial.AddMinutes(6), "A listed none or its own time was lost by a restart or a Mixdog reading.");
+                }
+            using (ClaudeUsageAccount account = fixture.Create())
+            {
+                fixture.Now = Initial.AddMinutes(10); fixture.Usage = usage("{\"eligible\":true,\"grants\":[{\"resets_left\":1,\"ends_at\":\"2030-01-09T00:00:00Z\",\"clears\":[\"five_hour\",\"seven_day\"]}]}");
+                Require(account.RefreshAsync().GetAwaiter().GetResult().ResetCreditCount == 1, "A new reset was not read.");
+                fixture.Now = Initial.AddMinutes(13); fixture.Usage = usage(WithheldResets);
+                AccountSnapshot kept = account.RefreshAsync().GetAwaiter().GetResult();
+                Require(kept.RateLimitsObservedAtUtc == fixture.Now && kept.ResetCreditCount == 1 && kept.ResetCreditsCheckedAtUtc == Initial.AddMinutes(10), "An answer without the list replaced the last list.");
+            }
+            fixture.Now = Initial.AddMinutes(14);
+            using (ClaudeUsageAccount account = fixture.Create())
+            {
+                ResetCreditInfo restored = account.RefreshAsync().GetAwaiter().GetResult().ResetCredits.Single();
+                Require(restored.Title == "전체 초기화" && restored.Clears.SequenceEqual(new[] { "five_hour", "seven_day" }) && restored.ExpiresAt.Value.Kind == DateTimeKind.Local &&
+                    restored.ExpiresAt.Value.ToUniversalTime() == new DateTime(2030, 1, 9, 0, 0, 0, DateTimeKind.Utc), "A saved reset lost its name, scope or local expiry.");
+                fixture.Save("other-token", Initial.AddHours(2)); fixture.Account = AccountB;
+                Require(!account.RefreshAsync().GetAwaiter().GetResult().ResetCreditCount.HasValue, "Another account inherited the last reset list.");
             }
         }
 
@@ -1228,14 +1292,24 @@ namespace CodexUsageMeter
                 object element = window.FindName(name);
                 return element is TextBlock ? ((TextBlock)element).Text : Convert.ToString(((ContentControl)element).Content);
             };
-            foreach (string name in new[] { "ResetCreditsValue", "SubscriptionValue", "LoginButton", "LogoutButton", "HistoryButton" })
+            foreach (string name in new[] { "SubscriptionValue", "LoginButton", "LogoutButton", "HistoryButton" })
                 Require(text("Account1" + name) == text("Account2" + name), "Codex and Claude show different text in " + name + ": " + text("Account1" + name) + " / " + text("Account2" + name));
-            foreach (string name in new[] { "ResetValue", "SubscriptionValue", "CodexLoginButton", "HistoryButton" })
+            foreach (string name in new[] { "SubscriptionValue", "CodexLoginButton", "HistoryButton" })
                 Require(text("CompactAccount1" + name) == text("CompactAccount2" + name), "Compact Codex and Claude differ in " + name + ".");
-            Require(text("Account2ResetCreditsValue") == "초기화권 정보 없음" && text("Account2SubscriptionValue") == DashboardController.SubscriptionChipText &&
+            // Only Claude can tell where its unknown resets are listed.
+            Require(text("Account1ResetCreditsValue") == "초기화권 정보 없음" && text("CompactAccount1ResetValue") == "초기화권 정보 없음" &&
+                text("Account2ResetCreditsValue") == "초기화권 확인 필요" && text("Account2ResetCreditsDetail") == "claude.ai 설정 → 사용량에서 확인" &&
+                text("CompactAccount2ResetValue") == "초기화권 claude.ai에서 확인" && text("Account2SubscriptionValue") == DashboardController.SubscriptionChipText &&
                 ((TextBlock)window.FindName("Account2SubscriptionValue")).ToolTip.ToString().EndsWith("클릭하여 크롬 열기 · 탬퍼몽키 연결 스크립트 최초 1회 설치") &&
                 ((TextBlock)window.FindName("Account1SubscriptionValue")).ToolTip.ToString() == ((TextBlock)window.FindName("Account2SubscriptionValue")).ToolTip.ToString(),
                 "Missing Claude data does not use the Codex missing-data texts and Chrome guidance.");
+            AccountSnapshot listedCodex = missing("codex"), oldClaude = missing("claude"); listedCodex.ResetCreditCount = oldClaude.ResetCreditCount = 0;
+            Require(ResetCreditsText.For(listedCodex, DateTime.Now).Value == "초기화권 없음" && ResetCreditsText.For(oldClaude, DateTime.Now).Value == "초기화권 확인 필요",
+                "A Codex count of 0 changed its meaning, or a Claude 0 without a list became none.");
+            update.Invoke(controller, new object[] { claude, new AccountSnapshot { ProviderId = "claude" } });
+            Require(((TextBlock)window.FindName("CompactAccount2ResetValue")).ToolTip == null && ((TextBlock)window.FindName("Account2ResetCreditsValue")).ToolTip == null,
+                "A signed-out card kept the reset tooltip.");
+            update.Invoke(controller, new object[] { claude, missing("claude") });
             Require(compared > 20 && text("Account1CodexLoginButton") == "Codex로 전환" && text("Account2CodexLoginButton") == "Claude Code로 전환" &&
                 text("CompactAccount2CodexLoginButton") == "전환", "Switch buttons are not the same apart from the app name.");
             dashboard.GetField("_activeCodexAccountNumber", Private).SetValue(controller, 1);
@@ -1253,42 +1327,71 @@ namespace CodexUsageMeter
             dashboard.GetField("_activeClaudeAccountNumber", Private).SetValue(controller, null);
         }
 
-        // cedar_ember fixtures; the grant item shape follows third-party docs (resets_left, starts_at, ends_at, paused, label).
         private static void ClaudeResetCredits()
         {
             DateTime now = new DateTime(2030, 1, 2, 3, 0, 0, DateTimeKind.Utc);
-            Func<string, Dictionary<string, object>> usage = block => Object("{\"five_hour\":{\"utilization\":5},\"cedar_ember\":" + block + "}");
-            string good = "{\"label\":\"Full reset\",\"resets_left\":2,\"starts_at\":\"2030-01-01T00:00:00Z\",\"ends_at\":\"2030-01-05T16:00:00+00:00\",\"paused\":false}";
-            string soon = "{\"resets_left\":1,\"ends_at\":\"2030-01-04T00:00:00Z\"}";
-            AccountSnapshot snapshot = new AccountSnapshot();
-            ClaudeUsageAccount.ApplyResetCredits(snapshot, usage("{\"eligible\":true,\"grants\":[" + good + "," + soon + "," +
-                "{\"resets_left\":1,\"paused\":true},{\"resets_left\":1,\"ends_at\":\"2030-01-01T00:00:00Z\"}," +
-                "{\"resets_left\":1,\"starts_at\":\"2030-01-03T00:00:00Z\"},{\"resets_left\":\"many\"},{\"resets_left\":1,\"ends_at\":\"next tuesday\"}," +
-                "{\"resets_left\":0},{\"resets_left\":1,\"paused\":\"no\"}]}"), now);
-            DateTime nearest = snapshot.ResetCredits.Where(c => c.ExpiresAt.HasValue).Min(c => c.ExpiresAt.Value);
-            Require(snapshot.ResetCreditCount == 3 && snapshot.ResetCredits.Count == 3 && snapshot.ResetCreditsNote == null &&
-                snapshot.ResetCredits.All(c => c.ExpiresAt.Value.Kind == DateTimeKind.Local) &&
-                nearest.ToUniversalTime() == new DateTime(2030, 1, 4, 0, 0, 0, DateTimeKind.Utc) &&
-                nearest == new DateTime(2030, 1, 4, 0, 0, 0, DateTimeKind.Utc).ToLocalTime(),
-                "Started, unpaused, unexpired grants were not counted or their expiry is not local.");
-            Require(snapshot.ResetCredits.Count(c => c.Title == "Full reset") == 2, "Grant label was lost.");
-            ClaudeUsageAccount.ApplyResetCredits(snapshot, usage("{\"eligible\":false,\"ineligible_reason\":\"surface\",\"grants\":[" + good + "]}"), now);
-            Require(snapshot.ResetCreditCount == 2 && snapshot.ResetCreditsNote == "초기화권은 claude.ai의 설정 → 사용량에서 사용합니다.",
-                "A surface-ineligible inventory was zeroed or lacks the claude.ai note.");
-            // The live-verified shape of an account without grants.
-            ClaudeUsageAccount.ApplyResetCredits(snapshot, usage("{\"at_limit\":false,\"cooldown_until\":null,\"eligible\":false,\"event_props\":{}," +
-                "\"exhausted\":false,\"grants\":[],\"ineligible_reason\":\"surface\",\"next_grant_id\":null,\"weekly_resets_at\":null}"), now);
-            Require(snapshot.ResetCreditCount == 0 && snapshot.ResetCredits.Count == 0 && snapshot.ResetCreditsNote.Contains("설정 → 사용량"),
-                "An empty inventory was not shown as no resets with the claude.ai note.");
-            ClaudeUsageAccount.ApplyResetCredits(snapshot, usage("{\"eligible\":false,\"ineligible_reason\":\"region\",\"grants\":[]}"), now);
-            Require(snapshot.ResetCreditCount == 0 && snapshot.ResetCreditsNote.Contains("(region)"), "Another ineligibility reason was hidden.");
-            foreach (string unknown in new[] { "{}", "{\"cedar_ember\":null}", "{\"cedar_ember\":{\"eligible\":true}}", "{\"cedar_ember\":{\"grants\":{}}}",
-                "{\"cedar_ember\":\"x\"}", "{\"cedar_ember\":{\"grants\":[{\"resets_left\":51}]}}" })
+            Func<string, ResetInventory> parse = block => ClaudeResets.Parse(Object(block), now);
+            Func<string, string, string> grant = (left, rest) => "{\"resets_left\":" + left + (rest.Length == 0 ? "" : ",") + rest + "}";
+            string good = grant("2", "\"label\":\"Full reset\",\"starts_at\":\"2030-01-01T00:00:00Z\",\"ends_at\":\"2030-01-05T16:00:00+00:00\",\"paused\":false");
+            string soon = grant("1", "\"ends_at\":\"2030-01-04T00:00:00Z\"");
+            string[] unusable = { grant("1", "\"paused\":true"), grant("1", "\"starts_at\":\"2030-01-03T00:00:00Z\"") };
+            string[] usedUp = { grant("0", ""), grant("1", "\"ends_at\":\"2030-01-01T00:00:00Z\"") };
+            string[] unreadable = { grant("\"many\"", ""), grant("-1", ""), grant("1.5", ""), grant("1", "\"ends_at\":\"next tuesday\""), grant("1", "\"ends_at\":\"2030-01-05T16:00:00\""),
+                grant("1", "\"ends_at\":\"9999-12-31T00:00:00Z\""), grant("1", "\"starts_at\":5"), grant("1", "\"paused\":\"no\""), "null", "[]", "\"x\"" };
+            ResetInventory mixed = parse("{\"eligible\":true,\"grants\":[" + String.Join(",", new[] { good, soon }.Concat(unusable).Concat(usedUp).Concat(unreadable)) + "]}");
+            Require(mixed.Credits.Count == 3 && mixed.CheckedAtUtc == now && mixed.Note == null && mixed.Credits.All(c => c.ExpiresAt.Value.Kind == DateTimeKind.Local) &&
+                mixed.Credits.Min(c => c.ExpiresAt.Value) == new DateTime(2030, 1, 4, 0, 0, 0, DateTimeKind.Utc).ToLocalTime() && mixed.Credits.Count(c => c.Title == "Full reset") == 2,
+                "Started, unpaused, unexpired grants were not counted, or lost their label or local expiry.");
+            Require(parse("{\"eligible\":false,\"ineligible_reason\":\"surface\",\"grants\":[" + good + "]}").Credits.Count == 2, "A surface-ineligible inventory was zeroed.");
+            Require(parse("{\"eligible\":false,\"ineligible_reason\":\"tier\",\"grants\":[" + good + "]}").Note.Contains("(tier)") &&
+                parse("{\"eligible\":false,\"ineligible_reason\":\"<b>\\n\",\"grants\":[" + good + "]}").Note == null, "Another ineligibility reason was hidden, or arbitrary text shown.");
+
+            // None only when Claude lists this person's resets; every other empty answer is unknown.
+            foreach (string none in new[] { "{\"eligible\":true,\"ineligible_reason\":null,\"grants\":[]}", "{\"eligible\":false,\"ineligible_reason\":\"no_grant\",\"grants\":[]}",
+                "{\"eligible\":false,\"ineligible_reason\":\"surface\",\"grants\":[" + String.Join(",", usedUp) + "]}" })
+                Require(parse(none) != null && parse(none).Credits.Count == 0, "A listed none was not recognized: " + none);
+            foreach (string unknown in new[] { WithheldResets, "{}", "{\"grants\":[]}", "{\"eligible\":true}", "{\"grants\":{}}", "{\"eligible\":true,\"grants\":\"x\"}",
+                "{\"eligible\":\"yes\",\"grants\":[]}", "{\"eligible\":true,\"grants\":[{\"resets_left\":51}]}", "{\"eligible\":true,\"grants\":[{\"resets_left\":2000000000}]}",
+                "{\"eligible\":true,\"grants\":[" + String.Join(",", Enumerable.Repeat(usedUp[0], 51)) + "]}", "{\"eligible\":false,\"ineligible_reason\":\"surface\",\"grants\":[" + unusable[0] + "]}" }
+                .Concat(new[] { "config_off", "tier", "seat", "mobile", "cli_version", "tenure", "other_experiment", "unavailable", "unknown", "region" }
+                    .Select(reason => "{\"eligible\":false,\"ineligible_reason\":\"" + reason + "\",\"grants\":[]}"))
+                .Concat(unreadable.Select(item => "{\"eligible\":true,\"grants\":[" + item + "]}")).Concat(new[] { "{\"eligible\":false,\"grants\":[" + usedUp[0] + "," + unreadable[0] + "]}" }))
+                Require(parse(unknown) == null, "An absent, withheld or unreadable inventory became a count: " + unknown);
+            foreach (string body in new[] { "{}", "{\"cedar_ember\":null}", "{\"cedar_ember\":\"x\"}", "{\"cedar_ember\":" + WithheldResets + "}" })
             {
-                ClaudeUsageAccount.ApplyResetCredits(snapshot, Object(unknown), now);
-                Require(!snapshot.ResetCreditCount.HasValue && snapshot.ResetCredits.Count == 0 && snapshot.ResetCreditsNote == null,
-                    "An absent or unreadable inventory became a count: " + unknown);
+                AccountSnapshot snapshot = new AccountSnapshot { ProviderId = "claude", ResetCreditCount = 0, ResetCreditsCheckedAtUtc = now };
+                ClaudeUsageAccount.ApplyResetCredits(snapshot, Object(body), now);
+                Require(!snapshot.ResetCreditCount.HasValue && !snapshot.ResetCreditsCheckedAtUtc.HasValue && snapshot.ResetCredits.Count == 0, "An unknown answer kept a count: " + body);
             }
+
+            // The windows a reset refills name it; its type is always "full".
+            Func<string, string> name = rest => parse("{\"grants\":[" + grant("1", rest) + "]}").Credits[0].Title;
+            Require(name("\"clears\":[\"five_hour\",\"seven_day\",\"seven_day_overage_included\"],\"label\":\"x\"") == "전체 초기화" && name("\"clears\":[\"seven_day_overage_included\"]") == "Fable 초기화" &&
+                name("\"type\":\"full\",\"clears\":[\"five_hour\",\"seven_day_overage_included\"]") == "Fable 초기화" && name("\"clears\":[\"five_hour\"]") == "5시간 초기화" &&
+                name("\"clears\":[\"five_hour\",\"new_window\"],\"label\":\" New\\n reset \"") == "New reset" && name("\"label\":\"" + new string('L', 500) + "\"").Length == 120 && name("\"clears\":\"seven_day\",\"label\":7") == null,
+                "Reset names do not follow the windows they refill.");
+
+            // One list, earliest first; resets leave it at their own expiry, and an emptied list is unknown again.
+            Func<ResetInventory, ResetInventory, DateTime, ResetCreditsText> show = (own, chrome, at) => ResetCreditsText.For(new AccountSnapshot { ProviderId = "claude", ChromeResets = chrome,
+                ResetCredits = own == null ? null : own.Credits, ResetCreditCount = own == null ? (int?)null : own.Credits.Count, ResetCreditsCheckedAtUtc = own == null ? (DateTime?)null : own.CheckedAtUtc,
+                ResetCreditsNote = own == null ? null : own.Note }, at.ToLocalTime());
+            Func<DateTime, string, string> clock = (utc, format) => utc.ToLocalTime().ToString(format, CultureInfo.InvariantCulture);
+            DateTime first = new DateTime(2030, 1, 4, 0, 0, 0, DateTimeKind.Utc), second = new DateTime(2030, 1, 5, 16, 0, 0, DateTimeKind.Utc);
+            ResetInventory listed = parse("{\"eligible\":true,\"grants\":[" + good + "," + soon + "," + grant("1", "\"clears\":[\"seven_day_overage_included\"]") + "]}");
+            ResetCreditsText text = show(listed, null, now);
+            Require(text.Value == "초기화권 4개 보유" && text.Detail == "최근 만료 " + clock(first, "MM'/'dd HH:mm") + " · 1일 21시간 남음" && text.Compact == "초기화권 4개 · 1일 21시간 남음" &&
+                text.ToolTip == "초기화권 · " + clock(first, "MM'/'dd HH:mm") + " 만료\nFull reset 2개 · " + clock(second, "MM'/'dd HH:mm") + " 만료\nFable 초기화 · 만료일 정보 없음\n" +
+                    "   Fable 한도만 다시 채웁니다. 주간 한도 전체는 채우지 않습니다.\nclaude.ai 설정 → 사용량에서 사용합니다.\n미터기 조회로 " + clock(now, "M'/'d HH:mm") + " 마지막 확인",
+                "The reset list is not named, ordered or dated: " + text.Detail + " / " + text.ToolTip);
+            Require(show(listed, null, first).Count == 3 && show(listed, null, second.AddSeconds(-1)).Count == 3 && show(listed, null, second).Count == 1, "Resets did not leave the list at their expiry.");
+            ResetInventory one = parse("{\"eligible\":true,\"grants\":[" + soon + "]}"), empty = parse("{\"eligible\":true,\"grants\":[]}");
+            Require(show(one, null, first).Value == "초기화권 확인 필요" && !show(one, null, first).Count.HasValue && show(one, null, first).ToolTip.EndsWith(" 마지막 확인") &&
+                show(empty, null, first.AddYears(1)).Value == "초기화권 없음", "An expired list became none, or a listed none became unknown.");
+
+            // The newer list wins whichever side read it; an unknown answer of the meter's own request never hides Chrome's.
+            empty.CheckedAtUtc = now.AddMinutes(-1);
+            Require(show(null, one, now).Count == 1 && show(null, one, now).ToolTip.Contains("\nChrome에서 ") && show(empty, one, now).Count == 1 && show(one, empty, now).Count == 1 &&
+                show(one, empty, now).ToolTip.Contains("미터기 조회로") && show(null, empty, now).Count == 0, "The newer reset list did not win.");
         }
 
         private static void WeeklyPercentStats()
