@@ -5,6 +5,7 @@ using System.Linq;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
+using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Shapes;
 
@@ -326,6 +327,8 @@ namespace CodexUsageMeter
         internal void SetEditing(bool editing)
         {
             _editing = editing;
+            // Readings only move and resize while editing; cards created meanwhile inherit this.
+            _tiles[0, 2].Content.IsEnabled = _tiles[1, 2].Content.IsEnabled = !editing;
             foreach (LayoutTile tile in _tiles)
                 if (tile.History != null)
                 {
@@ -376,6 +379,8 @@ namespace CodexUsageMeter
             chart.SetBinding(FrameworkElement.WidthProperty, new System.Windows.Data.Binding("Width") { Source = pcContent });
             Viewbox chartHost = new Viewbox { Child = chart, Stretch = Stretch.Uniform, StretchDirection = StretchDirection.DownOnly };
             Grid.SetRow(chartHost, 1); pcContent.Children.Add(chartHost);
+            // The chart is added after the network row; the readings' own TabIndex keeps Tab in reading order.
+            KeyboardNavigation.SetTabNavigation(pcContent, KeyboardNavigationMode.Local);
             _tiles[1, 2].Content.LayoutUpdated += delegate { UpdatePcChartGuides(_tiles[1, 2]); };
         }
 
@@ -548,8 +553,9 @@ namespace CodexUsageMeter
             UniformGrid items = _compactPcItems;
             string[] keys = { "cpu", "gpu", "ram", "disk" };
             for (int n = 0; n < keys.Length; n++) items.Children[n].Visibility = tile.Settings.Shows(keys[n]) && tile.Settings.ShowsItem(keys[n]) ? Visibility.Visible : Visibility.Collapsed;
-            foreach (StackPanel metric in items.Children)
+            foreach (HistoryTarget item in items.Children)
             {
+                StackPanel metric = (StackPanel)item.Content;
                 TextBlock[] texts = metric.Children.OfType<TextBlock>().ToArray();
                 FormattedText name = MeasurePcText(texts[0], "CPU GPU RAM 디스크 0");
                 FormattedText value = MeasurePcText(texts[1], "100%");
@@ -583,10 +589,10 @@ namespace CodexUsageMeter
         private void UpdatePcChartGuides(LayoutTile tile)
         {
             Canvas guides = Find<Canvas>("CompactPcChartGuides");
-            Rect[] tracks = new[] { "Cpu", "Gpu", "Memory", "Disk" }.Select(name => Find<Border>("Compact" + name + "Track"))
-                .Where(track => track.Visibility == Visibility.Visible &&
+            Rect[] tracks = new[] { "Cpu", "Gpu", "Memory", "Disk" }
+                .Where(name => Find<HistoryTarget>("Compact" + name + "History").Visibility == Visibility.Visible)
+                .Select(name => Find<Border>("Compact" + name + "Track")).Where(track => track.Visibility == Visibility.Visible &&
                     ((FrameworkElement)track.Parent).Visibility == Visibility.Visible &&
-                    ((FrameworkElement)((FrameworkElement)track.Parent).Parent).Visibility == Visibility.Visible &&
                     track.ActualHeight > 0)
                 .Select(track => track.TransformToVisual(guides).TransformBounds(new Rect(track.RenderSize))).ToArray();
             // A shared percentage axis is meaningful only while the visible tracks

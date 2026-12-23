@@ -1,6 +1,7 @@
 using System;
 using System.Globalization;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -8,6 +9,33 @@ using System.Windows.Media;
 using System.Windows.Media.Imaging;
 namespace CodexUsageMeter
 {
+    // Focus and key checks need a focused window. On a desktop of its own that window can never take the focus
+    // from the person's windows, and their pointer and keys never reach the checks.
+    internal static class HiddenDesktop
+    {
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr CreateDesktop(string name, string device, IntPtr mode, uint flags, uint access, IntPtr security);
+        [DllImport("user32.dll", SetLastError = true)] private static extern bool SetThreadDesktop(IntPtr desktop);
+        [DllImport("user32.dll")] private static extern bool CloseDesktop(IntPtr desktop);
+        internal static void Run(Action action)
+        {
+            IntPtr desktop = CreateDesktop("CodexUsageMeter-Test-" + System.Diagnostics.Process.GetCurrentProcess().Id, null, IntPtr.Zero, 0, 0x10000000, IntPtr.Zero);
+            if (desktop == IntPtr.Zero) throw new System.ComponentModel.Win32Exception();
+            Exception failure = null;
+            var thread = new System.Threading.Thread(delegate() {
+                try
+                {
+                    if (!SetThreadDesktop(desktop)) throw new System.ComponentModel.Win32Exception();
+                    action();
+                }
+                catch (Exception ex) { failure = ex; }
+                finally { System.Windows.Threading.Dispatcher.CurrentDispatcher.InvokeShutdown(); }
+            });
+            thread.SetApartmentState(System.Threading.ApartmentState.STA); thread.Start(); thread.Join();
+            CloseDesktop(desktop);
+            if (failure != null) throw new Exception(failure.Message, failure);
+        }
+    }
     internal static class SystemHistoryRegressionTests
     {
         private static void Require(bool condition, string message) { if (!condition) throw new Exception(message); }
@@ -23,7 +51,8 @@ namespace CodexUsageMeter
             }
             var store = new SystemHistory(); Require(store.Read(now).Count == 0, "Empty");
             store.Add(now.AddMinutes(-30), s); store.Add(now, null);
-            Require(store.Read(now).Count == 2 && store.Read(now)[0].Values.Count == 1054, "All device metrics / inclusive cutoff");
+            Require(store.Read(now).Count == 2 && store.Read(now)[0].Values.Count == 1053, "All device metrics / inclusive cutoff");
+            Require(!store.Read(now)[0].Metrics.Values.Any(m => m.Key.EndsWith(":total") || m.Label.Contains("전체 용량")), "A capacity that never changes has no history");
             Require(store.Read(now)[0].Values["cpu"] == 0, "Real zero");
             Require(store.Read(now)[0].Values["disk:secret-d149:write"] == 150 && store.Read(now)[0].Values["network:secret-n149:send"] == 149, "Device identity");
             Require(store.Read(now.AddTicks(1)).Count == 1, "Actual timestamp cutoff");
@@ -46,7 +75,7 @@ namespace CodexUsageMeter
                 "Dots only where the missing sensor cut the line and for the lone observation");
             var root = (DockPanel)view.Content;
             var selector = root.Children.OfType<ComboBox>().Single();
-            Require(selector.Items.Count == 1054 && selector.Items.Cast<SystemHistoryMetric>().All(m => !m.Label.Contains("secret-")), "All metrics have friendly labels");
+            Require(selector.Items.Count == 1053 && selector.Items.Cast<SystemHistoryMetric>().All(m => !m.Label.Contains("secret-")), "All metrics have friendly labels");
             selector.SelectedItem = selector.Items.Cast<SystemHistoryMetric>().Single(m => m.Key == "disk:secret-d149:write");
             chart.BuildGeometry(new Size(600, 180)); Require(chart.Maximum == 150, "Metric selection and B/s scale");
             var renamed = s.Disks[149]; renamed.Name = "저장장치 새 이름"; chartStore.Add(now, s); view.Reload();
@@ -84,8 +113,34 @@ namespace CodexUsageMeter
             Require(bounded.Read(now.AddSeconds(2)).Count == 1801, "Sample bound");
             VerifyChartStyle(testRoot, now);
             VerifyEscapeAndTypography(now);
+            VerifyMissingMetric();
+            LayoutRegressionTests.VerifyReadingHistory(log, testRoot);
             log("PASS system history: graph coordinates, fixed axis, gaps, structured availability, all device metrics, Korean labels, return action, restart and bounds");
             log("PASS system history chart: semantic colors, gap-only dots, line/area/background pixels, hover snap with guide, highlight and live badge, Esc return, Segoe UI header");
+        }
+        private static void VerifyMissingMetric()
+        {
+            var now = new DateTime(2026, 1, 1, 12, 0, 0, DateTimeKind.Utc);
+            var store = new SystemHistory();
+            var system = new SystemSnapshot { CpuAvailable = true, MemoryAvailable = true };
+            foreach (string key in new[] { "a", "b" }) system.Gpus.Add(new GpuSnapshot { Key = key, Name = "예시 " + key, Available = true });
+            var view = new SystemHistoryView(store, delegate { }, delegate { return now; });
+            view.Select("gpu:b");
+            Require(view.SelectedKey == null, "An empty history has nothing to select");
+            store.Add(now, system); view.Reload();
+            Require(view.SelectedKey == "gpu:b", "The requested metric appears with the first measurement");
+            view.Select("memory:total");
+            Require(view.SelectedKey == "memory", "A removed metric falls back to its own kind");
+            view.Select("unknown:device"); view.Chart.BuildGeometry(new Size(600, 180));
+            Require(view.SelectedKey == "cpu" && view.Chart.Segments.Count == 1, "An unknown metric falls back to a drawn one");
+            view.Select("gpu:b"); now = now.AddMinutes(31); system.Gpus.RemoveAt(1); store.Add(now, system); view.Reload();
+            Require(view.SelectedKey == "gpu:a", "An expired GPU gives way to another GPU");
+            now = now.AddMinutes(31); view.Reload();
+            Require(view.SelectedKey == null, "Expired history");
+            store.Add(now, system); view.Reload();
+            Require(view.SelectedKey == "gpu:a", "The metric survives a long sleep");
+            now = now.AddMinutes(31); store.Add(now, new SystemSnapshot()); view.Reload();
+            Require(view.SelectedKey == "cpu", "Without any GPU the history shows the CPU");
         }
         private static Color Mixed(Color back, Color front, int alpha)
         {
@@ -238,7 +293,7 @@ namespace CodexUsageMeter
                 selector.SelectedItem = selector.Items.Cast<SystemHistoryMetric>().Single(m => m.Key == "disk:secret-d149:write");
                 view.Chart.BuildGeometry(new Size(600, 180)); Require(view.Chart.Maximum == 150, "User selection not rendered");
                 now = now.AddMinutes(31); store.Add(now, new SystemSnapshot()); view.Reload();
-                Require(((SystemHistoryMetric)selector.SelectedItem).Key == "cpu" && selector.Items.Count == 4, "Expired device removal fallback");
+                Require(((SystemHistoryMetric)selector.SelectedItem).Key == "cpu" && selector.Items.Count == 3, "Expired device removal fallback");
                 log("PASS real hidden PC popup: scroll/selection stable across reloads, deferred metadata, identity, user selection, graph freshness, removal");
             }
             finally { window.Close(); Drain(); }

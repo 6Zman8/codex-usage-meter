@@ -7,6 +7,7 @@ using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Runtime.Serialization;
 using System.Windows;
+using System.Windows.Automation.Peers;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Interop;
@@ -2307,6 +2308,362 @@ namespace CodexUsageMeter
             }
         }
 
+        // Sends a hidden surface the messages Windows would send, so WPF itself does the hit testing, capture, focus and click.
+        private sealed class HiddenInput
+        {
+            [DllImport("user32.dll")] private static extern IntPtr SendMessage(IntPtr window, int message, IntPtr wParam, IntPtr lParam);
+            [DllImport("user32.dll")] private static extern IntPtr SetFocus(IntPtr window);
+            [DllImport("user32.dll")] private static extern IntPtr GetCapture();
+            [DllImport("user32.dll")] private static extern IntPtr SetCapture(IntPtr window);
+            [DllImport("user32.dll")] private static extern bool ReleaseCapture();
+            [DllImport("user32.dll")] private static extern bool GetKeyboardState(byte[] state);
+            [DllImport("user32.dll")] private static extern bool SetKeyboardState(byte[] state);
+            private const int LeftButton = 0x01;
+            private readonly HwndSource _source;
+            // The no-activate test surfaces accept WPF focus once any window of this thread holds it; this one is never shown.
+            private static HwndSource _focus;
+            internal HiddenInput(Visual root)
+            {
+                _source = (HwndSource)PresentationSource.FromVisual(root);
+                if (_focus == null) _focus = new HwndSource(new HwndSourceParameters("CodexUsageMeter.LayoutTestFocus") { WindowStyle = unchecked((int)0x80000000), Width = 1, Height = 1 });
+                SetFocus(_focus.Handle);
+            }
+            // WPF hit-tests only a pointer that really moved, so arrive from the neighbouring pixel.
+            internal void Move(Point point) { Mouse(0x0200, new Point(point.X + 1, point.Y)); Mouse(0x0200, point); }
+            internal void Down(Point point) { Move(point); Held(LeftButton, true); Mouse(0x0201, point); }
+            internal void Up(Point point) { Held(LeftButton, false); Mouse(0x0202, point); }
+            internal void Click(Point point) { Down(point); Up(point); }
+            internal void Wheel(Point point, int delta)
+            {
+                Point screen = _source.RootVisual.PointToScreen(point);
+                SendMessage(_source.Handle, 0x020A, new IntPtr(delta << 16), Pack(screen));
+            }
+            internal void Press(Key key) { Keyboard(0x0100, key, 1); }
+            internal void Release(Key key) { Keyboard(0x0101, key, unchecked((int)0xC0000001)); }
+            // WPF ignores mouse messages for a window that neither lies under the real pointer nor holds its thread's capture.
+            private void Mouse(int message, Point point)
+            {
+                bool borrowed = GetCapture() != _source.Handle;
+                if (borrowed) SetCapture(_source.Handle);
+                SendMessage(_source.Handle, message, IntPtr.Zero, Pack(_source.CompositionTarget.TransformToDevice.Transform(point)));
+                if (borrowed && System.Windows.Input.Mouse.Captured == null) ReleaseCapture();
+            }
+            private void Keyboard(int message, Key key, int flags)
+            {
+                int code = KeyInterop.VirtualKeyFromKey(key);
+                Held(code, message == 0x0100); SendMessage(_source.Handle, message, new IntPtr(code), new IntPtr(flags));
+            }
+            // Only this thread's own key table, which WPF asks for the button state; the PC's real input is untouched.
+            private static void Held(int code, bool held)
+            {
+                byte[] state = new byte[256]; GetKeyboardState(state);
+                state[code] = (byte)(held ? 0x80 : 0); SetKeyboardState(state);
+            }
+            private static IntPtr Pack(Point point) { return new IntPtr(((int)Math.Round(point.Y) << 16) | ((int)Math.Round(point.X) & 0xFFFF)); }
+        }
+
+        private static void Pump()
+        {
+            var frame = new System.Windows.Threading.DispatcherFrame();
+            System.Windows.Threading.Dispatcher.CurrentDispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.ApplicationIdle, new Action(delegate { frame.Continue = false; }));
+            System.Windows.Threading.Dispatcher.PushFrame(frame);
+        }
+
+        // Three devices of each kind; the widget's single GPU, disk and network readings come from the busy ones.
+        private static SystemSnapshot PcReadings(int busyGpu = 1, int busyDisk = 2)
+        {
+            var system = new SystemSnapshot { CpuAvailable = true, CpuPercent = 28, MemoryAvailable = true, MemoryPercent = 63, MemoryUsedGb = 20.2, MemoryTotalGb = 32 };
+            for (int n = 0; n < 3; n++)
+            {
+                system.Gpus.Add(new GpuSnapshot { Index = n, Key = "gpu:" + (char)('a' + n), Name = "예시 GPU " + n, Available = true, Percent = n == busyGpu ? 47 : 5 + n });
+                system.Disks.Add(new DiskSnapshot { Index = n, Key = "disk:" + n, Name = (char)('C' + n) + ":", Detail = "SSD · 1.0 TB", Available = true,
+                    Percent = n == busyDisk ? 34 : 3 + n, ReadBytesPerSecond = 8400000 + n, WriteBytesPerSecond = 1200000 + n });
+            }
+            system.Networks.Add(new NetworkSnapshot { Key = "network:lan", Name = "이더넷", Connected = true, RatesAvailable = true, LinkSpeedBitsPerSecond = 1000000000, Percent = 9, ReceiveBytesPerSecond = 11300000, SendBytesPerSecond = 120000 });
+            system.Networks.Add(new NetworkSnapshot { Key = "network:wifi", Name = "Wi-Fi", Connected = true, RatesAvailable = true, LinkSpeedBitsPerSecond = 2400000000, Percent = 2, ReceiveBytesPerSecond = 40000, SendBytesPerSecond = 684000 });
+            system.Networks.Add(new NetworkSnapshot { Key = "network:off", Name = "이더넷 2", LinkSpeedBitsPerSecond = 2500000000 });
+            foreach (NetworkSnapshot network in system.Networks)
+            { system.NetworkReceiveBytesPerSecond += network.ReceiveBytesPerSecond; system.NetworkSendBytesPerSecond += network.SendBytesPerSecond; }
+            return system;
+        }
+
+        internal static void VerifyReadingHistory(Action<string> report, string evidence)
+        {
+            using (Fixture fixture = new Fixture())
+            {
+                var store = new SystemHistory();
+                fixture.Set("_systemHistory", store); fixture.Call("ConnectSystemHistory");
+                HiddenInput input = new HiddenInput(fixture.Root);
+                DashboardLayoutView layout = (DashboardLayoutView)typeof(DashboardController).GetField("_layoutView", BindingFlags.NonPublic | BindingFlags.Instance).GetValue(fixture.Controller);
+                Action<SystemSnapshot> sample = system => {
+                    store.Add(DateTime.UtcNow, system);
+                    fixture.UpdatePc(system); DashboardController.RenderCompactSystem(fixture.Window, system);
+                };
+                Func<bool, LayoutTile> pcTile = compact => layout.Tiles(compact).Single(tile => tile.Settings.Id == "pc");
+                Func<LayoutTile, IEnumerable<HistoryTarget>> targets = tile => Descendants<HistoryTarget>(tile.Content).Where(target => target.IsVisible && target.IsEnabled).OrderBy(target => target.TabIndex);
+                // A card is pressed on its bar and a widget column on its track; both lie above the bottom edge.
+                Func<HistoryTarget, Point> at = target => target.TranslatePoint(new Point(target.ActualWidth / 2,
+                    target.ActualHeight > 40 ? target.ActualHeight - 9.5 : target.ActualHeight / 2), fixture.Root);
+                Func<LayoutTile, SystemHistoryView> opened = tile => (SystemHistoryView)tile.History;
+                Func<LayoutTile, string, HistoryTarget> bar = (tile, key) => targets(tile).Single(target => target.Metric == key);
+                int width = 1280, height = 1000;
+                Action render = () => fixture.Render(width, height);
+                Action<LayoutTile> back = tile => {
+                    Button button = Descendants<Button>(tile.History).Single(item => Convert.ToString(item.Content) == "← 현재");
+                    input.Click(button.TranslatePoint(new Point(button.ActualWidth / 2, button.ActualHeight / 2), fixture.Root)); render();
+                    Require(tile.History == null && tile.Content.IsVisible, "← 현재 did not return from the history");
+                };
+                Action<LayoutTile, string, string> showing = (tile, key, how) => {
+                    render();
+                    Require(tile.History != null && tile.History.IsVisible && opened(tile).SelectedKey == key,
+                        how + " did not open " + key + " but " + (tile.History == null ? "nothing" : opened(tile).SelectedKey));
+                };
+
+                // Before the first measurement no reading has a history.
+                fixture.Layout(LayoutSettings.Defaults(), true); render();
+                Require(!targets(pcTile(true)).Any(), "an unmeasured widget reading is already clickable");
+                input.Click(((FrameworkElement)fixture.Window.FindName("CompactCpuTrack")).TranslatePoint(new Point(14, 52), fixture.Root));
+                Require(pcTile(true).History == null, "an unmeasured widget reading opened a history");
+
+                string[] expandedKeys = { "cpu", "memory", "memory:used", "gpu:gpu:a", "gpu:gpu:b", "gpu:gpu:c",
+                    "disk:disk:0", "disk:disk:0:read", "disk:disk:0:write", "disk:disk:1", "disk:disk:1:read", "disk:disk:1:write", "disk:disk:2", "disk:disk:2:read", "disk:disk:2:write",
+                    "network:network:lan", "network:network:lan:receive", "network:network:lan:send", "network:network:wifi", "network:network:wifi:receive", "network:network:wifi:send", "network:network:off" };
+                string[] compactKeys = { "cpu", "gpu:gpu:b", "memory", "disk:disk:2", "network:network:lan:receive", "network:network:wifi:send" };
+                int clicks = 0, keys = 0;
+                Func<Rect[], Rect[], bool> still = (before, after) => before.Length == after.Length && before.Zip(after, (a, b) =>
+                    Math.Abs(a.X - b.X) + Math.Abs(a.Y - b.Y) + Math.Abs(a.Width - b.Width) + Math.Abs(a.Height - b.Height)).All(change => change < 0.05);
+                foreach (bool compact in new[] { false, true })
+                foreach (bool arranged in new[] { false, true })
+                foreach (double font in new[] { 1.0, 1.5 })
+                {
+                    LayoutSettings settings = LayoutSettings.Defaults();
+                    LayoutModeSettings mode = settings.Mode(compact);
+                    foreach (LayoutCardSettings card in mode.Cards) card.Visible = card.Id == "pc";
+                    width = compact ? 680 : 1280; height = compact ? 650 : 1000;
+                    fixture.FontScale(font); fixture.Layout(settings, compact); sample(PcReadings()); render();
+                    LayoutTile tile = pcTile(compact);
+                    if (arranged)
+                    {
+                        List<LayoutItemSettings> items = CardContentLayout.Capture(tile);
+                        foreach (LayoutItemSettings item in items) { item.X = item.X * 0.9 + 0.05; item.Y = item.Y * 0.9 + 0.05; item.Width *= 0.9; item.Height *= 0.9; }
+                        mode.Card("pc").ItemLayouts = items;
+                        fixture.Layout(settings, compact); render(); render();
+                    }
+                    string place = (compact ? "widget" : "expanded") + (arranged ? " arranged" : " automatic") + " " + font * 100 + "%: ";
+                    string[] expected = compact ? compactKeys : expandedKeys;
+                    string found = String.Join(" ", targets(tile).Select(target => target.Metric));
+                    Require(found == String.Join(" ", expected), place + "readings and histories differ: " + found);
+                    Func<Rect[]> bounds = () => tile.ContentItems().Where(item => item.Element.IsVisible).Select(item => item.Element).Concat(targets(tile))
+                        .Select(element => element.TransformToAncestor(fixture.Root).TransformBounds(new Rect(element.RenderSize))).ToArray();
+                    Rect[] resting = bounds();
+                    for (int n = 0; n < expected.Length; n++)
+                    {
+                        HistoryTarget target = targets(tile).ElementAt(n);
+                        string key = expected[n], label = SystemHistory.Sample(DateTime.UtcNow, PcReadings()).Metric(key).Label;
+                        AutomationPeer peer = UIElementAutomationPeer.CreatePeerForElement(target);
+                        Require(peer.GetName() == label + " 이력 열기" && peer.IsControlElement() && peer.IsKeyboardFocusable() && peer.GetAutomationControlType() == AutomationControlType.Button,
+                            place + "accessible name does not say what opens: " + peer.GetName());
+                        input.Move(at(target)); render();
+                        Border cue = (Border)target.Template.FindName("Cue", target);
+                        Require(target.IsMouseOver && target.Cursor == Cursors.Hand && cue.Background != null && targets(tile).Count(item => item.IsMouseOver) == 1,
+                            place + "pointing at " + key + " does not highlight exactly that reading: over=" + Mouse.DirectlyOver + " at " + Mouse.GetPosition(fixture.Root) + " sent " + at(target) +
+                            " hit=" + fixture.Root.InputHitTest(at(target)) + " cue=" + cue.Background);
+                        Require(still(resting, bounds()), place + "hover moved a reading");
+                        input.Down(at(target));
+                        Require(tile.History == null && target.IsPressed, place + "the press alone opened a history or was not taken: " + key);
+                        input.Up(at(target)); showing(tile, key, place + "clicking"); clicks++;
+                        Require(Descendants<TextBlock>(Descendants<ComboBox>(tile.History).Single()).Select(text => text.Text).SequenceEqual(new[] { label }), place + "the closed selector does not show " + label);
+                        back(tile);
+                        foreach (Key press in new[] { Key.Enter, Key.Space })
+                        {
+                            Require(target.Focus() && target.IsKeyboardFocused, place + "keyboard focus cannot reach " + key);
+                            render();
+                            Require(cue.BorderThickness.Left == 2 && still(resting, bounds()), place + "the focus cue is missing or moved a reading: " + key);
+                            input.Press(press); if (press == Key.Space) Require(tile.History == null, "Space opened a history before its release");
+                            input.Release(press); showing(tile, key, place + press); keys++;
+                            back(tile);
+                        }
+                    }
+                    HistoryTarget first = targets(tile).First();
+                    first.Focus();
+                    for (int n = 1; n < expected.Length; n++) ((UIElement)Keyboard.FocusedElement).MoveFocus(new TraversalRequest(FocusNavigationDirection.Next));
+                    Require(Keyboard.FocusedElement == targets(tile).Last(), place + "Tab does not walk through the readings in order");
+                }
+                report("PASS PC reading history: " + clicks + " hidden WPF clicks and " + keys + " Enter/Space presses on every bar and reading open its own metric, expanded/widget, automatic/arranged, 100/150%, 3 GPUs/disks/adapters, one hover cue, names, Tab order and no layout shift");
+
+                VerifyReadingRebuild(fixture, input, sample, pcTile, bar, at, showing, back, render);
+                report("PASS PC reading history: hover, focus and a mouse or Space press survive added, removed and reordered devices; the widget opens the device shown when the press began");
+                VerifyReadingLimits(fixture, input, sample, pcTile, targets, bar, at, showing, back);
+                report("PASS PC reading history: open history switches, 이력 button and selector, missing devices, trimmed readings, scrolling, drag-off cancel and layout editing");
+                VerifyReadingPictures(fixture, input, sample, pcTile, bar, at, showing, back, evidence);
+            }
+        }
+
+        private static void VerifyReadingRebuild(Fixture fixture, HiddenInput input, Action<SystemSnapshot> sample, Func<bool, LayoutTile> pcTile, Func<LayoutTile, string, HistoryTarget> bar,
+            Func<HistoryTarget, Point> at, Action<LayoutTile, string, string> showing, Action<LayoutTile> back, Action render)
+        {
+            fixture.FontScale(1); fixture.Layout(LayoutSettings.Defaults(), false); sample(PcReadings()); render();
+            LayoutTile tile = pcTile(false);
+            // Every second: the same devices with new values.
+            HistoryTarget target = bar(tile, "gpu:gpu:b");
+            input.Move(at(target)); sample(PcReadings(2, 0)); render();
+            Require(target.IsMouseOver && target.IsVisible && bar(tile, "gpu:gpu:b") == target, "a routine update dropped the hover");
+
+            // Another GPU appears, a disk goes away and the adapters change order while the button is down.
+            Func<SystemSnapshot> changed = () => {
+                SystemSnapshot system = PcReadings();
+                system.Gpus.Insert(0, new GpuSnapshot { Index = 0, Key = "gpu:new", Name = "새 GPU", Available = true, Percent = 70 });
+                system.Gpus.Reverse(1, 3); system.Disks.RemoveAt(0); system.Networks.Reverse();
+                return system;
+            };
+            foreach (string key in new[] { "gpu:gpu:b", "disk:disk:1", "network:network:wifi" })
+            {
+                sample(PcReadings()); render(); Pump();
+                target = bar(tile, key); Point point = at(target);
+                input.Down(point); sample(changed()); render(); Pump(); render();
+                Require(bar(tile, "gpu:gpu:new") != null && bar(tile, key) == target && target.IsPressed && tile.History == null, "a device change broke the press on " + key);
+                Require(Descendants<UniformGrid>(tile.Content).Single().Children.Cast<FrameworkElement>().Select(card => (string)card.Tag).SequenceEqual(
+                    new[] { "cpu", "memory", "gpu:new", "gpu:c", "gpu:b", "gpu:a", "disk:1", "disk:2", "network:off", "network:wifi", "network:lan" }), "cards are not in the order of the devices");
+                input.Up(point); showing(tile, key, "a press held through a device change"); back(tile);
+
+                sample(PcReadings()); render(); target = bar(tile, key);
+                target.Focus(); input.Press(Key.Space); sample(changed()); render(); Pump(); render();
+                Require(target.IsKeyboardFocused && target.IsPressed && bar(tile, key) == target, "a device change dropped the focus or the Space press on " + key);
+                input.Release(Key.Space); showing(tile, key, "Space held through a device change"); back(tile);
+            }
+            sample(changed()); render();
+            HistoryTarget send = bar(tile, "network:network:lan:send"); send.Focus(); sample(PcReadings()); render(); Pump();
+            Require(send.IsKeyboardFocused && bar(tile, "network:network:lan:send") == send, "a device change dropped the focus of a reading inside a card");
+            fixture.FontScale(2); sample(changed()); render();
+            Require(Descendants<TextBlock>(tile.Content).Where(text => text.FontWeight == FontWeights.SemiBold || text.FontWeight == FontWeights.Bold).Select(text => text.FontSize).Distinct().Count() == 1,
+                "a card added after a font change has another title size");
+            fixture.FontScale(1);
+
+            fixture.Layout(LayoutSettings.Defaults(), true); sample(PcReadings()); render();
+            tile = pcTile(true); target = bar(tile, "gpu:gpu:b");
+            input.Down(at(target)); sample(PcReadings(2, 0)); render(); Pump(); render();
+            Require(target.IsPressed && target.Metric == "gpu:gpu:c", "the widget GPU reading does not follow the busiest GPU");
+            input.Up(at(target)); showing(tile, "gpu:gpu:b", "a widget press held while another GPU became the busiest"); back(tile);
+            input.Click(at(target)); showing(tile, "gpu:gpu:c", "the next widget click"); back(tile);
+            input.Click(at(bar(tile, "disk:disk:0"))); showing(tile, "disk:disk:0", "the busiest widget disk"); back(tile);
+        }
+
+        private static void VerifyReadingLimits(Fixture fixture, HiddenInput input, Action<SystemSnapshot> sample, Func<bool, LayoutTile> pcTile, Func<LayoutTile, IEnumerable<HistoryTarget>> targets,
+            Func<LayoutTile, string, HistoryTarget> bar, Func<HistoryTarget, Point> at, Action<LayoutTile, string, string> showing, Action<LayoutTile> back)
+        {
+            foreach (bool compact in new[] { false, true })
+            {
+                int width = compact ? 680 : 1280, height = compact ? 900 : 1000;
+                LayoutSettings settings = LayoutSettings.Defaults();
+                fixture.FontScale(1); fixture.Layout(settings, compact); sample(PcReadings()); fixture.Render(width, height);
+                LayoutTile tile = pcTile(compact);
+
+                input.Down(at(bar(tile, "cpu"))); input.Move(new Point(3, 3)); input.Up(new Point(3, 3)); fixture.Render(width, height);
+                Require(tile.History == null, "releasing off the bar still opened a history");
+                HistoryTarget cpu = bar(tile, "cpu"); cpu.Focus(); input.Press(Key.Enter); input.Release(Key.Enter); showing(tile, "cpu", "Enter"); Pump();
+                Require(tile.History.IsKeyboardFocusWithin, "a history opened from a bar does not take the keyboard");
+                input.Press(Key.Escape); input.Release(Key.Escape); fixture.Render(width, height); Pump();
+                Require(tile.History == null && tile.Content.IsVisible && !cpu.IsMouseOver, "Esc does not return from a history opened with a bar");
+
+                ((Button)fixture.Window.FindName((compact ? "Compact" : "") + "PcHistoryButton")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent)); fixture.Render(width, height);
+                SystemHistoryView open = (SystemHistoryView)tile.History;
+                ComboBox selector = Descendants<ComboBox>(open).Single();
+                Require(open.SelectedKey == "cpu", "the 이력 button no longer opens the history");
+                selector.SelectedItem = selector.Items.Cast<SystemHistoryMetric>().Single(metric => metric.Key == "disk:disk:1:write");
+                sample(PcReadings()); open.Reload();
+                Require(open.SelectedKey == "disk:disk:1:write", "a metric chosen in the history was not kept");
+                // Raise the card content above the open history: the bars are visible and take the click.
+                tile.Content.Visibility = Visibility.Visible; Panel.SetZIndex(tile.BodyHost, 1); fixture.Render(width, height);
+                input.Click(at(bar(tile, "memory")));
+                Require(tile.History == open && open.SelectedKey == "memory" && ((SystemHistoryMetric)selector.SelectedItem).Label == "메모리 사용률", "a bar did not switch the open history");
+                var invoke = (System.Windows.Automation.Provider.IInvokeProvider)UIElementAutomationPeer.CreatePeerForElement(bar(tile, "gpu:gpu:b")).GetPattern(PatternInterface.Invoke);
+                invoke.Invoke(); Pump();
+                Require(tile.History == open && open.SelectedKey == "gpu:gpu:b", "the accessible invoke did not switch the open history");
+                tile.Content.Visibility = Visibility.Collapsed; tile.BodyHost.ClearValue(Panel.ZIndexProperty); fixture.Render(width, height);
+                back(tile);
+
+                // Layout editing: the bars move and never open a history, also for a device that appears meanwhile.
+                LayoutEditor editor = fixture.Editor(settings, compact, state => { }, state => { });
+                RenderEditor(editor, root => {
+                    HiddenInput preview = new HiddenInput(root);
+                    Descendants<Button>(root).Single(button => Convert.ToString(button.Content) == "PC 상태").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                    foreach (bool items in new[] { false, true })
+                    {
+                        editor.SetItemEditing(items); root.UpdateLayout();
+                        SystemSnapshot more = PcReadings(); more.Gpus.Add(new GpuSnapshot { Index = 3, Key = "gpu:late", Name = "편집 중 추가", Available = true, Percent = 90 });
+                        sample(more); root.UpdateLayout();
+                        Require(!targets(tile).Any(), "a reading stays clickable while the layout is edited");
+                        foreach (HistoryTarget target in Descendants<HistoryTarget>(tile.Content).Where(item => item.IsVisible && item.Metric != null))
+                        {
+                            preview.Click(target.TranslatePoint(new Point(target.ActualWidth / 2, target.ActualHeight / 2), root));
+                            Require(!target.Focus() && tile.History == null, "a reading opened its history or took the focus while the layout is edited");
+                        }
+                    }
+                    Thumb handle = Descendants<Thumb>(root).Single(thumb => Convert.ToString(thumb.Tag) == "move:cpu");
+                    DragItem(root, handle, 12, 9);
+                    Require(editor.Draft.Mode(compact).Card("pc").ItemLayouts.Any(item => item.Id == "cpu") && tile.History == null, "a bar can no longer be moved in the layout editor");
+                }, null);
+                editor.Close(); fixture.Render(width, height); sample(PcReadings()); fixture.Render(width, height);
+                HiddenInput restored = new HiddenInput(fixture.Root);
+                restored.Click(at(bar(tile, "cpu"))); showing(tile, "cpu", "a click after layout editing"); back(tile);
+
+                sample(new SystemSnapshot { CpuAvailable = true, CpuPercent = 5 }); fixture.Render(width, height);
+                Require(String.Join(" ", targets(tile).Select(target => target.Metric)) == (compact ? "cpu memory" : "cpu memory memory:used"), "a missing device kept a clickable reading");
+                if (compact)
+                {
+                    FrameworkElement track = (FrameworkElement)fixture.Window.FindName("CompactGpuTrack");
+                    input.Click(track.TranslatePoint(new Point(14, 52), fixture.Root));
+                    Require(tile.History == null && !((HistoryTarget)fixture.Window.FindName("CompactGpuHistory")).IsMouseOver, "a widget reading without a device is clickable or highlighted");
+                }
+            }
+
+            // Two narrow columns at 200% cut the detail lines: a reading behind the ellipsis is neither shown nor reachable.
+            fixture.FontScale(2); fixture.Layout(LayoutSettings.Defaults(), false); sample(PcReadings()); fixture.Render(1040, 560);
+            LayoutTile narrow = pcTile(false);
+            Require(targets(narrow).All(target => target.ActualWidth > 1) && !targets(narrow).Any(target => target.Metric == "disk:disk:0:write"), "a reading cut off by the ellipsis can still be focused");
+            fixture.FontScale(1); fixture.Layout(LayoutSettings.Defaults(), true); fixture.Render(460, 320); fixture.Render(460, 320);
+            LayoutTile small = pcTile(true);
+            CardPanelScrollViewer scroll = Descendants<CardPanelScrollViewer>(fixture.Root).Single(viewer => viewer.IsVisible);
+            HistoryTarget low = bar(small, "cpu");
+            Func<bool> reachable = () => new Rect(scroll.RenderSize).Contains(fixture.Root.TranslatePoint(at(low), scroll));
+            Require(scroll.ScrollableHeight > 0 && !reachable(), "the small widget does not need scrolling to its PC card");
+            scroll.ScrollToBottom(); fixture.Render(460, 320);
+            Require(reachable(), "scrolling does not reach the widget bars");
+            double offset = scroll.VerticalOffset;
+            input.Move(at(low)); input.Wheel(at(low), 120); fixture.Render(460, 320);
+            Require(scroll.VerticalOffset < offset, "the wheel does not scroll over a bar");
+            scroll.ScrollToBottom(); fixture.Render(460, 320);
+            input.Click(at(low)); showing(small, "cpu", "a scrolled bar"); fixture.Render(460, 320);
+            CloseHistory(small);
+        }
+        private static void CloseHistory(LayoutTile tile)
+        { Descendants<Button>(tile.History).Single(item => Convert.ToString(item.Content) == "← 현재").RaiseEvent(new RoutedEventArgs(Button.ClickEvent)); }
+
+        private static void VerifyReadingPictures(Fixture fixture, HiddenInput input, Action<SystemSnapshot> sample, Func<bool, LayoutTile> pcTile, Func<LayoutTile, string, HistoryTarget> bar,
+            Func<HistoryTarget, Point> at, Action<LayoutTile, string, string> showing, Action<LayoutTile> back, string evidence)
+        {
+            foreach (bool compact in new[] { false, true })
+            foreach (double font in new[] { 1.0, 1.5 })
+            {
+                int width = compact ? (int)DashboardController.DefaultCompactWidth : 1280, height = compact ? (int)DashboardController.DefaultCompactHeight : 1000;
+                string name = Path.Combine(evidence, "reading-" + (compact ? "widget-" : "expanded-") + font * 100 + "-");
+                fixture.FontScale(font); fixture.Layout(LayoutSettings.Initial(), compact); sample(PcReadings()); fixture.Render(width, height); fixture.Render(width, height);
+                LayoutTile tile = pcTile(compact);
+                Rect before = tile.Bounds;
+                input.Move(new Point(2, 2)); Keyboard.ClearFocus(); fixture.Render(width, height);
+                fixture.Capture(name + "rest.png");
+                input.Move(at(bar(tile, "gpu:gpu:b"))); bar(tile, "disk:disk:2").Focus(); fixture.Render(width, height); fixture.Capture(name + "hover-gpu-focus-disk.png");
+                HistoryTarget send = Descendants<HistoryTarget>(tile.Content).FirstOrDefault(target => target.IsVisible && target.IsEnabled && target.Metric.EndsWith(":send"));
+                HistoryTarget receive = Descendants<HistoryTarget>(tile.Content).First(target => target.IsVisible && target.IsEnabled && target.Metric.EndsWith(":receive"));
+                input.Move(at(receive)); if (send != null) send.Focus(); fixture.Render(width, height); fixture.Capture(name + "hover-receive-focus-send.png");
+                input.Click(at(bar(tile, "gpu:gpu:b"))); fixture.Render(width, height);
+                Require(((SystemHistoryView)tile.History).SelectedKey == "gpu:gpu:b" && tile.Bounds == before, "opening the history from a bar moved the card");
+                fixture.Capture(name + "opened-gpu.png");
+                CloseHistory(tile); fixture.Render(width, height);
+                Require(tile.Bounds == before, "returning from the history moved the card");
+            }
+        }
+
         private sealed class Fixture : IDisposable
         {
             internal Window Window = DashboardController.LoadWindow();
@@ -2379,6 +2736,10 @@ namespace CodexUsageMeter
                 if (extraGpu) system.Gpus.Add(new GpuSnapshot { Index = 1, Key = "gpu:1", Name = "추가 GPU", Percent = 12 });
                 system.Disks.Add(new DiskSnapshot { Key = "disk:0", Name = "디스크 0", Percent = 12, Detail = "예시 SSD" });
                 system.Networks.Add(new NetworkSnapshot { Key = "network:0", Name = "네트워크", Connected = true, Percent = 4 });
+                UpdatePc(system);
+            }
+            internal void UpdatePc(SystemSnapshot system)
+            {
                 object items = typeof(DashboardController).GetMethod("BuildPerformanceItems", BindingFlags.NonPublic | BindingFlags.Static).Invoke(null, new object[] { system });
                 Call("UpdatePerformanceCards", items);
             }

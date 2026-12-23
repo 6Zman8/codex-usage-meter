@@ -3,11 +3,125 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
 using System.Windows;
+using System.Windows.Automation;
+using System.Windows.Automation.Peers;
+using System.Windows.Automation.Provider;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Media;
 namespace CodexUsageMeter
 {
+    // A shown PC reading that opens the history of its own metric. It either wraps the reading or lies over it,
+    // and its hover and focus cue never takes part in layout.
+    internal sealed class HistoryTarget : ButtonBase
+    {
+        private Rect _pressBounds = Rect.Empty;
+        internal string Metric { get; private set; }
+        // The metric shown when the press began: the busiest device may change before the release.
+        internal string Requested { get; private set; }
+        internal HistoryTarget(Style style, double radius)
+        {
+            Style = style; SetValue(Border.CornerRadiusProperty, new CornerRadius(radius)); Show(null);
+        }
+        // Without a kept metric the reading is not clickable, focusable or highlighted.
+        internal void Show(SystemHistoryMetric metric)
+        {
+            Metric = metric == null ? null : metric.Key;
+            IsEnabled = metric != null;
+            AutomationProperties.SetName(this, metric == null ? "" : metric.Label + " 이력 열기");
+        }
+        protected override void OnMouseLeftButtonDown(MouseButtonEventArgs e)
+        {
+            Requested = Metric;
+            PresentationSource source = PresentationSource.FromVisual(this);
+            if (source != null) _pressBounds = TransformToAncestor(source.RootVisual).TransformBounds(new Rect(RenderSize));
+            base.OnMouseLeftButtonDown(e);
+        }
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            // A device that appears or goes away moves the card under a resting pointer; that is not dragging off it.
+            if (IsMouseCaptured && _pressBounds.Contains(e.GetPosition(null))) { IsPressed = true; e.Handled = true; }
+            else base.OnMouseMove(e);
+        }
+        protected override void OnLostMouseCapture(MouseEventArgs e) { _pressBounds = Rect.Empty; base.OnLostMouseCapture(e); }
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            if (!e.IsRepeat) Requested = Metric;
+            base.OnKeyDown(e);
+        }
+        protected override AutomationPeer OnCreateAutomationPeer() { return new Peer(this); }
+        private sealed class Peer : FrameworkElementAutomationPeer, IInvokeProvider
+        {
+            internal Peer(HistoryTarget owner) : base(owner) { }
+            protected override string GetClassNameCore() { return "Button"; }
+            protected override AutomationControlType GetAutomationControlTypeCore() { return AutomationControlType.Button; }
+            protected override bool IsControlElementCore() { return ((HistoryTarget)Owner).Metric != null; }
+            protected override bool IsContentElementCore() { return IsControlElementCore(); }
+            public override object GetPattern(PatternInterface pattern) { return pattern == PatternInterface.Invoke ? this : base.GetPattern(pattern); }
+            public void Invoke()
+            {
+                if (!IsEnabled()) throw new ElementNotEnabledException();
+                var target = (HistoryTarget)Owner;
+                target.Dispatcher.BeginInvoke(new Action(delegate { target.Requested = target.Metric; target.OnClick(); }));
+            }
+        }
+    }
+    // The detail text of a PC card and which parts of it are readings with a history.
+    internal sealed class ReadingText
+    {
+        internal struct Span { internal int Start, End; internal SystemHistoryMetric Metric; }
+        internal string Text = "";
+        internal readonly List<Span> Spans = new List<Span>();
+        internal ReadingText Add(string text, SystemHistoryMetric metric = null)
+        {
+            if (metric != null) Spans.Add(new Span { Start = Text.Length, End = Text.Length + text.Length, Metric = metric });
+            Text += text; return this;
+        }
+    }
+    // One trimmed text line with a history target over each reading that is actually visible in it.
+    internal sealed class ReadingLine : Panel
+    {
+        private readonly TextBlock _text;
+        private readonly Style _style;
+        private ReadingText _value = new ReadingText();
+        internal ReadingLine(TextBlock text, Style style) { _text = text; _style = style; text.IsHitTestVisible = false; Children.Add(text); }
+        internal void Show(ReadingText value)
+        {
+            _value = value; _text.Text = value.Text;
+            while (Children.Count <= value.Spans.Count) Children.Add(new HistoryTarget(_style, 4) { Padding = new Thickness(-3, -1, -3, -1) });
+            InvalidateArrange();
+        }
+        protected override Size MeasureOverride(Size availableSize)
+        {
+            foreach (UIElement child in Children) child.Measure(availableSize);
+            return _text.DesiredSize;
+        }
+        protected override Size ArrangeOverride(Size finalSize)
+        {
+            _text.Arrange(new Rect(finalSize));
+            bool trimmed = TextWidth(_value.Text) > finalSize.Width + 0.5;
+            double visible = trimmed ? finalSize.Width - TextWidth("…") : finalSize.Width;
+            for (int i = 1; i < Children.Count; i++)
+            {
+                var target = (HistoryTarget)Children[i];
+                Rect bounds = new Rect(); SystemHistoryMetric metric = null;
+                if (i <= _value.Spans.Count)
+                {
+                    ReadingText.Span span = _value.Spans[i - 1];
+                    double left = TextWidth(_value.Text.Substring(0, span.Start)), right = Math.Min(finalSize.Width, TextWidth(_value.Text.Substring(0, span.End)));
+                    if (left + 1 < visible) { metric = span.Metric; bounds = new Rect(left, 0, right - left, finalSize.Height); }
+                }
+                target.Show(metric); target.Arrange(bounds);
+            }
+            return finalSize;
+        }
+        private double TextWidth(string text)
+        {
+            return new FormattedText(text, CultureInfo.CurrentCulture, FlowDirection.LeftToRight, new Typeface(_text.FontFamily, _text.FontStyle, _text.FontWeight, _text.FontStretch),
+                _text.FontSize, Brushes.White, null, TextOptions.GetTextFormattingMode(_text), VisualTreeHelper.GetDpi(this).PixelsPerDip).WidthIncludingTrailingWhitespace;
+        }
+    }
     internal sealed class SystemHistoryView : HistoryView
     {
         private readonly SystemHistory _store;
@@ -19,6 +133,8 @@ namespace CodexUsageMeter
             HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center, Visibility = Visibility.Collapsed, IsHitTestVisible = false };
         private readonly TextBlock _badgeText = new TextBlock { FontSize = 11.5, Foreground = SystemHistoryChart.Solid(Color.FromRgb(0xF1, 0xF5, 0xF9)), TextTrimming = TextTrimming.CharacterEllipsis };
         private bool _loading;
+        // Kept while the history is empty, e.g. right after a long sleep.
+        private string _wanted;
         // The live value of the pointed sample; null while the pointer is away from the plot.
         internal string BadgeText { get { return _badge.Visibility == Visibility.Visible ? _badgeText.Text : null; } }
         internal SystemHistoryView(SystemHistory store, Action back) : this(store, back, delegate { return DateTime.UtcNow; }) { }
@@ -42,7 +158,7 @@ namespace CodexUsageMeter
             DockPanel.SetDock(legend, Dock.Bottom); root.Children.Add(legend);
             DockPanel.SetDock(_metric, Dock.Top); root.Children.Add(_metric);
             root.Children.Add(Chart); Content = root;
-            _metric.SelectionChanged += delegate { if (!_loading) Render(); };
+            _metric.SelectionChanged += delegate { if (!_loading) { Remember(); Render(); } };
             _metric.DropDownClosed += delegate { Reload(); };
             Chart.HoverChanged += delegate {
                 string text = Chart.HoverText;
@@ -57,6 +173,19 @@ namespace CodexUsageMeter
             KeyDown += delegate(object sender, KeyEventArgs e) { if (e.Key == Key.Escape) { e.Handled = true; back(); } };
             Reload();
         }
+        internal string SelectedKey { get { var metric = _metric.SelectedItem as SystemHistoryMetric; return metric == null ? null : metric.Key; } }
+        internal void Select(string key)
+        {
+            _wanted = key; Reload();
+            _metric.SelectedItem = Choose(_metric.Items.Cast<SystemHistoryMetric>().ToArray(), key);
+        }
+        // A metric that is no longer kept gives way to the same kind of device before anything else.
+        private static SystemHistoryMetric Choose(SystemHistoryMetric[] metrics, string key)
+        {
+            string kind = (key ?? "").Split(':')[0];
+            return metrics.FirstOrDefault(m => m.Key == key) ?? metrics.FirstOrDefault(m => m.Key.Split(':')[0] == kind) ?? metrics.FirstOrDefault();
+        }
+        private void Remember() { if (SelectedKey != null) _wanted = SelectedKey; }
         internal override void Reload()
         {
             if (!_metric.IsDropDownOpen)
@@ -66,12 +195,11 @@ namespace CodexUsageMeter
                 if (current.Length != metrics.Length || current.Where((m, i) =>
                     m.Key != metrics[i].Key || m.Label != metrics[i].Label || m.Unit != metrics[i].Unit).Any())
                 {
-                    var selected = _metric.SelectedItem as SystemHistoryMetric;
                     _loading = true;
                     _metric.ItemsSource = metrics;
-                    _metric.SelectedItem = metrics.FirstOrDefault(m => selected != null && m.Key == selected.Key);
-                    if (_metric.SelectedIndex < 0) _metric.SelectedIndex = 0;
+                    _metric.SelectedItem = Choose(metrics, _wanted);
                     _loading = false;
+                    Remember();
                 }
             }
             Render();

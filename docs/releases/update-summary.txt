@@ -1,1 +1,1 @@
-Failed account refreshes are now shown on the card and in the footer, and startup no longer asks to connect again.
+Click a PC status bar to open that metric's history. Total memory, which never changes, is no longer in the history list.

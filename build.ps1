@@ -50,6 +50,8 @@ $references = @(
     (Join-Path $wpfRoot 'WindowsBase.dll'),
     (Join-Path $wpfRoot 'PresentationCore.dll'),
     (Join-Path $wpfRoot 'PresentationFramework.dll'),
+    (Join-Path $wpfRoot 'UIAutomationProvider.dll'),
+    (Join-Path $wpfRoot 'UIAutomationTypes.dll'),
     (Join-Path $frameworkRoot 'System.Xaml.dll')
     (Join-Path $webViewRoot 'lib\net462\Microsoft.Web.WebView2.Core.dll')
 )

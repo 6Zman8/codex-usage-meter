@@ -85,6 +85,25 @@
         </Setter.Value>
       </Setter>
     </Style>
+    <!-- A PC reading that opens its own history (HistoryTarget). -->
+    <Style x:Key="HistoryTarget" TargetType="ButtonBase">
+      <Setter Property="Cursor" Value="Hand"/><Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="ButtonBase">
+            <Grid Background="Transparent">
+              <Border x:Name="Cue" Margin="{TemplateBinding Padding}" CornerRadius="{TemplateBinding Border.CornerRadius}" BorderThickness="1" IsHitTestVisible="False"/>
+              <ContentPresenter/>
+            </Grid>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Cue" Property="Background" Value="#1FFFFFFF"/><Setter TargetName="Cue" Property="BorderBrush" Value="#75757D"/></Trigger>
+              <Trigger Property="IsPressed" Value="True"><Setter TargetName="Cue" Property="Background" Value="#33FFFFFF"/></Trigger>
+              <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Cue" Property="BorderBrush" Value="#72D4B5"/><Setter TargetName="Cue" Property="BorderThickness" Value="2"/></Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
     <Style x:Key="QuotaBar" TargetType="ProgressBar">
       <Setter Property="Height" Value="7"/><Setter Property="Minimum" Value="0"/><Setter Property="Maximum" Value="100"/>
       <Setter Property="Background" Value="#383838"/><Setter Property="Foreground" Value="#72D4B5"/><Setter Property="BorderThickness" Value="0"/>

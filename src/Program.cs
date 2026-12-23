@@ -25,8 +25,8 @@ using Forms = System.Windows.Forms;
 
 [assembly: AssemblyTitle("Codex Usage Meter")]
 [assembly: AssemblyProduct("Codex Usage Meter")]
-[assembly: AssemblyVersion("1.11.19.0")]
-[assembly: AssemblyFileVersion("1.11.19.0")]
+[assembly: AssemblyVersion("1.11.20.0")]
+[assembly: AssemblyFileVersion("1.11.20.0")]
 
 namespace CodexUsageMeter
 {
@@ -48,7 +48,7 @@ namespace CodexUsageMeter
                 {
                     string testRoot = Path.GetDirectoryName(Path.GetFullPath(args[1]));
                     if (args[0] == "--provider-self-test") ProviderRegressionTests.Run(line => report.AppendLine(line), testRoot);
-                    else SystemHistoryRegressionTests.Run(line => report.AppendLine(line), testRoot);
+                    else HiddenDesktop.Run(() => SystemHistoryRegressionTests.Run(line => report.AppendLine(line), testRoot));
                     File.WriteAllText(args[1], report.ToString());
                     return 0;
                 }
@@ -481,16 +481,19 @@ namespace CodexUsageMeter
             public string Key;
             public string Name;
             public string Value;
-            public string Detail;
+            public ReadingText Detail;
+            public SystemHistoryMetric Metric;
             public double Percent;
             public string Accent;
         }
 
         private sealed class PerformanceCardView
         {
+            public Border Card;
+            public HistoryTarget Target;
             public TextBlock Name;
             public TextBlock Value;
-            public TextBlock Detail;
+            public ReadingLine Detail;
             public ProgressBar Bar;
             public Canvas GraphCanvas;
             public System.Windows.Shapes.Polyline Graph;
@@ -640,6 +643,7 @@ namespace CodexUsageMeter
         private DispatcherTimer _boundsSaveTimer;
         private double _fontScale = 1.5;
         private string _performanceSignature;
+        private double _performanceTitleSize;
         private int _accountCount = 2;
         private int _accountPage;
         private int? _activeCodexAccountNumber;
@@ -767,8 +771,7 @@ namespace CodexUsageMeter
             _fontTargetElements = new HashSet<DependencyObject>();
 
             _systemMonitor = new SystemMonitor();
-            Find<Button>("PcHistoryButton").Click += delegate { ShowSystemHistory(false); };
-            Find<Button>("CompactPcHistoryButton").Click += delegate { ShowSystemHistory(true); };
+            ConnectSystemHistory();
             _systemTimer = new DispatcherTimer();
             _systemTimer.Interval = TimeSpan.FromSeconds(1);
             _systemTimer.Tick += SystemTimerTick;
@@ -894,6 +897,7 @@ namespace CodexUsageMeter
                 DarkTheme.Apply(window);
                 AddTextOutline((TextBlock)window.FindName("CompactNetworkDownValue"));
                 AddTextOutline((TextBlock)window.FindName("CompactNetworkUpValue"));
+                AddHistoryTargets(window);
                 WindowChrome.SetWindowChrome(window, new WindowChrome {
                     CaptionHeight = 0.0,
                     ResizeBorderThickness = new Thickness(0.0),
@@ -2433,10 +2437,28 @@ namespace CodexUsageMeter
             catch (Exception) { snapshot.DailyUsage = new List<DailyUsageBucket>(); snapshot.Usage = null; }
         }
 
-        private void ShowSystemHistory(bool compact)
+        private void ConnectSystemHistory()
         {
-            _layoutView.ShowHistory(2, compact, new SystemHistoryView(_systemHistory,
-                delegate { _layoutView.HideHistory(2, compact); }));
+            foreach (bool compact in new[] { false, true })
+            {
+                Find<Button>(compact ? "CompactPcHistoryButton" : "PcHistoryButton").Click += delegate { ShowSystemHistory(compact, null); };
+                // Bubbling reaches the cards that device changes add later as well.
+                Find<Grid>(compact ? "CompactLayout" : "ExpandedLayout").AddHandler(ButtonBase.ClickEvent, new RoutedEventHandler(delegate(object sender, RoutedEventArgs e) {
+                    HistoryTarget reading = e.OriginalSource as HistoryTarget;
+                    if (reading != null) ShowSystemHistory(compact, reading.Requested);
+                }));
+            }
+        }
+
+        private void ShowSystemHistory(bool compact, string metric)
+        {
+            SystemHistoryView history = _layoutView.Tiles(compact).Select(tile => tile.History).OfType<SystemHistoryView>().FirstOrDefault();
+            if (history == null)
+            {
+                history = new SystemHistoryView(_systemHistory, delegate { _layoutView.HideHistory(2, compact); });
+                _layoutView.ShowHistory(2, compact, history);
+            }
+            if (metric != null) history.Select(metric);
         }
 
         private async Task RefreshSystemAsync()
@@ -2504,6 +2526,49 @@ namespace CodexUsageMeter
                 "읽기 " + FormatRate(disk.ReadBytesPerSecond) + " · 쓰기 " + FormatRate(disk.WriteBytesPerSecond);
             RenderNetworkGauge(window, "Down", "↓ ", snapshot.NetworkReceiveBytesPerSecond);
             RenderNetworkGauge(window, "Up", "↑ ", snapshot.NetworkSendBytesPerSecond);
+            // The gauges sum every adapter; their history is that of the adapter carrying most of it now.
+            NetworkSnapshot down = BusiestAdapter(snapshot, item => item.ReceiveBytesPerSecond), up = BusiestAdapter(snapshot, item => item.SendBytesPerSecond);
+            SystemHistorySample metrics = SystemHistory.Sample(DateTime.UtcNow, snapshot);
+            ShowReading(window, "Cpu", metrics.Metric("cpu"));
+            ShowReading(window, "Gpu", gpu == null ? null : metrics.Metric("gpu:" + gpu.Key));
+            ShowReading(window, "Memory", metrics.Metric("memory"));
+            ShowReading(window, "Disk", disk == null ? null : metrics.Metric("disk:" + disk.Key));
+            ShowReading(window, "NetworkDown", down == null ? null : metrics.Metric("network:" + down.Key + ":receive"));
+            ShowReading(window, "NetworkUp", up == null ? null : metrics.Metric("network:" + up.Key + ":send"));
+        }
+
+        private static NetworkSnapshot BusiestAdapter(SystemSnapshot snapshot, Func<NetworkSnapshot, double> rate)
+        {
+            return snapshot.Networks.OrderByDescending(rate).ThenByDescending(item => item.Connected).FirstOrDefault();
+        }
+
+        private static void ShowReading(Window window, string name, SystemHistoryMetric metric)
+        {
+            ((HistoryTarget)window.FindName("Compact" + name + "History")).Show(metric);
+        }
+
+        // The loose XAML cannot name types of this assembly, whose name follows the output file.
+        private static void AddHistoryTargets(Window window)
+        {
+            Style style = (Style)window.Resources["HistoryTarget"];
+            int tab = 0;
+            foreach (string name in new[] { "Cpu", "Gpu", "Memory", "Disk" })
+            {
+                StackPanel reading = (StackPanel)((FrameworkElement)((FrameworkElement)window.FindName("Compact" + name + "Track")).Parent).Parent;
+                Panel items = (Panel)reading.Parent;
+                int index = items.Children.IndexOf(reading);
+                items.Children.RemoveAt(index);
+                HistoryTarget target = new HistoryTarget(style, 8.0) { Content = reading, TabIndex = tab++,
+                    HorizontalAlignment = reading.HorizontalAlignment, VerticalAlignment = reading.VerticalAlignment };
+                items.Children.Insert(index, target);
+                window.RegisterName("Compact" + name + "History", target);
+            }
+            foreach (string name in new[] { "NetworkDown", "NetworkUp" })
+            {
+                HistoryTarget target = new HistoryTarget(style, 6.0) { TabIndex = tab++ };
+                ((Grid)window.FindName("Compact" + name + "Gauge")).Children.Add(target);
+                window.RegisterName("Compact" + name + "History", target);
+            }
         }
 
         // Gauges follow common internet plans, not adapter link speed: green fills at 100 Mbps,
@@ -2544,40 +2609,46 @@ namespace CodexUsageMeter
         private static List<PerformanceDisplayItem> BuildPerformanceItems(SystemSnapshot snapshot)
         {
             List<PerformanceDisplayItem> items = new List<PerformanceDisplayItem>();
+            SystemHistorySample metrics = SystemHistory.Sample(DateTime.UtcNow, snapshot);
             items.Add(new PerformanceDisplayItem {
-                Key = "cpu", Name = "CPU", Value = Percent(snapshot.CpuPercent), Detail = "전체 프로세서",
-                Percent = snapshot.CpuPercent, Accent = "#38BDF8"
+                Key = "cpu", Name = "CPU", Value = Percent(snapshot.CpuPercent), Detail = new ReadingText().Add("전체 프로세서"),
+                Percent = snapshot.CpuPercent, Accent = "#38BDF8", Metric = metrics.Metric("cpu")
             });
             items.Add(new PerformanceDisplayItem {
                 Key = "memory", Name = "RAM", Value = Percent(snapshot.MemoryPercent),
-                Detail = snapshot.MemoryUsedGb.ToString("0.0") + " / " + snapshot.MemoryTotalGb.ToString("0.0") + " GB",
-                Percent = snapshot.MemoryPercent, Accent = "#FBBF24"
+                Detail = new ReadingText().Add(snapshot.MemoryUsedGb.ToString("0.0") + " / " + snapshot.MemoryTotalGb.ToString("0.0") + " GB", metrics.Metric("memory:used")),
+                Percent = snapshot.MemoryPercent, Accent = "#FBBF24", Metric = metrics.Metric("memory")
             });
             foreach (GpuSnapshot gpu in snapshot.Gpus)
             {
                 items.Add(new PerformanceDisplayItem {
                     Key = gpu.Key, Name = "GPU " + gpu.Index.ToString(), Value = Percent(gpu.Percent),
-                    Detail = gpu.Name, Percent = gpu.Percent, Accent = "#A78BFA"
+                    Detail = new ReadingText().Add(gpu.Name ?? String.Empty), Percent = gpu.Percent, Accent = "#A78BFA", Metric = metrics.Metric("gpu:" + gpu.Key)
                 });
             }
             foreach (DiskSnapshot disk in snapshot.Disks)
             {
+                string key = "disk:" + disk.Key;
                 items.Add(new PerformanceDisplayItem {
                     Key = disk.Key, Name = disk.Name, Value = Percent(disk.Percent),
-                    Detail = disk.Detail + " · R " + FormatRate(disk.ReadBytesPerSecond) + " / W " + FormatRate(disk.WriteBytesPerSecond),
-                    Percent = disk.Percent, Accent = "#F472B6"
+                    Detail = new ReadingText().Add(disk.Detail + " · ").Add("R " + FormatRate(disk.ReadBytesPerSecond), metrics.Metric(key + ":read"))
+                        .Add(" / ").Add("W " + FormatRate(disk.WriteBytesPerSecond), metrics.Metric(key + ":write")),
+                    Percent = disk.Percent, Accent = "#F472B6", Metric = metrics.Metric(key)
                 });
             }
             foreach (NetworkSnapshot network in snapshot.Networks)
             {
-                string detail = network.Connected
-                    ? "↓ " + FormatRate(network.ReceiveBytesPerSecond) + "  ↑ " + FormatRate(network.SendBytesPerSecond) +
-                      (network.LinkSpeedBitsPerSecond > 0 ? " · " + FormatLinkSpeed(network.LinkSpeedBitsPerSecond) : String.Empty)
-                    : "연결 끊김";
-                if (!String.IsNullOrWhiteSpace(network.Detail)) detail += " · " + network.Detail;
+                string key = "network:" + network.Key;
+                ReadingText detail = new ReadingText();
+                if (network.Connected)
+                    detail.Add("↓ " + FormatRate(network.ReceiveBytesPerSecond), metrics.Metric(key + ":receive")).Add("  ")
+                        .Add("↑ " + FormatRate(network.SendBytesPerSecond), metrics.Metric(key + ":send"))
+                        .Add(network.LinkSpeedBitsPerSecond > 0 ? " · " + FormatLinkSpeed(network.LinkSpeedBitsPerSecond) : String.Empty);
+                else detail.Add("연결 끊김");
+                if (!String.IsNullOrWhiteSpace(network.Detail)) detail.Add(" · " + network.Detail);
                 items.Add(new PerformanceDisplayItem {
                     Key = network.Key, Name = network.Name, Value = network.Connected ? Percent(network.Percent) : "OFF",
-                    Detail = detail, Percent = network.Percent, Accent = "#34D399"
+                    Detail = detail, Percent = network.Percent, Accent = "#34D399", Metric = metrics.Metric(key)
                 });
             }
             return items;
@@ -2602,17 +2673,24 @@ namespace CodexUsageMeter
             if (!String.Equals(currentSignature, _performanceSignature, StringComparison.Ordinal))
             {
                 _performanceSignature = currentSignature;
-                _performanceItemsPanel.Children.Clear();
-                _performanceCards.Clear();
                 _performanceItemsPanel.Columns = items.Count >= 6 ? 2 : 1;
+                List<UIElement> cards = new List<UIElement>();
+                List<Border> added = new List<Border>();
                 foreach (PerformanceDisplayItem item in items)
                 {
                     PerformanceCardView view;
-                    Border card = CreatePerformanceCard(item, out view);
-                    _performanceCards[item.Key] = view;
-                    _performanceItemsPanel.Children.Add(card);
-                    CaptureFontTargets(card);
+                    if (!_performanceCards.TryGetValue(item.Key, out view))
+                    {
+                        view = CreatePerformanceCard(item);
+                        _performanceCards[item.Key] = view;
+                        added.Add(view.Card);
+                    }
+                    if (!cards.Contains(view.Card)) cards.Add(view.Card);
                 }
+                foreach (string gone in _performanceCards.Where(entry => !cards.Contains(entry.Value.Card)).Select(entry => entry.Key).ToArray())
+                    _performanceCards.Remove(gone);
+                PlaceCards(_performanceItemsPanel.Children, cards);
+                foreach (Border card in added) CaptureFontTargets(card);
                 ApplyFontScale(_fontScale, false);
             }
 
@@ -2622,7 +2700,8 @@ namespace CodexUsageMeter
                 if (!_performanceCards.TryGetValue(item.Key, out view)) continue;
                 view.Name.Text = item.Name;
                 view.Value.Text = item.Value;
-                view.Detail.Text = item.Detail;
+                view.Detail.Show(item.Detail);
+                view.Target.Show(item.Metric);
                 view.Bar.Value = item.Percent;
                 Queue<double> history;
                 if (_performanceHistory.TryGetValue(item.Key, out history))
@@ -2632,43 +2711,79 @@ namespace CodexUsageMeter
             }
         }
 
-        private Border CreatePerformanceCard(PerformanceDisplayItem item, out PerformanceCardView view)
+        // Taking a card out of the panel drops its press, hover and focus, so cards of devices that stay are kept
+        // and the pressed or focused one never leaves the panel; the others are placed around it.
+        private static void PlaceCards(UIElementCollection shown, List<UIElement> cards)
+        {
+            for (int n = shown.Count - 1; n >= 0; n--)
+                if (!cards.Contains(shown[n])) shown.RemoveAt(n);
+            UIElement held = cards.FirstOrDefault(card => card.IsMouseCaptureWithin) ?? cards.FirstOrDefault(card => card.IsKeyboardFocusWithin);
+            for (int n = 0; n < cards.Count; n++)
+            {
+                if (n < shown.Count && shown[n] == cards[n]) continue;
+                if (cards[n] == held)
+                {
+                    while (shown[n] != held)
+                    {
+                        UIElement passed = shown[n];
+                        shown.RemoveAt(n); shown.Add(passed);
+                    }
+                }
+                else
+                {
+                    if (shown.Contains(cards[n])) shown.Remove(cards[n]);
+                    shown.Insert(n, cards[n]);
+                }
+            }
+        }
+
+        private PerformanceCardView CreatePerformanceCard(PerformanceDisplayItem item)
         {
             Brush accent = BrushFromHex(item.Accent);
             Border card = new Border();
             card.Tag = item.Key;
             card.Style = _window.Resources["SubCard"] as Style;
-            card.Padding = new Thickness(9.0, 7.0, 9.0, 7.0);
+            card.Padding = new Thickness(0.0);
             card.Margin = new Thickness(4, 4, 4, 4);
-
+            Style targetStyle = (Style)_window.Resources["HistoryTarget"];
+            HistoryTarget target = new HistoryTarget(targetStyle, 9.0);
             StackPanel body = new StackPanel();
             body.VerticalAlignment = VerticalAlignment.Center;
+            body.Margin = new Thickness(9.0, 7.0, 9.0, 7.0);
             Grid heading = new Grid();
             heading.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
             heading.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             StackPanel namePanel = new StackPanel { Orientation = Orientation.Horizontal };
             Border accentLine = new Border { Width = 4.0, Height = 14.0, CornerRadius = new CornerRadius(2.0), Background = accent, Margin = new Thickness(0.0, 0.0, 7.0, 0.0) };
-            TextBlock name = new TextBlock { Text = item.Name, FontWeight = FontWeights.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis };
+            // The inherited size already carries the font scale, so a card added after a scale change would not match the others.
+            if (_performanceTitleSize == 0.0) _performanceTitleSize = System.Windows.Documents.TextElement.GetFontSize(_performanceItemsPanel);
+            TextBlock name = new TextBlock { Text = item.Name, FontSize = _performanceTitleSize, FontWeight = FontWeights.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis };
             card.SetBinding(System.Windows.Automation.AutomationProperties.NameProperty, new System.Windows.Data.Binding("Text") { Source = name });
             namePanel.Children.Add(accentLine);
             namePanel.Children.Add(name);
-            TextBlock value = new TextBlock { Text = item.Value, FontWeight = FontWeights.Bold, Margin = new Thickness(8.0, 0.0, 0.0, 0.0) };
+            TextBlock value = new TextBlock { Text = item.Value, FontSize = _performanceTitleSize, FontWeight = FontWeights.Bold, Margin = new Thickness(8.0, 0.0, 0.0, 0.0) };
             System.Windows.Documents.Typography.SetNumeralAlignment(value, FontNumeralAlignment.Tabular);
             Grid.SetColumn(value, 1);
             heading.Children.Add(namePanel);
             heading.Children.Add(value);
-            TextBlock detail = new TextBlock { Text = item.Detail, Foreground = BrushFromHex("#A1A1AA"), FontSize = 9.0, Margin = new Thickness(11.0, 3.0, 0.0, 0.0), TextTrimming = TextTrimming.CharacterEllipsis };
+            TextBlock detail = new TextBlock { Foreground = BrushFromHex("#A1A1AA"), FontSize = 9.0, TextTrimming = TextTrimming.CharacterEllipsis };
+            ReadingLine detailLine = new ReadingLine(detail, targetStyle) { Margin = new Thickness(11.0, 3.0, 0.0, 0.0) };
             Canvas graphCanvas = new Canvas { Height = 16.0, ClipToBounds = true };
             Border graphFrame = new Border { Margin = new Thickness(0.0, 4.0, 0.0, 0.0), Background = BrushFromHex("#161619"), CornerRadius = new CornerRadius(4.0), ClipToBounds = true, Child = graphCanvas };
             System.Windows.Shapes.Polyline graph = new System.Windows.Shapes.Polyline { Stroke = accent, StrokeThickness = 1.5 };
             graphCanvas.Children.Add(graph);
             ProgressBar bar = new ProgressBar { Style = _window.Resources["QuotaBar"] as Style, Foreground = accent, Height = 5.0, Margin = new Thickness(0.0, 5.0, 0.0, 0.0), Value = item.Percent };
             body.Children.Add(heading);
-            body.Children.Add(detail);
+            body.Children.Add(detailLine);
             body.Children.Add(graphFrame);
             body.Children.Add(bar);
-            card.Child = body;
-            PerformanceCardView created = new PerformanceCardView { Name = name, Value = value, Detail = detail, Bar = bar, GraphCanvas = graphCanvas, Graph = graph };
+            // The target lies under the card's content; only the readings in the detail line are clicked on their own.
+            heading.IsHitTestVisible = graphFrame.IsHitTestVisible = bar.IsHitTestVisible = false;
+            Grid layers = new Grid();
+            layers.Children.Add(target);
+            layers.Children.Add(body);
+            card.Child = layers;
+            PerformanceCardView created = new PerformanceCardView { Card = card, Target = target, Name = name, Value = value, Detail = detailLine, Bar = bar, GraphCanvas = graphCanvas, Graph = graph };
             string key = item.Key;
             graphCanvas.SizeChanged += delegate
             {
@@ -2679,8 +2794,7 @@ namespace CodexUsageMeter
                 Queue<double> history;
                 if (_performanceHistory.TryGetValue(key, out history)) RenderPerformanceGraph(created, history);
             };
-            view = created;
-            return card;
+            return created;
         }
 
         private void RenderPerformanceGraph(PerformanceCardView view, Queue<double> history)

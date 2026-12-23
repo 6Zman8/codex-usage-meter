@@ -13,6 +13,12 @@ namespace CodexUsageMeter
         public DateTime Time { get; set; }
         public Dictionary<string, double?> Values { get; set; }
         public Dictionary<string, SystemHistoryMetric> Metrics { get; set; }
+        // Null when the history does not keep this metric.
+        internal SystemHistoryMetric Metric(string key)
+        {
+            SystemHistoryMetric metric;
+            return Metrics.TryGetValue(key, out metric) ? metric : null;
+        }
     }
     internal sealed class SystemHistory
     {
@@ -30,13 +36,18 @@ namespace CodexUsageMeter
         internal void Add(DateTime time, SystemSnapshot snapshot)
         {
             Read(time);
+            _samples.Add(Sample(time, snapshot));
+            if (_samples.Count > 1801) _samples.RemoveRange(0, _samples.Count - 1801);
+        }
+        // Only readings that change while the PC is on; total capacities are shown as text beside the usage.
+        internal static SystemHistorySample Sample(DateTime time, SystemSnapshot snapshot)
+        {
             var s = new SystemHistorySample { Time = time, Values = new Dictionary<string, double?>(), Metrics = new Dictionary<string, SystemHistoryMetric>() };
             if (snapshot != null)
             {
                 Metric(s, "cpu", "CPU 사용률", "%", snapshot.CpuPercent, snapshot.CpuAvailable);
                 Metric(s, "memory", "메모리 사용률", "%", snapshot.MemoryPercent, snapshot.MemoryAvailable);
                 Metric(s, "memory:used", "메모리 사용량", "GB", snapshot.MemoryUsedGb, snapshot.MemoryAvailable);
-                Metric(s, "memory:total", "메모리 전체 용량", "GB", snapshot.MemoryTotalGb, snapshot.MemoryAvailable);
                 foreach (var g in snapshot.Gpus)
                     Metric(s, "gpu:" + g.Key, "GPU " + g.Index + " · " + g.Name + " 사용률", "%", g.Percent, g.Available);
                 foreach (var d in snapshot.Disks)
@@ -52,8 +63,7 @@ namespace CodexUsageMeter
                     Metric(s, "network:" + n.Key + ":send", n.Name + " 송신", "B/s", n.SendBytesPerSecond, n.RatesAvailable);
                 }
             }
-            _samples.Add(s);
-            if (_samples.Count > 1801) _samples.RemoveRange(0, _samples.Count - 1801);
+            return s;
         }
     }
 }
