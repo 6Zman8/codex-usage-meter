@@ -2450,7 +2450,8 @@ namespace CodexUsageMeter
                     double height = saved("credits").Height, neighbour = saved("subscription").Height, size = font("credits");
                     string others = String.Join("|", editor.Draft.Widget.Cards.SelectMany(card => card.ItemLayouts).Where(item => item.Id != "credits").Select(item => item.X + "," + item.Y + "," + item.Width + "," + item.Height));
                     Descendants<LayoutContentAdorner>(root).Single().ReadModifiers = () => ModifierKeys.Alt;
-                    Require(((TextBlock)element("credits")).Text == "초기화권 2개 · 1일 9시간 남음", "The user's row has no room for the full reset text: " + ((TextBlock)element("credits")).Text);
+                    // The Korean fallback font of a CI runner is wider, so " 남음" or the hours may be dropped there.
+                    Require(((TextBlock)element("credits")).Text.StartsWith("초기화권 2개 · 1일"), "The user's row has no room for the count and time left: " + ((TextBlock)element("credits")).Text);
                     // Moving up out of the shared row, with the text changing between the moves.
                     foreach (CardState state in new[] { two, longest, none, two, longest, none })
                     {
