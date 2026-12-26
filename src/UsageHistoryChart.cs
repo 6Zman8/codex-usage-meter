@@ -141,14 +141,22 @@ namespace CodexUsageMeter
                 }
             }
             path.Freeze(); dc.DrawGeometry(null, line, path);
+            Point last = new Point(Double.NaN, Double.NaN);
             for (int i = 0; i < spans.Count; i++)
             {
                 UsageHistoryChartSpan span = spans[i];
                 // Dots mark isolated observations and the ends of each continuous run.
-                if (!span.Connected) dc.DrawEllipse(brush, null, Position(span.FirstUtc, span.Quota.RemainingPercent), 2.5, 2.5);
+                if (!span.Connected) Dot(dc, brush, Position(span.FirstUtc, span.Quota.RemainingPercent), ref last);
                 if (i == spans.Count - 1 || !spans[i + 1].Connected)
-                    dc.DrawEllipse(brush, null, Position(span.LastUtc, span.Quota.RemainingPercent), 2.5, 2.5);
+                    Dot(dc, brush, Position(span.LastUtc, span.Quota.RemainingPercent), ref last);
             }
+        }
+
+        // A month of readings puts dozens of dots on the same pixel, and each one drawn is kept as two objects of its own.
+        private static void Dot(DrawingContext dc, Brush brush, Point point, ref Point last)
+        {
+            if ((point - last).LengthSquared < 0.0625) return;
+            dc.DrawEllipse(brush, null, point, 2.5, 2.5); last = point;
         }
 
         private void Legend(DrawingContext dc, string name, UsageHistoryQuota quota, Brush brush, double x)

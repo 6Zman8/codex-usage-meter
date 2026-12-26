@@ -25,8 +25,8 @@ using Forms = System.Windows.Forms;
 
 [assembly: AssemblyTitle("Codex Usage Meter")]
 [assembly: AssemblyProduct("Codex Usage Meter")]
-[assembly: AssemblyVersion("1.11.26.0")]
-[assembly: AssemblyFileVersion("1.11.26.0")]
+[assembly: AssemblyVersion("1.11.27.0")]
+[assembly: AssemblyFileVersion("1.11.27.0")]
 
 namespace CodexUsageMeter
 {
@@ -260,6 +260,9 @@ namespace CodexUsageMeter
 
             try
             {
+                // Drawing through the graphics driver takes about 90 MB of commit and 50 to 110 MB of video memory for the
+                // same picture, and no less processor time for a small window that changes once a second.
+                RenderOptions.ProcessRenderMode = RenderMode.SoftwareOnly;
                 Application application = new Application();
                 application.ShutdownMode = ShutdownMode.OnMainWindowClose;
                 Window window = DashboardController.LoadWindow();
@@ -496,7 +499,10 @@ namespace CodexUsageMeter
             public ReadingLine Detail;
             public ProgressBar Bar;
             public Canvas GraphCanvas;
-            public System.Windows.Shapes.Polyline Graph;
+            public System.Windows.Shapes.Path Graph;
+            // What the graph shows now.
+            public double[] Drawn;
+            public double DrawnWidth;
         }
 
         internal sealed class FontTarget
@@ -548,9 +554,13 @@ namespace CodexUsageMeter
         private PhoneRemoteSettings _phoneRemote;
         private WindowsWidgetBridge _windowsWidgetBridge;
         private WindowsWidgetRenderer _windowsWidgetRenderer;
-        private object _widgetPages;
+        private Dictionary<string, List<WindowsWidgetPage>> _widgetPages;
         private SystemSnapshot _lastSystemSnapshot;
+        // The devices the performance cards were last built for.
+        private SystemHistoryMetrics _performanceDevices;
         private DateTime _lastWidgetPublishUtc;
+        // Not a clock time: setting the clock back must not stop the checks.
+        private readonly System.Diagnostics.Stopwatch _widgetCheck = new System.Diagnostics.Stopwatch();
         private bool _editingLayout;
         internal bool StartInTray, StartMaximized, StartFull;
         private bool _windowInitialized;
@@ -1410,7 +1420,11 @@ namespace CodexUsageMeter
             UpdateCountdowns();
             if (_layoutView != null && _layoutView.RenderDate != DateTime.Today) ApplyLayout();
             await RefreshSystemAsync();
-            if (DateTime.UtcNow - _lastWidgetPublishUtc >= TimeSpan.FromSeconds(15)) PublishWindowsWidget(true);
+            if (_windowsWidgetBridge == null || DateTime.UtcNow - _lastWidgetPublishUtc < TimeSpan.FromSeconds(15) ||
+                (_widgetCheck.IsRunning && _widgetCheck.Elapsed < TimeSpan.FromSeconds(15))) return;
+            _widgetCheck.Restart();
+            // Without a shown widget the account refresh alone keeps the images at most a minute old for the next one.
+            if (WindowsWidgetBridge.ProviderRunning()) PublishWindowsWidget(true);
         }
 
         private void HideButtonClick(object sender, RoutedEventArgs e)
@@ -2434,7 +2448,7 @@ namespace CodexUsageMeter
             snapshot.DailyUsage = new List<DailyUsageBucket>(); snapshot.Usage = null;
             string key = snapshot.HistoryKey ?? UsageHistoryStore.ProviderAccountKey(snapshot.ProviderId, snapshot.RemoteAccountId, snapshot.RemoteOrganizationId);
             if (key == null) return;
-            try { UsageHistoryStats.ApplyWeeklyPercent(snapshot, _usageHistory.Read(key), DateTime.Today); }
+            try { UsageHistoryStats.ApplyWeeklyPercent(snapshot, _usageHistory.WeeklyPercentByDay(key), DateTime.Today); }
             catch (Exception) { snapshot.DailyUsage = new List<DailyUsageBucket>(); snapshot.Usage = null; }
         }
 
@@ -2443,8 +2457,16 @@ namespace CodexUsageMeter
             foreach (bool compact in new[] { false, true })
             {
                 Find<Button>(compact ? "CompactPcHistoryButton" : "PcHistoryButton").Click += delegate { ShowSystemHistory(compact, null); };
+                Grid layout = Find<Grid>(compact ? "CompactLayout" : "ExpandedLayout");
+                // A layout that was hidden takes over the latest values before it is drawn.
+                layout.IsVisibleChanged += delegate
+                {
+                    if (!layout.IsVisible || _lastSystemSnapshot == null) return;
+                    if (compact) RenderCompactSystem(_window, _lastSystemSnapshot);
+                    else ShowPerformanceCards(BuildPerformanceItems(_lastSystemSnapshot));
+                };
                 // Bubbling reaches the cards that device changes add later as well.
-                Find<Grid>(compact ? "CompactLayout" : "ExpandedLayout").AddHandler(ButtonBase.ClickEvent, new RoutedEventHandler(delegate(object sender, RoutedEventArgs e) {
+                layout.AddHandler(ButtonBase.ClickEvent, new RoutedEventHandler(delegate(object sender, RoutedEventArgs e) {
                     HistoryTarget reading = e.OriginalSource as HistoryTarget;
                     if (reading != null) ShowSystemHistory(compact, reading.Requested);
                 }));
@@ -2476,18 +2498,20 @@ namespace CodexUsageMeter
                 foreach (var tile in _layoutView.Tiles(false).Concat(_layoutView.Tiles(true)))
                     if (tile.History is SystemHistoryView) tile.History.Reload();
                 _lastSystemSnapshot = snapshot;
-                List<PerformanceDisplayItem> items = BuildPerformanceItems(snapshot);
-                UpdatePerformanceCards(items);
+                // Cards that nobody sees only follow the devices.
+                if (_expandedLayout.IsVisible || _performanceDevices != snapshot.Metrics) UpdatePerformanceCards(BuildPerformanceItems(snapshot));
+                else RecordPerformance(snapshot);
+                _performanceDevices = snapshot.Metrics;
                 _performanceCountText.Text = "CPU · RAM · GPU " + snapshot.Gpus.Count.ToString() +
                     " · 디스크 " + snapshot.Disks.Count.ToString() + " · 네트워크 " + snapshot.Networks.Count.ToString();
-                RenderCompactSystem(_window, snapshot);
+                if (_compactLayout.IsVisible) RenderCompactSystem(_window, snapshot);
                 if (!String.IsNullOrWhiteSpace(snapshot.Warning))
                 {
                     _systemStatus.Text = snapshot.Warning;
                 }
                 else
                 {
-                    _systemStatus.Text = "감지된 성능 항목 " + items.Count.ToString() + "개를 개별 측정 중";
+                    _systemStatus.Text = "감지된 성능 항목 " + (2 + snapshot.Gpus.Count + snapshot.Disks.Count + snapshot.Networks.Count).ToString() + "개를 개별 측정 중";
                 }
             }
             catch (Exception ex)
@@ -2655,19 +2679,35 @@ namespace CodexUsageMeter
             return items;
         }
 
+        private void RecordPerformance(SystemSnapshot snapshot)
+        {
+            RecordPerformance("cpu", snapshot.CpuPercent);
+            RecordPerformance("memory", snapshot.MemoryPercent);
+            foreach (GpuSnapshot gpu in snapshot.Gpus) RecordPerformance(gpu.Key, gpu.Percent);
+            foreach (DiskSnapshot disk in snapshot.Disks) RecordPerformance(disk.Key, disk.Percent);
+            foreach (NetworkSnapshot network in snapshot.Networks) RecordPerformance(network.Key, network.Percent);
+        }
+
+        private void RecordPerformance(string key, double percent)
+        {
+            Queue<double> history;
+            if (!_performanceHistory.TryGetValue(key, out history))
+            {
+                history = new Queue<double>();
+                _performanceHistory[key] = history;
+            }
+            history.Enqueue(Math.Max(0.0, Math.Min(100.0, percent)));
+            while (history.Count > 60) history.Dequeue();
+        }
+
         private void UpdatePerformanceCards(List<PerformanceDisplayItem> items)
         {
-            foreach (PerformanceDisplayItem item in items)
-            {
-                Queue<double> history;
-                if (!_performanceHistory.TryGetValue(item.Key, out history))
-                {
-                    history = new Queue<double>();
-                    _performanceHistory[item.Key] = history;
-                }
-                history.Enqueue(Math.Max(0.0, Math.Min(100.0, item.Percent)));
-                while (history.Count > 60) history.Dequeue();
-            }
+            foreach (PerformanceDisplayItem item in items) RecordPerformance(item.Key, item.Percent);
+            ShowPerformanceCards(items);
+        }
+
+        private void ShowPerformanceCards(List<PerformanceDisplayItem> items)
+        {
             StringBuilder signature = new StringBuilder();
             foreach (PerformanceDisplayItem item in items) signature.Append(item.Key).Append('|');
             string currentSignature = signature.ToString();
@@ -2771,7 +2811,7 @@ namespace CodexUsageMeter
             ReadingLine detailLine = new ReadingLine(detail, targetStyle) { Margin = new Thickness(11.0, 3.0, 0.0, 0.0) };
             Canvas graphCanvas = new Canvas { Height = 16.0, ClipToBounds = true };
             Border graphFrame = new Border { Margin = new Thickness(0.0, 4.0, 0.0, 0.0), Background = BrushFromHex("#161619"), CornerRadius = new CornerRadius(4.0), ClipToBounds = true, Child = graphCanvas };
-            System.Windows.Shapes.Polyline graph = new System.Windows.Shapes.Polyline { Stroke = accent, StrokeThickness = 1.5 };
+            System.Windows.Shapes.Path graph = new System.Windows.Shapes.Path { Stroke = accent, StrokeThickness = 1.5 };
             graphCanvas.Children.Add(graph);
             ProgressBar bar = new ProgressBar { Style = _window.Resources["QuotaBar"] as Style, Foreground = accent, Height = 5.0, Margin = new Thickness(0.0, 5.0, 0.0, 0.0), Value = item.Percent };
             body.Children.Add(heading);
@@ -2800,17 +2840,30 @@ namespace CodexUsageMeter
 
         private void RenderPerformanceGraph(PerformanceCardView view, Queue<double> history)
         {
-            view.Graph.Points.Clear();
             double panelWidth = view.GraphCanvas.ActualWidth;
-            if (panelWidth <= 0.0) return;
+            double[] samples = history.ToArray();
+            // The graph of an idle device stays as it is.
+            if (view.Drawn != null && view.DrawnWidth == panelWidth && view.Drawn.SequenceEqual(samples)) return;
+            view.Drawn = samples;
+            view.DrawnWidth = panelWidth;
             double height = Math.Max(10.0, view.GraphCanvas.Height);
-            double step = history.Count <= 1 ? 0.0 : panelWidth / (history.Count - 1.0);
-            int index = 0;
-            foreach (double sample in history)
+            double step = samples.Length <= 1 ? 0.0 : panelWidth / (samples.Length - 1.0);
+            // Redrawn every second in every card; a polyline builds several geometries for each drawing.
+            StreamGeometry line = new StreamGeometry();
+            if (panelWidth > 0.0)
             {
-                view.Graph.Points.Add(new Point(index * step, height - height * sample / 100.0));
-                index++;
+                using (StreamGeometryContext context = line.Open())
+                {
+                    for (int index = 0; index < samples.Length; index++)
+                    {
+                        Point point = new Point(index * step, height - height * samples[index] / 100.0);
+                        if (index == 0) context.BeginFigure(point, false, false);
+                        else context.LineTo(point, true, false);
+                    }
+                }
             }
+            line.Freeze();
+            view.Graph.Data = line;
         }
 
         private static string FormatLinkSpeed(long bitsPerSecond)

@@ -10,6 +10,12 @@ using System.Windows.Media.Imaging;
 
 namespace CodexUsageMeter
 {
+    internal sealed class WindowsWidgetPage
+    {
+        internal byte[] Png;
+        internal string Alt;
+    }
+
     // Render the actual compact dashboard, not a second implementation of its gauges/layout.
     // This window has no controller, timers, tray icon, account clients or visible HWND.
     internal sealed class WindowsWidgetRenderer : IDisposable
@@ -20,6 +26,9 @@ namespace CodexUsageMeter
         private readonly AccountView[] _views = new AccountView[2];
         private readonly List<DashboardController.FontTarget> _fonts = new List<DashboardController.FontTarget>();
         private readonly HwndSource _surface;
+        // One bitmap for all pages: only the garbage collector frees a bitmap, and a publication has about ten pages.
+        private readonly RenderTargetBitmap _bitmap = new RenderTargetBitmap(600, Heights.Max() * 2, 192, 192, PixelFormats.Pbgra32);
+        private readonly MemoryStream _png = new MemoryStream(), _packed = new MemoryStream();
         internal static readonly string[] Sizes = { "Small", "Medium", "Large" };
         internal static readonly int[] Heights = { 100, 194, 350 };
 
@@ -73,17 +82,17 @@ namespace CodexUsageMeter
             _surface.RootVisual = _root;
         }
 
-        internal Dictionary<string, List<Dictionary<string, string>>> Render(IEnumerable<AccountState> accounts, LayoutSettings settings, SystemSnapshot system, double fontScale, DateTime now)
+        internal Dictionary<string, List<WindowsWidgetPage>> Render(IEnumerable<AccountState> accounts, LayoutSettings settings, SystemSnapshot system, double fontScale, DateTime now)
         {
             AccountState[] available = accounts.ToArray();
             string[] selected = settings.Widget.Cards.Where(card => card.Visible &&
                 (card.Id == "pc" || available.Any(account => card.Id == "account" + account.Number))).Select(card => card.Id).ToArray();
-            var result = new Dictionary<string, List<Dictionary<string, string>>>();
+            var result = new Dictionary<string, List<WindowsWidgetPage>>();
             DashboardController.ScaleFontTargets(_fonts, fontScale);
             if (system != null) DashboardController.RenderCompactSystem(Window, system);
             for (int size = 0; size < Sizes.Length; size++)
             {
-                var pages = new List<Dictionary<string, string>>();
+                var pages = new List<WindowsWidgetPage>();
                 int offset = 0;
                 do
                 {
@@ -109,33 +118,23 @@ namespace CodexUsageMeter
                     Layout.Apply(pageLayout, _views, fontScale);
                     int height = Heights[size];
                     _root.Measure(new Size(300, height)); _root.Arrange(new Rect(0, 0, 300, height)); _root.UpdateLayout();
-                    RenderTargetBitmap bitmap = new RenderTargetBitmap(600, height * 2, 192, 192, PixelFormats.Pbgra32);
-                    bitmap.Render(_root);
-                    PngBitmapEncoder encoder = new PngBitmapEncoder(); encoder.Frames.Add(BitmapFrame.Create(bitmap));
-                    using (MemoryStream stream = new MemoryStream())
-                    {
-                        encoder.Save(stream);
-                        pages.Add(new Dictionary<string, string> {
-                            { "image", "data:image/png;base64," + Convert.ToBase64String(ReencodePng(stream.ToArray())) },
-                            { "alt", String.Join(" · ", VisibleText(_root)) }
-                        });
-                    }
+                    _bitmap.Clear(); _bitmap.Render(_root);
+                    PngBitmapEncoder encoder = new PngBitmapEncoder();
+                    encoder.Frames.Add(BitmapFrame.Create(new CroppedBitmap(_bitmap, new Int32Rect(0, 0, 600, height * 2))));
+                    _png.SetLength(0); encoder.Save(_png);
+                    ReencodePng(_png, _packed);
+                    pages.Add(new WindowsWidgetPage { Png = _packed.ToArray(), Alt = String.Join(" · ", VisibleText(_root)) });
                 } while (offset < selected.Length);
                 result.Add(Sizes[size], pages);
             }
             return result;
         }
 
-        internal static byte[] ReencodePng(byte[] png)
+        internal static void ReencodePng(MemoryStream png, MemoryStream packed)
         {
             // GDI+ compresses these WPF PNGs more tightly without changing pixels or host resolution.
-            using (MemoryStream input = new MemoryStream(png))
-            using (System.Drawing.Image image = System.Drawing.Image.FromStream(input))
-            using (MemoryStream output = new MemoryStream())
-            {
-                image.Save(output, System.Drawing.Imaging.ImageFormat.Png);
-                return output.ToArray();
-            }
+            png.Position = 0; packed.SetLength(0);
+            using (System.Drawing.Image image = System.Drawing.Image.FromStream(png)) image.Save(packed, System.Drawing.Imaging.ImageFormat.Png);
         }
 
         private void RenderAccount(int slot, AccountState state, DateTime now)

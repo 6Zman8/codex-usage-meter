@@ -1,6 +1,8 @@
 using System;
+using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
@@ -114,6 +116,8 @@ namespace CodexUsageMeter
             VerifyChartStyle(testRoot, now);
             VerifyEscapeAndTypography(now);
             VerifyMissingMetric();
+            VerifyStorage(log);
+            VerifyHiddenLayouts(log);
             LayoutRegressionTests.VerifyReadingHistory(log, testRoot);
             SystemMonitorRegressionTests.Run(log);
             log("PASS system history: graph coordinates, fixed axis, gaps, structured availability, all device metrics, Korean labels, return action, restart and bounds");
@@ -142,6 +146,127 @@ namespace CodexUsageMeter
             Require(view.SelectedKey == "gpu:a", "The metric survives a long sleep");
             now = now.AddMinutes(31); store.Add(now, new SystemSnapshot()); view.Reload();
             Require(view.SelectedKey == "cpu", "Without any GPU the history shows the CPU");
+        }
+        // 30 metrics; every reading differs from second to second.
+        private static SystemSnapshot Reading(int second)
+        {
+            var system = new SystemSnapshot { CpuAvailable = true, CpuPercent = second % 100 + 0.25, MemoryAvailable = true, MemoryPercent = second % 90, MemoryUsedGb = second % 32 + 0.5 };
+            for (int n = 0; n < 3; n++) system.Gpus.Add(new GpuSnapshot { Key = "gpu:" + n, Index = n, Name = "예시 GPU", Available = true, Percent = (second + n) % 100 });
+            for (int n = 0; n < 4; n++) system.Disks.Add(new DiskSnapshot { Key = "disk:" + n, Index = n, Name = (char)('C' + n) + ":", Available = true, Percent = n, ReadBytesPerSecond = second * 3, WriteBytesPerSecond = second * 5 });
+            for (int n = 0; n < 4; n++) system.Networks.Add(new NetworkSnapshot { Key = "network:" + n, Name = "이더넷 " + n, RatesAvailable = true, LinkSpeedBitsPerSecond = 1000, Percent = n, ReceiveBytesPerSecond = second * 7, SendBytesPerSecond = second * 9 });
+            return system;
+        }
+        private static void VerifyStorage(Action<string> log)
+        {
+            var now = new DateTime(2026, 1, 1, 12, 0, 0, DateTimeKind.Utc);
+            long before = GC.GetTotalMemory(true);
+            var store = new SystemHistory();
+            for (int i = 0; i <= 1800; i++) store.Add(now.AddSeconds(i), Reading(i));
+            long kept = GC.GetTotalMemory(true) - before;
+            Require(kept < 1000000, "A full history of 30 metrics keeps " + kept + " bytes");
+            var samples = store.Read(now.AddSeconds(1800));
+            Require(samples.Count == 1801 && samples.All(s => s.Metrics == samples[0].Metrics && s.Values.Count == 30), "Samples of the same devices do not share their metrics");
+            Require(samples.Select((s, i) => s.Time == now.AddSeconds(i) && s.Values["cpu"] == i % 100 + 0.25 && s.Values["gpu:gpu:2"] == (i + 2) % 100 &&
+                s.Values["disk:disk:3:write"] == i * 5 && s.Values["network:network:0:receive"] == i * 7).All(same => same), "Kept values differ from the measured ones");
+            AppDomain.MonitoringIsEnabled = true;
+            var next = Enumerable.Range(1801, 1000).Select(Reading).ToArray();
+            before = AppDomain.CurrentDomain.MonitoringTotalAllocatedMemorySize;
+            for (int i = 0; i < next.Length; i++) store.Add(now.AddSeconds(1801 + i), next[i]);
+            long added = (AppDomain.CurrentDomain.MonitoringTotalAllocatedMemorySize - before) / next.Length;
+            Require(added < 2000, "One added sample allocates " + added + " bytes");
+
+            // A failed sample, an adapter that comes and goes and one that is renamed: each set of devices is described once.
+            store = new SystemHistory();
+            for (int i = 0; i < 100; i++)
+            {
+                SystemSnapshot system = Reading(i);
+                if (i % 2 == 1) system.Networks.RemoveAt(1);
+                if (i >= 90) system.Networks[0].Name = "새 이름";
+                store.Add(now.AddSeconds(i), i % 10 == 5 ? null : system);
+            }
+            samples = store.Read(now.AddSeconds(99));
+            Require(samples.Select(s => s.Metrics).Distinct().Count() == 5, "Returning devices are described again");
+            Require(samples[5].Values.Count == 0 && samples[5].Values["cpu"] == null && samples[5].Metric("cpu") == null, "A failed sample has no reading");
+            Require(samples[2].Values["network:network:1:send"] == 18 && samples[3].Values["network:network:1:send"] == null && samples[3].Values["network:network:2:send"] == 27, "A missing adapter shifted the others");
+            Require(samples[89].Metric("network:network:0").Label == "이더넷 0 네트워크 사용률" && samples[90].Metric("network:network:0").Label == "새 이름 네트워크 사용률", "A new name changed older samples");
+            var view = new SystemHistoryView(store, delegate { }, delegate { return now.AddSeconds(99); });
+            var shown = ((DockPanel)view.Content).Children.OfType<ComboBox>().Single().Items.Cast<SystemHistoryMetric>().ToArray();
+            Require(shown.Select(m => m.Key).SequenceEqual(samples[0].Metrics.Keys) && shown.Single(m => m.Key == "network:network:0").Label == "새 이름 네트워크 사용률",
+                "The selector lost its order, the last name or a metric that is gone");
+            view.Select("network:network:1:receive"); view.Chart.BuildGeometry(new Size(600, 180));
+            Require(view.Chart.Segments.Count == 50 && view.Chart.Segments.All(s => s.Count == 1), "A metric that comes and goes has a dot for every reading");
+
+            // Two devices with one key are one metric with the values of the last.
+            var twice = Reading(1); twice.Disks[1].Key = "disk:0";
+            var both = SystemHistory.Sample(now, twice);
+            Require(both.Values.Count == 27 && both.Metric("disk:disk:0").Label == "D: 사용률" && both.Values["disk:disk:0"] == 1 && both.Values["disk:disk:2"] == 2, "Devices with the same key");
+            twice.CpuPercent = Double.NaN; twice.MemoryPercent = Double.PositiveInfinity;
+            both = SystemHistory.Sample(now, twice);
+            Require(both.Values["cpu"] == null && both.Values["memory"] == null && both.Values["memory:used"] == 1.5, "Values that are no numbers");
+            log("PASS PC history storage: 1801 samples of 30 metrics keep " + kept.ToString("N0") + " bytes, one more allocates " + added.ToString("N0") + "; shared metrics, equal values, devices that leave, return or change their name");
+        }
+        private const BindingFlags Hidden = BindingFlags.Instance | BindingFlags.Static | BindingFlags.NonPublic;
+        private static object Field(object target, string name) { return target.GetType().GetField(name, Hidden | BindingFlags.Public).GetValue(target); }
+        private static object Call(object target, string name, params object[] args) { return target.GetType().GetMethod(name, Hidden).Invoke(target, args); }
+        // The one-second refresh only works on the visible layout; the other one must be right as soon as it is shown.
+        private static void VerifyHiddenLayouts(Action<string> log)
+        {
+            object fixture = Activator.CreateInstance(typeof(LayoutRegressionTests).GetNestedType("Fixture", Hidden), true);
+            using ((IDisposable)fixture)
+            {
+                object controller = Field(fixture, "Controller");
+                var window = (Window)Field(controller, "_window");
+                int load = 0, disks = 2;
+                CounterReader reader = delegate(bool rates, string name, string[] counters)
+                {
+                    var rows = new List<CounterRow>();
+                    if (name == "PhysicalDisk") for (int n = 0; n < disks; n++) rows.Add(new CounterRow { Name = n + " " + (char)('C' + n) + ":", Values = new long?[] { load + n, load * 5000, load * 7000 } });
+                    if (name == "GPU Engine") rows.Add(new CounterRow { Name = "pid_1_luid_0x0_0x1_phys_0_eng_0_engtype_3D", Values = new long?[] { load * 2 } });
+                    return rows;
+                };
+                Call(fixture, "Set", "_systemMonitor", new SystemMonitor(reader, new Dictionary<int, SystemMonitor.DiskDescriptor>(), new List<SystemMonitor.GpuDescriptor>()));
+                Call(fixture, "Set", "_systemHistory", new SystemHistory()); Call(controller, "ConnectSystemHistory");
+                Func<object[]> items = () => ((System.Collections.IEnumerable)Call(controller, "BuildPerformanceItems", Field(controller, "_lastSystemSnapshot"))).Cast<object>().ToArray();
+                Func<string, object> card = key => ((System.Collections.IDictionary)Field(controller, "_performanceCards"))[key];
+                Action refresh = delegate
+                {
+                    load++;
+                    var frame = new System.Windows.Threading.DispatcherFrame();
+                    window.Dispatcher.BeginInvoke(new Action(async delegate { await (System.Threading.Tasks.Task)Call(controller, "RefreshSystemAsync"); frame.Continue = false; }));
+                    System.Windows.Threading.Dispatcher.PushFrame(frame);
+                    string status = ((TextBlock)Field(controller, "_systemStatus")).Text;
+                    Require(status == "감지된 성능 항목 " + items().Length + "개를 개별 측정 중", "PC refresh: " + status);
+                };
+                Action<bool> show = compact => Call(fixture, "Layout", LayoutSettings.Defaults(), compact);
+                Action<string> widgetIsCurrent = when => Require(((TextBlock)window.FindName("CompactGpuValue")).Text == load * 2 + "%" && ((TextBlock)window.FindName("CompactDiskValue")).Text == load + disks - 1 + "%" &&
+                    ((HistoryTarget)window.FindName("CompactDiskHistory")).Metric == "disk:disk:" + (disks - 1), "The widget is not current " + when);
+                Action<string> cardsAreCurrent = when =>
+                {
+                    object[] expected = items();
+                    Require(((System.Collections.IDictionary)Field(controller, "_performanceCards")).Count == expected.Length && expected.All(item => {
+                        object view = card((string)Field(item, "Key"));
+                        return ((TextBlock)Field(view, "Value")).Text == (string)Field(item, "Value") && ((TextBlock)Field(Field(view, "Detail"), "_text")).Text == ((ReadingText)Field(item, "Detail")).Text;
+                    }), "The cards are not current " + when);
+                    var history = (Dictionary<string, Queue<double>>)Field(controller, "_performanceHistory");
+                    Require(((double[])Field(card("disk:0"), "Drawn")).SequenceEqual(history["disk:0"]) && history["disk:0"].Skip(history["disk:0"].Count - load).SequenceEqual(Enumerable.Range(1, load).Select(n => (double)n)), "The graphs are not current " + when);
+                };
+
+                show(true); Call(fixture, "Render", 476, 1032);
+                refresh(); refresh(); widgetIsCurrent("while it is visible");
+                show(false); cardsAreCurrent("when they are shown first");
+                Call(fixture, "Render", 1280, 820);
+                var line = (System.Windows.Shapes.Path)Field(card("disk:0"), "Graph");
+                Require(line.Data.Bounds.Width > 20, "The graph is empty after the first layout");
+                refresh(); cardsAreCurrent("while they are visible");
+                show(true); widgetIsCurrent("when it is shown again");
+                disks = 3; refresh(); disks = 1; refresh(); widgetIsCurrent("after a disk was added and removed");
+                show(false); cardsAreCurrent("after disks changed while they were hidden");
+                Call(fixture, "Render", 1280, 820); double width = line.Data.Bounds.Width; Call(fixture, "Render", 1900, 820);
+                Require(Math.Abs(line.Data.Bounds.Width - width) > 5, "The graph does not follow the size of its card");
+                Geometry drawn = line.Data; Call(controller, "ShowPerformanceCards", Call(controller, "BuildPerformanceItems", Field(controller, "_lastSystemSnapshot")));
+                Require(line.Data == drawn, "An unchanged graph is drawn again");
+                log("PASS PC layouts: the hidden one is current with readings, devices and graphs as soon as it is visible");
+            }
         }
         private static Color Mixed(Color back, Color front, int alpha)
         {

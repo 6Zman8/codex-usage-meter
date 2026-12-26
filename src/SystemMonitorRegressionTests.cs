@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Runtime.InteropServices;
 
 namespace CodexUsageMeter
 {
@@ -44,8 +45,10 @@ namespace CodexUsageMeter
             VerifyGpus();
             VerifyFailures();
             VerifyDisks();
+            VerifyRowReuse();
             VerifyWindowsCounters();
             log("PASS PC sensors: GPU adapters, engines and values above 100, missing counters with recovery, disks added and removed, first Windows reading");
+            log("PASS PC sensors: rows used again, instances that appear, vanish, return or move between two readings, equal names, one reader through a failure");
         }
 
         private static void VerifyGpus()
@@ -65,6 +68,11 @@ namespace CodexUsageMeter
             counters.Set("GPU Engine", Engine(1, SmallAdapter, 0, 70), Engine(2, SmallAdapter, 0, 60), Engine(1, BigAdapter, 0, 1588));
             sample = Sample(monitor);
             Require(sample.Gpus.All(gpu => gpu.Percent == 100) && sample.GpuPercent == 100, "GPU above 100");
+
+            // Windows readings hand out the same rows again.
+            foreach (CounterRow row in counters.Objects["GPU Engine"]) row.Values[0] = 21;
+            sample = Sample(monitor);
+            Require(sample.Gpus[0].Percent == 21 && sample.Gpus[1].Percent == 42, "new values in known rows");
 
             // Without memory readings the adapter with more instances comes first.
             counters.Objects.Remove("GPU Adapter Memory");
@@ -122,18 +130,69 @@ namespace CodexUsageMeter
             Require(sample.Disks.Select(disk => disk.Key).SequenceEqual(new[] { "disk:0", "disk:2" }) && sample.Disks[1].Available && sample.Warning == null, "disk removed");
         }
 
+        // A list as PDH returns it, with the given numbers in place of its raw values.
+        private static RawItems[] Raw(params object[] namesAndNumbers)
+        {
+            int count = namesAndNumbers.Length / 2, position = count * CounterRows.ItemSize;
+            IntPtr buffer = Marshal.AllocHGlobal(position + namesAndNumbers.OfType<string>().Sum(name => (name.Length + 1) * 2));
+            for (int n = 0; n < count; n++)
+            {
+                char[] name = ((string)namesAndNumbers[n * 2] + "\0").ToCharArray();
+                Marshal.WriteIntPtr(buffer, n * CounterRows.ItemSize, IntPtr.Add(buffer, position));
+                Marshal.WriteInt32(buffer, n * CounterRows.ItemSize + CounterRows.ValueOffset, (int)namesAndNumbers[n * 2 + 1]);
+                Marshal.Copy(name, 0, IntPtr.Add(buffer, position), name.Length);
+                position += name.Length * 2;
+            }
+            return new[] { new RawItems { Buffer = buffer, Count = count } };
+        }
+
+        private static void VerifyRowReuse()
+        {
+            var rows = new CounterRows(1);
+            Func<RawItems[], RawItems[], CounterRow[]> update = (earlier, latest) =>
+            {
+                // The difference of the numbers; a negative one is a value that could not be calculated.
+                CounterRow[] result = rows.Update(earlier, latest, (column, before, now) =>
+                    Marshal.ReadInt32(now) < Marshal.ReadInt32(before) ? (long?)null : Marshal.ReadInt32(now) - Marshal.ReadInt32(before)).ToArray();
+                Marshal.FreeHGlobal(earlier[0].Buffer);
+                if (latest != earlier) Marshal.FreeHGlobal(latest[0].Buffer);
+                return result;
+            };
+            Func<CounterRow[], string> text = list => String.Join(" ", list.Select(row => row.Name + "=" + (row.Values[0] == null ? "?" : row.Values[0].ToString())));
+
+            CounterRow[] first = update(Raw("a", 1, "b", 1, "c", 1), Raw("a", 2, "b", 3, "c", 4));
+            Require(text(first) == "a=1 b=2 c=3", "first rows");
+            CounterRow[] second = update(Raw("a", 5, "b", 5, "c", 5), Raw("a", 5, "b", 4, "c", 9));
+            Require(second.SequenceEqual(first) && text(second) == "a=0 b=? c=4", "known rows are not used again or keep an old value: " + text(second));
+            CounterRow[] changed = update(Raw("a", 1, "b", 1, "c", 1), Raw("new", 7, "a", 2, "c", 3));
+            Require(text(changed) == "new=? a=1 c=2" && changed[1] == first[0] && changed[2] == first[2], "an instance that appears or vanishes between the readings: " + text(changed));
+            CounterRow[] returned = update(Raw("a", 1, "c", 1, "new", 7), Raw("a", 2, "b", 9, "c", 3, "new", 8));
+            Require(text(returned) == "a=1 b=? c=2 new=1" && returned[1] != first[1], "an instance that returns: " + text(returned));
+            returned = update(Raw("a", 1, "b", 1, "c", 1, "new", 1), Raw("new", 5, "c", 4, "b", 3, "a", 2));
+            Require(text(returned) == "new=4 c=3 b=2 a=1", "another order: " + text(returned));
+            Require(update(Raw("a", 1), Raw()).Length == 0 && text(update(Raw("a", 1), Raw("a", 3))) == "a=2", "an empty list and the next one");
+            // Equal names are one instance: each has a row and the last row has the value.
+            Require(text(update(Raw("a", 1, "x", 1, "x", 2), Raw("x", 5, "a", 3, "x", 9))) == "x=? a=2 x=7", "equal names");
+            Require(text(update(Raw("X", 1, "a", 1), Raw("x", 5, "A", 3))) == "x=4 A=2", "names that differ in case");
+            RawItems[] once = Raw("a", 4, "b", 4);
+            Require(text(update(once, once)) == "a=0 b=0", "a counter that needs one reading");
+        }
+
         private static void VerifyWindowsCounters()
         {
+            var counters = new PerformanceCounters();
             foreach (string[] missing in new[] { new[] { "No Such Object", "% Processor Time" }, new[] { "Processor", "No Such Counter" } })
             {
                 bool failed = false;
-                try { PerformanceCounters.Read(true, missing[0], missing[1]); }
+                try { counters.Read(true, missing[0], missing[1]); }
                 catch (InvalidOperationException) { failed = true; }
                 Require(failed, "a missing Windows counter must fail");
             }
-            CounterRow total = PerformanceCounters.Read(true, "Processor", "% Processor Time", "% Idle Time").Single(row => row.Name == "_Total");
+            CounterRow total = counters.Read(true, "Processor", "% Processor Time", "% Idle Time").Single(row => row.Name == "_Total");
             // Busy and idle time add up to about 100%; a rate from a single sample would be 0% for both.
             Require(total.Values[0] + total.Values[1] >= 50, "the first Windows reading is a real rate");
+            CounterRow next = counters.Read(true, "Processor", "% Processor Time", "% Idle Time").Single(row => row.Name == "_Total");
+            Require(next == total && next.Values[0] + next.Values[1] >= 50, "the next Windows reading is a real rate in the same row");
         }
     }
 }

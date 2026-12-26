@@ -1,6 +1,7 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
@@ -60,6 +61,8 @@ namespace CodexUsageMeter
                 throw new InvalidOperationException("Shutdown/account count did not replace previous snapshot");
             report("PASS atomic snapshot replacement records shutdown and the current account count");
             CheckRenderedWidget(report, directory);
+            CheckProviderDetection(directory);
+            report("PASS a shown widget is recognized by its running provider process");
             CheckPackageInputs(report, directory);
             CheckRegisteredUpdate(report);
             CheckRecognition(report);
@@ -174,17 +177,17 @@ namespace CodexUsageMeter
             {
                 var pages = renderer.Render(accounts, settings, system, 1.5, now);
                 if (pages["Large"].Count != 3 || pages["Medium"].Count != 5 || pages["Small"].Count != 5 ||
-                    !pages["Large"][0]["alt"].Contains("계정 1") || !pages["Large"][2]["alt"].Contains("계정 4") ||
-                    !pages["Large"][0]["alt"].Contains("0%") || !pages["Large"][0]["alt"].Contains("41%") || !pages["Large"][0]["alt"].Contains("63%") ||
-                    pages.Values.SelectMany(value => value).Any(page => page["alt"].Contains("private")))
+                    !pages["Large"][0].Alt.Contains("계정 1") || !pages["Large"][2].Alt.Contains("계정 4") ||
+                    !pages["Large"][0].Alt.Contains("0%") || !pages["Large"][0].Alt.Contains("41%") || !pages["Large"][0].Alt.Contains("63%") ||
+                    pages.Values.SelectMany(value => value).Any(page => page.Alt.Contains("private")))
                     throw new InvalidOperationException("Rendered widget lost accounts, real quota/PC values or leaked identity");
                 for (int size = 0; size < WindowsWidgetRenderer.Sizes.Length; size++)
                 {
                     var sizePages = pages[WindowsWidgetRenderer.Sizes[size]];
-                    string text = String.Join(" · ", sizePages.Select(page => page["alt"]));
+                    string text = String.Join(" · ", sizePages.Select(page => page.Alt));
                     if (Enumerable.Range(1, 4).Any(number => !text.Contains("계정 " + number)))
                         throw new InvalidOperationException("Responsive pagination lost an account");
-                    byte[] png = Convert.FromBase64String(sizePages[0]["image"].Substring("data:image/png;base64,".Length));
+                    byte[] png = sizePages[0].Png;
                     using (var stream = new MemoryStream(png))
                     {
                         BitmapFrame frame = BitmapFrame.Create(stream, BitmapCreateOptions.None, BitmapCacheOption.OnLoad);
@@ -194,9 +197,9 @@ namespace CodexUsageMeter
                     File.WriteAllBytes(Path.Combine(directory, "widget-" + WindowsWidgetRenderer.Sizes[size] + ".png"), png);
                     for (int page = 0; page < sizePages.Count; page++)
                         File.WriteAllBytes(Path.Combine(directory, "widget-" + WindowsWidgetRenderer.Sizes[size] + "-" + (page + 1) + ".png"),
-                            Convert.FromBase64String(sizePages[page]["image"].Substring("data:image/png;base64,".Length)));
+                            sizePages[page].Png);
                 }
-                CheckSmallGauge(pages["Small"][2]["image"], Color.FromRgb(167, 139, 250), "account weekly");
+                CheckSmallGauge(pages["Small"][2].Png, Color.FromRgb(167, 139, 250), "account weekly");
                 CheckPcBars(renderer.Window, system);
                 string json = CheckWidgetPayload(accounts, now, pages, renderer.Window);
                 File.WriteAllText(Path.Combine(directory, "rendered-snapshot.json"), json);
@@ -205,7 +208,7 @@ namespace CodexUsageMeter
                 LayoutTile first = renderer.Layout.Tiles(true).Single(tile => tile.Settings.Id == "account1");
                 if (Math.Abs(first.Bounds.Width - 300) > .1)
                     throw new InvalidOperationException("Noninteractive widget lost its independent 300-DIP card footprint to a scrollbar gutter");
-                if (pages["Large"].Count != 1 || !pages["Large"][0]["alt"].Contains("PC 상태") ||
+                if (pages["Large"].Count != 1 || !pages["Large"][0].Alt.Contains("PC 상태") ||
                     first.ContentItems().Single(item => item.Id == "subscription").Element.IsVisible)
                     throw new InvalidOperationException("Windows widget did not follow the compact layout order/visibility");
                 LayoutItemSettings position = CardContentLayout.Position(first, first.ContentItems().Single(item => item.Id == "weekly"));
@@ -213,13 +216,13 @@ namespace CodexUsageMeter
                     throw new InvalidOperationException("Windows widget ignored saved item bounds");
                 accounts[0].LastSnapshot.Error = "secret error";
                 pages = renderer.Render(accounts, settings, system, 1.5, now);
-                if (!pages["Large"][0]["alt"].Contains("조회 실패") || pages["Large"][0]["alt"].Contains("secret") ||
+                if (!pages["Large"][0].Alt.Contains("조회 실패") || pages["Large"][0].Alt.Contains("secret") ||
                     ((TextBlock)renderer.Window.FindName("CompactAccount1PrimaryValue")).Text.Contains("%"))
                     throw new InvalidOperationException("Failed account exposed a current quota or raw error");
                 accounts[0].LastSnapshot.Error = null;
                 accounts[0].LastSnapshot.Primary.ResetsAt = now;
                 pages = renderer.Render(accounts, settings, system, 1.5, now);
-                if (!pages["Large"][0]["alt"].Contains("갱신 대기")) throw new InvalidOperationException("Expired quota was presented as current");
+                if (!pages["Large"][0].Alt.Contains("갱신 대기")) throw new InvalidOperationException("Expired quota was presented as current");
                 CheckStablePcChart(renderer, directory);
                 accounts[0].LastSnapshot.Primary.ResetsAt = now.AddHours(1);
                 accounts[1].LastSnapshot.ProviderId = accounts[3].LastSnapshot.ProviderId = "claude";
@@ -234,13 +237,13 @@ namespace CodexUsageMeter
                         throw new InvalidOperationException("Mixed-provider paging lost a card");
                     foreach (var sizePages in pages.Values)
                     {
-                        string titles = String.Join(" · ", sizePages.Select(page => page["alt"]));
+                        string titles = String.Join(" · ", sizePages.Select(page => page.Alt));
                         if (!titles.Contains("◎ GPT/Codex") || !titles.Contains("✳ Claude") ||
                             titles.Contains("private") || titles.Contains("secret") ||
                             Enumerable.Range(1, 4).Any(number => !titles.Contains("계정 " + number)))
                             throw new InvalidOperationException("Mixed-provider widget lost identification or leaked private data");
                         foreach (var page in sizePages)
-                            if (page["alt"].Contains("✳ Claude") && !page["alt"].Contains("GPT/Codex") && !page["alt"].Contains("초기화권"))
+                            if (page.Alt.Contains("✳ Claude") && !page.Alt.Contains("GPT/Codex") && !page.Alt.Contains("초기화권"))
                                 throw new InvalidOperationException("Claude widget lost the reset credits shown on Codex cards");
                     }
                 }
@@ -254,11 +257,11 @@ namespace CodexUsageMeter
                     pages = renderer.Render(accounts, mixed, system, 1.5, now);
                     foreach (var sizePages in pages)
                     {
-                        int index = sizePages.Value.FindIndex(page => page["alt"].Contains("✳ Claude · 계정 2"));
-                        if (index < 0 || !sizePages.Value[index]["alt"].Contains(expected))
+                        int index = sizePages.Value.FindIndex(page => page.Alt.Contains("✳ Claude · 계정 2"));
+                        if (index < 0 || !sizePages.Value[index].Alt.Contains(expected))
                             throw new InvalidOperationException("The Claude widget does not show its resets: " + expected);
                         File.WriteAllBytes(Path.Combine(directory, "claude-resets-" + (chrome == null ? "unknown" : chrome.Credits.Count == 0 ? "none" : "two") + "-" + sizePages.Key + ".png"),
-                            Convert.FromBase64String(sizePages.Value[index]["image"].Substring("data:image/png;base64,".Length)));
+                            sizePages.Value[index].Png);
                     }
                 }
                 // A connected account without a subscription date shows the chip; its pill must match the laid-out text.
@@ -280,14 +283,31 @@ namespace CodexUsageMeter
             report("PASS rendered Windows widget: shared gauges/layout, 3 sizes, mixed providers at 150/200%, lossless pixels, complete payload budget, hidden controls and privacy");
         }
 
+        private static void CheckProviderDetection(string directory)
+        {
+            bool shown = WindowsWidgetBridge.ProviderRunning();
+            string provider = Path.Combine(directory, "CodexUsageMeter.WidgetProvider.exe");
+            File.Copy(Path.Combine(Environment.SystemDirectory, "cmd.exe"), provider);
+            // Waits for input that never comes.
+            using (Process process = Process.Start(new ProcessStartInfo(provider, "/d /c set /p wait=") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true }))
+            {
+                try
+                {
+                    if (!WindowsWidgetBridge.ProviderRunning()) throw new InvalidOperationException("A running widget provider was not recognized");
+                }
+                finally { process.Kill(); process.WaitForExit(); }
+            }
+            if (WindowsWidgetBridge.ProviderRunning() != shown) throw new InvalidOperationException("A closed widget provider still counts as running");
+        }
+
         private static string CheckWidgetPayload(AccountState[] accounts, DateTime now,
-            Dictionary<string, List<Dictionary<string, string>>> pages, Window window)
+            Dictionary<string, List<WindowsWidgetPage>> pages, Window window)
         {
             string[] sizes = { "Small", "Medium", "Large" };
             int[] heights = { 200, 388, 700 };
             for (int size = 0; size < sizes.Length; size++)
                 foreach (var page in pages[sizes[size]])
-                    using (var stream = new MemoryStream(Convert.FromBase64String(page["image"].Substring("data:image/png;base64,".Length))))
+                    using (var stream = new MemoryStream(page.Png))
                     {
                         BitmapFrame frame = BitmapFrame.Create(stream, BitmapCreateOptions.None, BitmapCacheOption.OnLoad);
                         if (frame.PixelWidth != 600 || frame.PixelHeight != heights[size])
@@ -298,6 +318,17 @@ namespace CodexUsageMeter
                 if (((Button)window.FindName(name)).Visibility != Visibility.Collapsed)
                     throw new InvalidOperationException("Static widget images expose an inactive control: " + name);
             string json = WindowsWidgetBridge.BuildJson(accounts, true, now, pages);
+            JavaScriptSerializer serializer = new JavaScriptSerializer();
+            var document = (Dictionary<string, object>)serializer.DeserializeObject(json);
+            if (serializer.Serialize(document) != json)
+                throw new InvalidOperationException("The images written piece by piece are not the document the serializer writes");
+            foreach (string size in sizes)
+            {
+                object[] written = (object[])((Dictionary<string, object>)document["widgetPages"])[size];
+                if (written.Length != pages[size].Count || written.Cast<Dictionary<string, object>>().Where((page, index) => (string)page["alt"] != pages[size][index].Alt ||
+                    (string)page["image"] != "data:image/png;base64," + Convert.ToBase64String(pages[size][index].Png)).Any())
+                    throw new InvalidOperationException("A written widget page lost its image or text: " + size);
+            }
             int bytes = Encoding.UTF8.GetByteCount(json);
             if (bytes > 512 * 1024) throw new InvalidOperationException("Rendered snapshot exceeds the provider input limit: " + bytes + " bytes");
             return json;
@@ -313,10 +344,10 @@ namespace CodexUsageMeter
             using (var original = new MemoryStream())
             {
                 encoder.Save(original);
-                byte[] encoded = WindowsWidgetRenderer.ReencodePng(original.ToArray());
-                original.Position = 0;
-                using (var compressed = new MemoryStream(encoded))
+                using (var compressed = new MemoryStream())
                 {
+                    WindowsWidgetRenderer.ReencodePng(original, compressed);
+                    original.Position = compressed.Position = 0;
                     var before = new FormatConvertedBitmap(BitmapFrame.Create(original, BitmapCreateOptions.None, BitmapCacheOption.OnLoad), PixelFormats.Bgra32, null, 0);
                     var after = new FormatConvertedBitmap(BitmapFrame.Create(compressed, BitmapCreateOptions.None, BitmapCacheOption.OnLoad), PixelFormats.Bgra32, null, 0);
                     byte[] left = new byte[24], right = new byte[24];
@@ -383,11 +414,11 @@ namespace CodexUsageMeter
                     throw new InvalidOperationException("Windows PC widget network bars are not split to the row's sides: " + down + " / " + up);
                 foreach (string size in WindowsWidgetRenderer.Sizes)
                 {
-                    if (pages[size].Count != 1 || !pages[size][0]["alt"].Contains(percent.ToString("0", System.Globalization.CultureInfo.InvariantCulture) + "%"))
+                    if (pages[size].Count != 1 || !pages[size][0].Alt.Contains(percent.ToString("0", System.Globalization.CultureInfo.InvariantCulture) + "%"))
                         throw new InvalidOperationException("PC widget lost its current reading in " + size);
                     if (percent == 100)
                         File.WriteAllBytes(Path.Combine(directory, "pc-chart-" + size + ".png"),
-                            Convert.FromBase64String(pages[size][0]["image"].Substring("data:image/png;base64,".Length)));
+                            pages[size][0].Png);
                 }
                 Grid root = (Grid)((FrameworkElement)renderer.Window.FindName("CompactLayout")).Parent;
                 foreach (int height in WindowsWidgetRenderer.Heights)
@@ -405,9 +436,9 @@ namespace CodexUsageMeter
             }
         }
 
-        private static void CheckSmallGauge(string image, Color ring, string label)
+        private static void CheckSmallGauge(byte[] png, Color ring, string label)
         {
-            using (var stream = new MemoryStream(Convert.FromBase64String(image.Substring("data:image/png;base64,".Length))))
+            using (var stream = new MemoryStream(png))
             {
                 BitmapSource bitmap = new FormatConvertedBitmap(BitmapFrame.Create(stream, BitmapCreateOptions.None, BitmapCacheOption.OnLoad), PixelFormats.Bgra32, null, 0);
                 int stride = bitmap.PixelWidth * 4, left = bitmap.PixelWidth, right = -1;

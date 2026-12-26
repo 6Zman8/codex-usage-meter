@@ -1,7 +1,12 @@
 using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Text;
+using System.Web.Script.Serialization;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Interop;
@@ -157,6 +162,8 @@ namespace CodexUsageMeter
             string content = String.Join("\n", Directory.GetFiles(root, "*.json", SearchOption.AllDirectories).Select(File.ReadAllText));
             Require(!content.Contains("access_token") && !content.Contains("id_token") && !content.Contains("refresh_token"), "authentication data leaked to history");
 
+            TestStorage(root, report);
+
             Window dashboard = DashboardController.LoadWindow();
             try
             {
@@ -168,6 +175,265 @@ namespace CodexUsageMeter
 
             TestChart(report);
             TestView(root, evidenceRoot, report);
+        }
+
+        private static void TestStorage(string root, Action<string> report)
+        {
+            JavaScriptSerializer serializer = new JavaScriptSerializer { MaxJsonLength = Int32.MaxValue };
+            string storage = Path.Combine(root, "storage"), key = new String('1', 64);
+            UsageHistoryStore store = new UsageHistoryStore(storage);
+            DateTime start = new DateTime(2026, 11, 3, 8, 0, 0, DateTimeKind.Utc), reset = start.AddHours(5).AddMilliseconds(932), week = start.AddDays(4);
+            // Every reading must leave what 1.11.26 leaves, and the kept statistics must be those of the stored samples.
+            Action<AccountSnapshot> record = delegate(AccountSnapshot reading)
+            {
+                string path = Path.Combine(storage, reading.HistoryKey, reading.RateLimitsObservedAtUtc.ToString("yyyy-MM") + ".json");
+                byte[] before = File.Exists(path) ? File.ReadAllBytes(path) : null;
+                string expected = Legacy(storage, reading);
+                store.Record(reading);
+                if (expected != null) Require(Content(File.ReadAllText(path)) == Content(expected), "a month file differs from what 1.11.26 writes for the same readings");
+                else Require(before == null ? !File.Exists(path) : before.SequenceEqual(File.ReadAllBytes(path)), "a reading that 1.11.26 ignores changed the month file");
+                Require(store.WeeklyPercentByDay(reading.HistoryKey).SequenceEqual(UsageHistoryStats.WeeklyPercentByDay(store.Read(reading.HistoryKey))),
+                    "kept statistics differ from the statistics of the stored samples");
+            };
+            string plan = "Max \"20x\" <\u00e4&'\ud55c>\\";
+            record(Reading(key, start, "plus", 80, 97, reset, week));
+            record(Reading(key, start.AddMinutes(1), "plus", 80, 97, reset, week));
+            record(Reading(key, start.AddMinutes(2), "plus", 79.5, 97, reset, week));
+            record(Reading(key, start.AddMinutes(5), "plus", 79.5, 97, reset, week));
+            AccountSnapshot fine = Reading(key, start.AddMinutes(6).AddTicks(5123), "plus", 100.0 / 3, 1E-05, reset.AddTicks(77), week);
+            record(fine); record(fine);
+            record(Reading(key, start.AddMinutes(7), plan, 0, 96.875, reset, null));
+            record(Reading(key, start.AddMinutes(8), plan, null, 96.875, null, null));
+            record(Reading(key, start.AddMinutes(8), plan, 50, 96.875, reset, null));
+            record(Reading(key, start.AddMinutes(-3), "plus", 50, 96.875, reset, week));
+            record(Reading(key, start.AddDays(6), "plus", 100, 100, start.AddDays(6).AddHours(5), start.AddDays(11)));
+            record(Reading(key, new DateTime(2026, 12, 1, 0, 0, 30, DateTimeKind.Utc), "plus", 64, 88, new DateTime(2026, 12, 1, 3, 0, 0, DateTimeKind.Utc), start.AddDays(32)));
+            record(Reading(key, start.AddMinutes(20), "plus", 50, 96.875, reset, week));
+            List<string> legacy = Directory.GetFiles(Path.Combine(storage, key), "????-??.json").OrderBy(p => p, StringComparer.Ordinal)
+                .SelectMany(p => serializer.Deserialize<UsageHistoryMonth>(File.ReadAllText(p)).Samples).Select(Text).ToList();
+            Require(legacy.Count >= 8 && legacy.Any(s => s.Contains(plan)) && store.Read(key).Select(Text).SequenceEqual(legacy),
+                "the stored months do not read back the way 1.11.26 reads them");
+            report("PASS history storage: extended, appended, fractional, escaped, ignored and next-month readings leave what 1.11.26 leaves");
+
+            string other = new String('2', 64), otherPath = Path.Combine(storage, other, "2026-11.json");
+            DateTime month = new DateTime(2026, 11, 1, 0, 0, 0, DateTimeKind.Utc), later = month.AddDays(2);
+            Func<int, AccountSnapshot> next = minute => Reading(other, later.AddMinutes(minute), "pro", 70 - minute, 60 - minute * 0.125, later.AddHours(5), later.AddDays(7));
+            Directory.CreateDirectory(Path.GetDirectoryName(otherPath));
+            string text = MonthText(other, month, 700, true);
+            File.WriteAllText(otherPath, text);
+            Require(store.Read(other).Select(Text).SequenceEqual(serializer.Deserialize<UsageHistoryMonth>(text).Samples.Select(Text)),
+                "a month with the other property orders of 1.11.26 reads differently");
+            record(next(0));
+            byte[] kept = Encoding.UTF8.GetBytes(text), grown = File.ReadAllBytes(otherPath);
+            Require(grown.Length > kept.Length && kept.Take(kept.Length - 2).SequenceEqual(grown.Take(kept.Length - 2)), "a new reading rewrote the samples already stored");
+
+            UsageHistoryMonth foreign = serializer.Deserialize<UsageHistoryMonth>(File.ReadAllText(otherPath));
+            foreign.Samples.Add(new UsageHistorySample { FirstUtc = later.AddSeconds(20), LastUtc = later.AddSeconds(20), Plan = "pro",
+                Secondary = new UsageHistoryQuota { RemainingPercent = 55, DurationMinutes = 10080, ResetsAtUtc = later.AddDays(7) } });
+            File.WriteAllText(otherPath, serializer.Serialize(foreign));
+            Require(store.WeeklyPercentByDay(other).SequenceEqual(UsageHistoryStats.WeeklyPercentByDay(store.Read(other))), "statistics ignored a reading another meter stored");
+            record(next(1));
+            // The same name, size and time with other content: first an earlier sample only, then the last one as well.
+            foreach (bool last in new[] { false, true })
+            {
+                DateTime time = File.GetLastWriteTimeUtc(otherPath);
+                foreign = serializer.Deserialize<UsageHistoryMonth>(File.ReadAllText(otherPath));
+                foreign.Samples[1].Secondary.RemainingPercent = last ? 99.375 : 99.625;
+                if (last) foreign.Samples.Last().Primary.RemainingPercent = 11;
+                byte[] same = Encoding.UTF8.GetBytes(serializer.Serialize(foreign));
+                Require(same.Length == new FileInfo(otherPath).Length, "fixture: the changed file must keep its size");
+                File.WriteAllBytes(otherPath, same); File.SetLastWriteTimeUtc(otherPath, time);
+                record(next(last ? 6 : 2));
+                List<UsageHistorySample> read = store.Read(other);
+                Require(read[1].Secondary.RemainingPercent == (last ? 99.375 : 99.625) && (!last || read[read.Count - 2].Primary.RemainingPercent == 11),
+                    "a file changed under the same name, size and time was continued from what the meter remembered");
+            }
+            File.Copy(otherPath + ".bak", otherPath, true);
+            record(next(10));
+            int stored = store.Read(other).Count;
+            File.WriteAllText(otherPath, File.ReadAllText(otherPath).Replace("{\"", "{ \"") + "\r\n");
+            Require(store.Read(other).Count == stored, "a month in another layout that 1.11.26 reads was not read");
+            record(next(20));
+            Require(!File.ReadAllText(otherPath).Contains("{ \""), "a month in another layout was not rewritten whole");
+            File.Delete(otherPath);
+            record(next(30));
+            Require(store.Read(other).Count == 1, "a deleted month was not started again");
+            report("PASS history storage: other property orders, another meter's readings, a same-size same-time change, a restored backup, another layout and a deleted month are continued from the file");
+
+            string damaged = new String('3', 64), damagedPath = Path.Combine(storage, damaged, "2026-11.json");
+            Directory.CreateDirectory(Path.GetDirectoryName(damagedPath));
+            File.WriteAllText(damagedPath, MonthText(damaged, month, 600, true));
+            int minutes = 0, held = 600;
+            next = minute => Reading(damaged, later.AddMinutes(minute), "pro", 70 - minute % 60, 60 - minute * 0.125, later.AddHours(5).AddMinutes(minute), later.AddDays(7));
+            Func<int> pending = () => Directory.GetFiles(Path.GetDirectoryName(damagedPath), "*.pending*").Length;
+            Action<Func<byte[], byte[]>> damage = delegate(Func<byte[], byte[]> change)
+            {
+                // A successful reading first, so that the meter remembers the file it is about to find damaged.
+                store.Record(next(minutes += 3)); held++;
+                byte[] intact = File.ReadAllBytes(damagedPath), backup = File.ReadAllBytes(damagedPath + ".bak"), broken = change(intact);
+                DateTime time = File.GetLastWriteTimeUtc(damagedPath);
+                UsageHistoryMonth accepted = null;
+                try { accepted = serializer.Deserialize<UsageHistoryMonth>(Encoding.UTF8.GetString(broken)); } catch (ArgumentException) { } catch (InvalidOperationException) { }
+                Require(accepted == null, "fixture: 1.11.26 reads the damaged file");
+                File.WriteAllBytes(damagedPath, broken); File.SetLastWriteTimeUtc(damagedPath, time);
+                Require(Throws<InvalidDataException>(() => store.Record(next(minutes + 3))) && Throws<InvalidDataException>(() => store.Read(damaged)),
+                    "a damaged month was read or written");
+                File.SetLastWriteTimeUtc(damagedPath, time.AddSeconds(2));
+                Require(Throws<InvalidDataException>(() => store.WeeklyPercentByDay(damaged)), "a damaged month still gave statistics");
+                Require(File.ReadAllBytes(damagedPath).SequenceEqual(broken) && File.ReadAllBytes(damagedPath + ".bak").SequenceEqual(backup) && pending() <= 1,
+                    "a damaged month or its backup was replaced");
+                File.WriteAllBytes(damagedPath, intact);
+            };
+            int size = (int)new FileInfo(damagedPath).Length;
+            Require(size > 2 * 65536 + 4096, "fixture: the month must span several read windows");
+            // Counted from the start, or from the end when negative.
+            foreach (int spot in new[] { 0, 1, 20, 101, 65535, 65536, 65537, 131072, -40, -2, -1 }.Concat(Enumerable.Range(1, 6).Select(i => size / 7 * i)))
+                damage(bytes => { byte[] broken = (byte[])bytes.Clone(); int at = spot < 0 ? broken.Length + spot : spot; broken[at] = (byte)(broken[at] == '"' ? 'x' : '"'); return broken; });
+            foreach (int length in new[] { 0, 1, 30, size / 2, 65536, -2, -1 })
+                damage(bytes => bytes.Take(length < 0 ? bytes.Length + length : length).ToArray());
+            damage(bytes => bytes.Concat(new[] { (byte)'x' }).ToArray());
+            record(next(minutes += 3));
+            Require(store.Read(damaged).Count == held + 1, "readings between the damaged months were lost or stored twice");
+            byte[] whole = File.ReadAllBytes(damagedPath);
+            using (FileStream big = new FileStream(damagedPath, FileMode.Open, FileAccess.Write)) big.SetLength(32 * 1024 * 1024 + 1);
+            Require(Throws<InvalidDataException>(() => store.Record(next(minutes + 3))) && new FileInfo(damagedPath).Length == 32 * 1024 * 1024 + 1,
+                "an oversized month was read or replaced");
+            File.WriteAllBytes(damagedPath, whole);
+            report("PASS history storage: damage anywhere in a large month, a cut-off or oversized month is reported and neither it nor its backup is replaced");
+
+            record(next(minutes += 3));
+            byte[] target = File.ReadAllBytes(damagedPath), bak = File.ReadAllBytes(damagedPath + ".bak");
+            AccountSnapshot blocked = next(minutes += 3);
+            using (new FileStream(damagedPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+                for (int i = 0; i < 3; i++) Require(Throws<IOException>(() => store.Record(blocked)), "a replacement that failed was not reported");
+            Require(File.ReadAllBytes(damagedPath).SequenceEqual(target) && File.ReadAllBytes(damagedPath + ".bak").SequenceEqual(bak) && pending() == 1,
+                "a failed replacement changed the month or its backup, or left more than one staging file");
+            Require(store.WeeklyPercentByDay(damaged).SequenceEqual(UsageHistoryStats.WeeklyPercentByDay(store.Read(damaged))), "statistics counted a reading that was not stored");
+            record(blocked);
+            Require(pending() == 0 && File.ReadAllBytes(damagedPath + ".bak").SequenceEqual(target), "the reading was not stored once the replacement worked again");
+            report("PASS history storage: a failed replacement keeps the month and its backup, leaves one staging file and is made up for by the next reading");
+
+            // The minute cycle of DashboardController.RefreshAccountsAsync: every Record, then the statistics of two accounts.
+            string cycleRoot = Path.Combine(root, "cycle");
+            string[] keys = { new String('4', 64), new String('5', 64), new String('6', 64) };
+            UsageHistoryStore meter = new UsageHistoryStore(cycleRoot);
+            for (int i = 0; i < keys.Length; i++)
+            {
+                Directory.CreateDirectory(Path.Combine(cycleRoot, keys[i]));
+                File.WriteAllText(Path.Combine(cycleRoot, keys[i], "2026-10.json"), MonthText(keys[i], month.AddMonths(-1), 3000, i == 1));
+                File.WriteAllText(Path.Combine(cycleRoot, keys[i], "2026-11.json"), MonthText(keys[i], month, 6000 - 2000 * i, i != 1));
+            }
+            Require(keys.All(k => new FileInfo(Path.Combine(cycleRoot, k, "2026-11.json")).Length > 512 * 1024), "fixture: the months must be far larger than the limits");
+            Func<int, long> cycle = delegate(int minute)
+            {
+                AccountSnapshot[] readings = keys.Select((k, i) => Reading(k, month.AddDays(8).AddMinutes(minute), "pro", 90 - minute - i, 80 - minute * 0.125,
+                    month.AddDays(8).AddHours(5), month.AddDays(14))).ToArray();
+                long before = GC.GetAllocatedBytesForCurrentThread();
+                foreach (AccountSnapshot reading in readings) meter.Record(reading);
+                for (int i = 0; i < 2; i++) UsageHistoryStats.ApplyWeeklyPercent(readings[i], meter.WeeklyPercentByDay(keys[i]), DateTime.Today);
+                return GC.GetAllocatedBytesForCurrentThread() - before;
+            };
+            cycle(0);
+            long changed = cycle(1), unchanged = cycle(1);
+            Require(changed < 2 * 1024 * 1024 && unchanged < 256 * 1024,
+                "the minute cycle allocated " + changed + " bytes with new readings and " + unchanged + " bytes without");
+            Require(keys.All(k => meter.WeeklyPercentByDay(k).SequenceEqual(UsageHistoryStats.WeeklyPercentByDay(meter.Read(k))) &&
+                meter.Read(k).Last().Secondary.RemainingPercent == 79.875), "the cheap minute cycle stored or counted something else");
+            Directory.Delete(cycleRoot, true);
+            report("PASS history storage: the minute cycle on megabyte months allocates " + changed / 1024 + " KB with new readings and " + unchanged / 1024 + " KB without");
+        }
+
+        // The month text 1.11.26 leaves for a reading (the whole file through JavaScriptSerializer); null when it writes nothing.
+        private static string Legacy(string root, AccountSnapshot reading)
+        {
+            JavaScriptSerializer serializer = new JavaScriptSerializer { MaxJsonLength = Int32.MaxValue };
+            string directory = Path.Combine(root, reading.HistoryKey), accountPath = Path.Combine(directory, "account.json");
+            DateTime observed = reading.RateLimitsObservedAtUtc.ToUniversalTime();
+            if (File.Exists(accountPath) && observed <= serializer.Deserialize<UsageHistoryAccount>(File.ReadAllText(accountPath)).LastUtc) return null;
+            string path = Path.Combine(directory, observed.ToString("yyyy-MM") + ".json");
+            UsageHistoryMonth month = File.Exists(path) ? serializer.Deserialize<UsageHistoryMonth>(File.ReadAllText(path)) :
+                new UsageHistoryMonth { Schema = 1, Key = reading.HistoryKey, Samples = new List<UsageHistorySample>() };
+            UsageHistorySample last = month.Samples.LastOrDefault(), sample = new UsageHistorySample { FirstUtc = observed, LastUtc = observed,
+                Plan = reading.PlanType ?? "", Primary = Quota(reading.Primary), Secondary = Quota(reading.Secondary) };
+            if (last != null && observed <= last.LastUtc) return null;
+            if (last != null && observed - last.LastUtc <= TimeSpan.FromMinutes(2) && last.Plan == sample.Plan &&
+                Same(last.Primary, sample.Primary) && Same(last.Secondary, sample.Secondary)) last.LastUtc = observed;
+            else month.Samples.Add(sample);
+            return serializer.Serialize(month);
+        }
+
+        private static UsageHistoryQuota Quota(RateWindow window)
+        {
+            return window == null ? null : new UsageHistoryQuota { RemainingPercent = window.RemainingPercent, DurationMinutes = window.DurationMinutes,
+                ResetsAtUtc = window.ResetsAt.HasValue ? (DateTime?)window.ResetsAt.Value.ToUniversalTime() : null };
+        }
+
+        private static bool Same(UsageHistoryQuota a, UsageHistoryQuota b)
+        {
+            return a == null || b == null ? a == b : a.RemainingPercent == b.RemainingPercent && a.DurationMinutes == b.DurationMinutes && a.ResetsAtUtc == b.ResetsAtUtc;
+        }
+
+        // A month as 1.11.26 wrote it. Its serializer does not keep one property order, so `orders` rotates them as well.
+        private static string MonthText(string key, DateTime start, int count, bool orders)
+        {
+            List<object> samples = new List<object>();
+            for (int i = 0; i < count; i++)
+            {
+                DateTime time = start.AddSeconds(90 * i);
+                Func<double, int, DateTime?, int, object> quota = (remaining, minutes, reset, shift) => Rotated(orders ? shift : 0,
+                    Pair("RemainingPercent", remaining), Pair("DurationMinutes", minutes), Pair("ResetsAtUtc", reset));
+                samples.Add(Rotated(orders ? i % 5 : 0, Pair("FirstUtc", time), Pair("LastUtc", i % 7 == 0 ? time.AddSeconds(45) : time), Pair("Plan", i < count / 2 ? "plus" : "pro"),
+                    Pair("Primary", i % 11 == 3 ? null : quota(100 - i % 90, 300, start.AddHours(5 * (1 + i / 200)).AddMilliseconds(932), i % 3)),
+                    Pair("Secondary", quota(100 - i % 400 * 0.125, 10080, i % 13 == 5 ? (DateTime?)null : start.AddDays(7 * (1 + i / 400)), (i + 1) % 3))));
+            }
+            return new JavaScriptSerializer { MaxJsonLength = Int32.MaxValue }.Serialize(new Dictionary<string, object> { { "Schema", 1 }, { "Key", key }, { "Samples", samples } });
+        }
+
+        private static KeyValuePair<string, object> Pair(string name, object value) { return new KeyValuePair<string, object>(name, value); }
+
+        private static Dictionary<string, object> Rotated(int shift, params KeyValuePair<string, object>[] members)
+        {
+            Dictionary<string, object> result = new Dictionary<string, object>();
+            for (int i = 0; i < members.Length; i++) result.Add(members[(i + shift) % members.Length].Key, members[(i + shift) % members.Length].Value);
+            return result;
+        }
+
+        // What a file holds, whatever the order of its properties.
+        private static string Content(string json) { return Content(new JavaScriptSerializer { MaxJsonLength = Int32.MaxValue }.DeserializeObject(json)); }
+
+        private static string Content(object value)
+        {
+            Dictionary<string, object> members = value as Dictionary<string, object>;
+            if (members != null) return "{" + String.Join(",", members.OrderBy(m => m.Key, StringComparer.Ordinal).Select(m => m.Key + ":" + Content(m.Value))) + "}";
+            if (value is IEnumerable && !(value is string)) return "[" + String.Join(",", ((IEnumerable)value).Cast<object>().Select(Content)) + "]";
+            if (value is DateTime) return "time " + ((DateTime)value).Ticks;
+            if (value is double) return "double " + ((double)value).ToString("r", CultureInfo.InvariantCulture);
+            return value == null ? "null" : value.GetType().Name + " " + Convert.ToString(value, CultureInfo.InvariantCulture);
+        }
+
+        private static string Text(UsageHistorySample sample)
+        {
+            return sample.FirstUtc.Ticks + " " + sample.FirstUtc.Kind + " " + sample.LastUtc.Ticks + " " + sample.LastUtc.Kind + " " + (sample.Plan ?? "<null>") +
+                " " + Text(sample.Primary) + " " + Text(sample.Secondary);
+        }
+
+        private static string Text(UsageHistoryQuota quota)
+        {
+            return quota == null ? "<null>" : BitConverter.DoubleToInt64Bits(quota.RemainingPercent) + "/" + quota.DurationMinutes + "/" +
+                (quota.ResetsAtUtc.HasValue ? quota.ResetsAtUtc.Value.Ticks + " " + quota.ResetsAtUtc.Value.Kind : "<null>");
+        }
+
+        private static AccountSnapshot Reading(string key, DateTime observed, string plan, double? five, double? week, DateTime? fiveReset, DateTime? weekReset)
+        {
+            return new AccountSnapshot { IsAuthenticated = true, Email = "fixture@example.test", HistoryKey = key, PlanType = plan, RateLimitsObservedAtUtc = observed,
+                Primary = five.HasValue ? new RateWindow { RemainingPercent = five.Value, UsedPercent = 100 - five.Value, DurationMinutes = 300, ResetsAt = fiveReset } : null,
+                Secondary = week.HasValue ? new RateWindow { RemainingPercent = week.Value, UsedPercent = 100 - week.Value, DurationMinutes = 10080, ResetsAt = weekReset } : null };
+        }
+
+        private static bool Throws<T>(Action action) where T : Exception
+        {
+            try { action(); } catch (T) { return true; }
+            return false;
         }
 
         private static void TestChart(Action<string> report)

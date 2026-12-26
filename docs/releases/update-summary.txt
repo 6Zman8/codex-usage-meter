@@ -1,1 +1,1 @@
-The meter uses far less CPU while it runs: GPU and disk usage are now read directly from Windows performance counters instead of WMI.
+The meter needs about a third of the memory and far less CPU: usage history is read in small pieces and the window is drawn without the graphics card.

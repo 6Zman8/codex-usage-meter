@@ -70,6 +70,8 @@ namespace CodexUsageMeter
         public double NetworkSendBytesPerSecond { get; set; }
         public List<NetworkSnapshot> Networks { get; private set; }
         public string Warning { get; set; }
+        // How the history describes these readings, once it was asked.
+        internal SystemHistoryMetrics Metrics { get; set; }
     }
 
     // One instance of a performance counter object, with one value per requested counter; null could not be measured.
@@ -77,88 +79,176 @@ namespace CodexUsageMeter
     {
         public string Name { get; set; }
         public long?[] Values { get; set; }
+        // Taken from the name of a GPU engine once, because a row is used again.
+        internal string GpuAdapter, GpuEngine;
     }
 
     internal delegate List<CounterRow> CounterReader(bool rates, string objectName, params string[] counterNames);
 
-    internal static class PerformanceCounters
+    // PDH_RAW_COUNTER_ITEM_W array in native memory; the names it points to follow in the same block.
+    internal struct RawItems
+    {
+        internal IntPtr Buffer;
+        internal int Count;
+    }
+
+    // The rows of one counter object. A GPU has hundreds of instances and nearly all of them return every second, so their rows and names are used again.
+    internal sealed class CounterRows
+    {
+        internal delegate long? Calculation(int column, IntPtr before, IntPtr now);
+
+        private sealed class Instance
+        {
+            internal string Name;
+            internal CounterRow Row;
+            // The instance listed after this one last time.
+            internal Instance Next;
+            internal IntPtr Before;
+            internal int Listed, Measured;
+        }
+
+        internal static readonly int ItemSize = Marshal.SizeOf(typeof(PerformanceCounters.RawItem));
+        internal static readonly int ValueOffset = Marshal.OffsetOf(typeof(PerformanceCounters.RawItem), "Value").ToInt32();
+        private const int Equal = 2;
+        private readonly int _columns;
+        private readonly Dictionary<string, Instance> _instances = new Dictionary<string, Instance>(StringComparer.OrdinalIgnoreCase);
+        private readonly Instance _first = new Instance();
+        private readonly List<CounterRow> _rows = new List<CounterRow>();
+        private int _pass;
+
+        internal CounterRows(int columns) { _columns = columns; }
+        internal int Columns { get { return _columns; } }
+
+        // The rows stay valid until the next call.
+        internal List<CounterRow> Update(RawItems[] earlier, RawItems[] latest, Calculation calculate)
+        {
+            _rows.Clear();
+            int listed = ++_pass, known = 0;
+            Instance last = _first;
+            for (int index = 0; index < latest[0].Count; index++)
+            {
+                last = Find(latest[0], index, last);
+                if (last.Listed != listed) known++;
+                // Of equal names every one has a row, and the last row has the values.
+                if (last.Listed == listed || last.Row == null || last.Row.Name != last.Name) last.Row = new CounterRow { Name = last.Name, Values = new long?[_columns] };
+                else Array.Clear(last.Row.Values, 0, _columns);
+                last.Listed = listed;
+                _rows.Add(last.Row);
+            }
+            for (int column = 0; column < _columns; column++)
+            {
+                int measured = ++_pass;
+                last = _first;
+                for (int index = 0; index < earlier[column].Count; index++)
+                {
+                    last = Find(earlier[column], index, last);
+                    last.Before = Value(earlier[column], index);
+                    last.Measured = measured;
+                }
+                last = _first;
+                for (int index = 0; index < latest[column].Count; index++)
+                {
+                    last = Find(latest[column], index, last);
+                    if (last.Listed != listed || last.Measured != measured) continue;
+                    long? value = calculate(column, last.Before, Value(latest[column], index));
+                    if (value != null) last.Row.Values[column] = value;
+                }
+            }
+            if (_instances.Count > known) Forget(listed);
+            return _rows;
+        }
+
+        // Windows keeps the order of the instances, so a name is only read where the list differs from the last one.
+        private Instance Find(RawItems items, int index, Instance last)
+        {
+            IntPtr name = Marshal.ReadIntPtr(items.Buffer, index * ItemSize);
+            Instance next = last.Next;
+            if (next != null && CompareStringOrdinal(name, -1, next.Name, -1, false) == Equal) return next;
+            string text = Marshal.PtrToStringUni(name);
+            if (!_instances.TryGetValue(text, out next)) _instances.Add(text, next = new Instance());
+            if (next.Name != text) next.Name = text;
+            last.Next = next;
+            return next;
+        }
+
+        private static IntPtr Value(RawItems items, int index) { return IntPtr.Add(items.Buffer, index * ItemSize + ValueOffset); }
+
+        private void Forget(int listed)
+        {
+            foreach (KeyValuePair<string, Instance> entry in new List<KeyValuePair<string, Instance>>(_instances))
+            {
+                if (entry.Value.Listed == listed) continue;
+                _instances.Remove(entry.Key);
+                // Another instance may still point here; without a name it is not found again.
+                entry.Value.Name = null;
+                entry.Value.Next = null;
+            }
+        }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+        private static extern int CompareStringOrdinal(IntPtr left, int leftLength, string right, int rightLength, bool ignoreCase);
+    }
+
+    internal sealed class PerformanceCounters
     {
         private const uint NoData = 0x800007D5;
         private const uint MoreData = 0x800007D2;
         // PDH_FMT_LARGE | PDH_FMT_NOCAP100: whole numbers rounded down and not cut at 100, as WMI's formatted classes give them.
         private const uint WholeUncapped = 0x8400;
+        private readonly Dictionary<string, CounterRows> _objects = new Dictionary<string, CounterRows>();
 
-        internal static List<CounterRow> Read(bool rates, string objectName, params string[] counterNames)
+        // The rows of an object stay valid until it is read again.
+        internal List<CounterRow> Read(bool rates, string objectName, params string[] counterNames)
         {
-            List<CounterRow> rows = new List<CounterRow>();
+            IntPtr[] counters = new IntPtr[counterNames.Length];
+            RawItems[] earlier = new RawItems[counters.Length];
+            RawItems[] latest = rates ? new RawItems[counters.Length] : earlier;
             IntPtr query;
             Check(PdhOpenQuery(null, IntPtr.Zero, out query));
             try
             {
-                IntPtr[] counters = new IntPtr[counterNames.Length];
                 for (int index = 0; index < counters.Length; index++)
                     Check(PdhAddEnglishCounter(query, "\\" + objectName + "(*)\\" + counterNames[index], IntPtr.Zero, out counters[index]));
-                if (!Collect(query)) return rows;
-                List<KeyValuePair<string, RawValue>>[] latest = Array.ConvertAll(counters, ReadRaw);
-                List<KeyValuePair<string, RawValue>>[] earlier = latest;
+                if (!Collect(query)) return new List<CounterRow>();
+                ReadRaw(counters, earlier);
                 if (rates)
                 {
                     // A rate needs two samples. WMI's formatted classes take theirs a quarter of a second apart too.
                     Thread.Sleep(250);
-                    if (!Collect(query)) return rows;
-                    latest = Array.ConvertAll(counters, ReadRaw);
+                    if (!Collect(query)) return new List<CounterRow>();
+                    ReadRaw(counters, latest);
                 }
-                Dictionary<string, CounterRow> byName = new Dictionary<string, CounterRow>(StringComparer.OrdinalIgnoreCase);
-                foreach (KeyValuePair<string, RawValue> item in latest[0])
+                CounterRows rows;
+                if (!_objects.TryGetValue(objectName, out rows) || rows.Columns != counters.Length) _objects[objectName] = rows = new CounterRows(counters.Length);
+                // Each instance is calculated by itself: PdhGetFormattedCounterArray fails for the whole list when the instance it puts first is new.
+                return rows.Update(earlier, latest, delegate(int column, IntPtr before, IntPtr now)
                 {
-                    CounterRow row = new CounterRow { Name = item.Key, Values = new long?[counters.Length] };
-                    rows.Add(row);
-                    byName[item.Key] = row;
-                }
-                for (int index = 0; index < counters.Length; index++) Calculate(counters[index], index, earlier[index], latest[index], byName);
-                return rows;
+                    WholeValue result;
+                    // Status 0 is valid data and 1 new data.
+                    return PdhCalculateCounterFromRawValue(counters[column], WholeUncapped, now, before, out result) == 0 && result.Status <= 1 ? result.Value : (long?)null;
+                });
             }
-            finally { PdhCloseQuery(query); }
-        }
-
-        // Each instance is calculated by itself: PdhGetFormattedCounterArray fails for the whole list when the instance it puts first is new.
-        private static void Calculate(IntPtr counter, int column, List<KeyValuePair<string, RawValue>> earlier, List<KeyValuePair<string, RawValue>> latest, Dictionary<string, CounterRow> rows)
-        {
-            Dictionary<string, RawValue> previous = new Dictionary<string, RawValue>(StringComparer.OrdinalIgnoreCase);
-            foreach (KeyValuePair<string, RawValue> item in earlier) previous[item.Key] = item.Value;
-            foreach (KeyValuePair<string, RawValue> item in latest)
+            finally
             {
-                CounterRow row;
-                RawValue before;
-                if (!rows.TryGetValue(item.Key, out row) || !previous.TryGetValue(item.Key, out before)) continue;
-                RawValue now = item.Value;
-                WholeValue result;
-                // Status 0 is valid data and 1 new data.
-                if (PdhCalculateCounterFromRawValue(counter, WholeUncapped, ref now, ref before, out result) == 0 && result.Status <= 1) row.Values[column] = result.Value;
+                PdhCloseQuery(query);
+                foreach (RawItems items in earlier) Marshal.FreeHGlobal(items.Buffer);
+                if (rates) foreach (RawItems items in latest) Marshal.FreeHGlobal(items.Buffer);
             }
         }
 
-        private static List<KeyValuePair<string, RawValue>> ReadRaw(IntPtr counter)
+        private static void ReadRaw(IntPtr[] counters, RawItems[] items)
         {
-            List<KeyValuePair<string, RawValue>> values = new List<KeyValuePair<string, RawValue>>();
-            uint size = 0;
-            uint count;
-            uint status = PdhGetRawCounterArray(counter, ref size, out count, IntPtr.Zero);
-            if (status == 0 || status == NoData) return values;
-            if (status != MoreData) Check(status);
-            IntPtr buffer = Marshal.AllocHGlobal((int)size);
-            try
+            for (int index = 0; index < counters.Length; index++)
             {
-                Check(PdhGetRawCounterArray(counter, ref size, out count, buffer));
-                int itemSize = Marshal.SizeOf(typeof(RawItem));
-                for (int index = 0; index < count; index++)
-                {
-                    RawItem item = (RawItem)Marshal.PtrToStructure(IntPtr.Add(buffer, index * itemSize), typeof(RawItem));
-                    values.Add(new KeyValuePair<string, RawValue>(Marshal.PtrToStringUni(item.Name), item.Value));
-                }
+                uint size = 0;
+                uint count;
+                uint status = PdhGetRawCounterArray(counters[index], ref size, out count, IntPtr.Zero);
+                if (status == 0 || status == NoData) continue;
+                if (status != MoreData) Check(status);
+                items[index].Buffer = Marshal.AllocHGlobal((int)size);
+                Check(PdhGetRawCounterArray(counters[index], ref size, out count, items[index].Buffer));
+                items[index].Count = (int)count;
             }
-            finally { Marshal.FreeHGlobal(buffer); }
-            return values;
         }
 
         // False when the object exists but has no instance now.
@@ -177,10 +267,10 @@ namespace CodexUsageMeter
 
         // PDH_RAW_COUNTER, PDH_RAW_COUNTER_ITEM_W and the whole-number form of PDH_FMT_COUNTERVALUE.
         [StructLayout(LayoutKind.Sequential)]
-        private struct RawValue { public uint Status; public uint TimeLow; public uint TimeHigh; public long First; public long Second; public uint MultiCount; }
+        internal struct RawValue { public uint Status; public uint TimeLow; public uint TimeHigh; public long First; public long Second; public uint MultiCount; }
 
         [StructLayout(LayoutKind.Sequential)]
-        private struct RawItem { public IntPtr Name; public RawValue Value; }
+        internal struct RawItem { public IntPtr Name; public RawValue Value; }
 
         [StructLayout(LayoutKind.Sequential)]
         private struct WholeValue { public uint Status; public long Value; }
@@ -199,7 +289,7 @@ namespace CodexUsageMeter
         private static extern uint PdhGetRawCounterArray(IntPtr counter, ref uint size, out uint count, IntPtr buffer);
 
         [DllImport("pdh.dll")]
-        private static extern uint PdhCalculateCounterFromRawValue(IntPtr counter, uint format, ref RawValue now, ref RawValue before, out WholeValue result);
+        private static extern uint PdhCalculateCounterFromRawValue(IntPtr counter, uint format, IntPtr now, IntPtr before, out WholeValue result);
 
         [DllImport("pdh.dll")]
         private static extern uint PdhCloseQuery(IntPtr query);
@@ -232,7 +322,7 @@ namespace CodexUsageMeter
         private ulong _previousKernel;
         private ulong _previousUser;
 
-        public SystemMonitor() : this(PerformanceCounters.Read, LoadDiskDescriptors(), LoadGpuDescriptors()) { }
+        public SystemMonitor() : this(new PerformanceCounters().Read, LoadDiskDescriptors(), LoadGpuDescriptors()) { }
 
         internal SystemMonitor(CounterReader readCounters, Dictionary<int, DiskDescriptor> diskDescriptors, List<GpuDescriptor> gpuDescriptors)
         {
@@ -336,9 +426,17 @@ namespace CodexUsageMeter
             HashSet<string> measuredAdapters = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (CounterRow item in _readCounters(true, "GPU Engine", "Utilization Percentage"))
             {
-                string adapterKey = GetGpuAdapterKey(item.Name);
-                string engineKey = GetGpuEngineKey(item.Name);
-                if (String.IsNullOrWhiteSpace(adapterKey) || String.IsNullOrWhiteSpace(engineKey)) continue;
+                if (item.GpuEngine == null)
+                {
+                    string adapterName = GetGpuAdapterKey(item.Name);
+                    string engineName = GetGpuEngineKey(item.Name);
+                    if (String.IsNullOrWhiteSpace(adapterName) || String.IsNullOrWhiteSpace(engineName)) continue;
+                    // Hundreds of rows share a few names.
+                    item.GpuAdapter = String.Intern(adapterName);
+                    item.GpuEngine = String.Intern(engineName);
+                }
+                string adapterKey = item.GpuAdapter;
+                string engineKey = item.GpuEngine;
                 if (item.Values[0] != null) measuredAdapters.Add(adapterKey);
                 Dictionary<string, double> engines;
                 if (!adapterEngines.TryGetValue(adapterKey, out engines))

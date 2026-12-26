@@ -8,6 +8,7 @@ using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Shapes;
+using System.Windows.Threading;
 
 namespace CodexUsageMeter
 {
@@ -318,6 +319,8 @@ namespace CodexUsageMeter
         {
             LayoutTile tile = _tiles[compact ? 1 : 0, slot];
             if (tile.History == null) return;
+            // A usage history leaves tens of megabytes behind. Nothing else here allocates enough to have them collected soon.
+            if (tile.History is UsageHistoryView) tile.Surface.Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, new Action(GC.Collect));
             tile.Surface.Children.Remove(tile.History); tile.History = null;
             tile.Content.Visibility = tile.HeaderHost.Visibility = Visibility.Visible; _panels[compact ? 1 : 0].InvalidateMeasure();
         }

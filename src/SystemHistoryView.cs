@@ -78,6 +78,13 @@ namespace CodexUsageMeter
             if (metric != null) Spans.Add(new Span { Start = Text.Length, End = Text.Length + text.Length, Metric = metric });
             Text += text; return this;
         }
+        internal bool Same(ReadingText other)
+        {
+            if (Text != other.Text || Spans.Count != other.Spans.Count) return false;
+            for (int n = 0; n < Spans.Count; n++)
+                if (Spans[n].Start != other.Spans[n].Start || Spans[n].End != other.Spans[n].End || Spans[n].Metric != other.Spans[n].Metric) return false;
+            return true;
+        }
     }
     // One trimmed text line with a history target over each reading that is actually visible in it.
     internal sealed class ReadingLine : Panel
@@ -88,6 +95,8 @@ namespace CodexUsageMeter
         internal ReadingLine(TextBlock text, Style style) { _text = text; _style = style; text.IsHitTestVisible = false; Children.Add(text); }
         internal void Show(ReadingText value)
         {
+            // Placing the targets measures the text several times.
+            if (value.Same(_value)) return;
             _value = value; _text.Text = value.Text;
             while (Children.Count <= value.Spans.Count) Children.Add(new HistoryTarget(_style, 4) { Padding = new Thickness(-3, -1, -3, -1) });
             InvalidateArrange();
@@ -100,7 +109,8 @@ namespace CodexUsageMeter
         protected override Size ArrangeOverride(Size finalSize)
         {
             _text.Arrange(new Rect(finalSize));
-            bool trimmed = TextWidth(_value.Text) > finalSize.Width + 0.5;
+            double full = TextWidth(_value.Text);
+            bool trimmed = full > finalSize.Width + 0.5;
             double visible = trimmed ? finalSize.Width - TextWidth("…") : finalSize.Width;
             for (int i = 1; i < Children.Count; i++)
             {
@@ -109,7 +119,7 @@ namespace CodexUsageMeter
                 if (i <= _value.Spans.Count)
                 {
                     ReadingText.Span span = _value.Spans[i - 1];
-                    double left = TextWidth(_value.Text.Substring(0, span.Start)), right = Math.Min(finalSize.Width, TextWidth(_value.Text.Substring(0, span.End)));
+                    double left = span.Start == 0 ? 0 : TextWidth(_value.Text.Substring(0, span.Start)), right = Math.Min(finalSize.Width, span.End == _value.Text.Length ? full : TextWidth(_value.Text.Substring(0, span.End)));
                     if (left + 1 < visible) { metric = span.Metric; bounds = new Rect(left, 0, right - left, finalSize.Height); }
                 }
                 target.Show(metric); target.Arrange(bounds);
@@ -158,7 +168,7 @@ namespace CodexUsageMeter
             DockPanel.SetDock(legend, Dock.Bottom); root.Children.Add(legend);
             DockPanel.SetDock(_metric, Dock.Top); root.Children.Add(_metric);
             root.Children.Add(Chart); Content = root;
-            _metric.SelectionChanged += delegate { if (!_loading) { Remember(); Render(); } };
+            _metric.SelectionChanged += delegate { if (!_loading) { Remember(); Render(_store.Read(_clock())); } };
             _metric.DropDownClosed += delegate { Reload(); };
             Chart.HoverChanged += delegate {
                 string text = Chart.HoverText;
@@ -188,9 +198,11 @@ namespace CodexUsageMeter
         private void Remember() { if (SelectedKey != null) _wanted = SelectedKey; }
         internal override void Reload()
         {
+            var samples = _store.Read(_clock());
             if (!_metric.IsDropDownOpen)
             {
-                var metrics = _store.Read(_clock()).SelectMany(s => s.Metrics.Values).GroupBy(m => m.Key).Select(g => g.Last()).ToArray();
+                // Neighbours nearly always share their metrics.
+                var metrics = samples.Where((s, i) => i == 0 || s.Metrics != samples[i - 1].Metrics).SelectMany(s => s.Metrics.Values).GroupBy(m => m.Key).Select(g => g.Last()).ToArray();
                 var current = _metric.Items.Cast<SystemHistoryMetric>().ToArray();
                 if (current.Length != metrics.Length || current.Where((m, i) =>
                     m.Key != metrics[i].Key || m.Label != metrics[i].Label || m.Unit != metrics[i].Unit).Any())
@@ -202,11 +214,11 @@ namespace CodexUsageMeter
                     Remember();
                 }
             }
-            Render();
+            Render(samples);
         }
-        private void Render()
+        private void Render(List<SystemHistorySample> samples)
         {
-            Chart.SetSamples(_store.Read(_clock()), _metric.SelectedItem as SystemHistoryMetric, _clock());
+            Chart.SetSamples(samples, _metric.SelectedItem as SystemHistoryMetric, _clock());
         }
     }
     internal sealed class SystemHistoryChart : FrameworkElement
@@ -228,6 +240,8 @@ namespace CodexUsageMeter
         internal event Action HoverChanged;
         private List<bool> _breakBefore = new List<bool>(), _breakAfter = new List<bool>();
         private double? _hoverX;
+        // The size the current geometry was built for.
+        private Size _built = Size.Empty;
         private string _announced;
         private static readonly Typeface Face = new Typeface("Segoe UI");
         private static readonly Brush PanelFill = Solid(Color.FromRgb(0x18, 0x1A, 0x20)), PanelBorder = Solid(Color.FromRgb(0x2E, 0x32, 0x3B)), AxisText = Solid(Color.FromRgb(0x94, 0xA3, 0xB8));
@@ -272,6 +286,7 @@ namespace CodexUsageMeter
         protected override void OnMouseLeave(MouseEventArgs e) { base.OnMouseLeave(e); SetHover(null); }
         internal void BuildGeometry(Size size)
         {
+            _built = size;
             Plot = new Rect(52, 22, Math.Max(1, size.Width - 68), Math.Max(1, size.Height - 48));
             var visible = _samples.Where(s => s.Time >= Start && s.Time <= End).ToArray();
             Maximum = _metric != null && _metric.Unit == "%" ? 100 : Math.Max(1,
@@ -286,8 +301,9 @@ namespace CodexUsageMeter
             }
             Segments = new List<List<Point>>(); Markers = new List<Point>();
             _breakBefore = new List<bool>(); _breakAfter = new List<bool>();
-            var observed = new List<KeyValuePair<SystemHistorySample, double>>();
-            var points = new List<Point>();
+            HoverSample = null; HoverText = null;
+            bool hovering = _hoverX.HasValue && _hoverX.Value >= Plot.Left && _hoverX.Value <= Plot.Right;
+            double hovered = 0;
             List<Point> segment = null; DateTime? previous = null; bool gap = false;
             foreach (var s in visible)
             {
@@ -301,7 +317,9 @@ namespace CodexUsageMeter
                 }
                 var point = new Point(Plot.Left + (s.Time - Start).TotalSeconds / 1800 * Plot.Width,
                     Plot.Bottom - Math.Max(0, Math.Min(Maximum, value.Value)) / Maximum * Plot.Height);
-                segment.Add(point); points.Add(point); observed.Add(new KeyValuePair<SystemHistorySample, double>(s, value.Value));
+                segment.Add(point);
+                if (hovering && (HoverSample == null || Math.Abs(point.X - _hoverX.Value) < Math.Abs(HoverPoint.X - _hoverX.Value)))
+                { HoverSample = s; HoverPoint = point; hovered = value.Value; }
                 previous = s.Time;
             }
             // A line that stops short of "now" is cut as well: the collector missed ticks since.
@@ -315,15 +333,8 @@ namespace CodexUsageMeter
                     if (_breakAfter[i]) Markers.Add(Segments[i][Segments[i].Count - 1]);
                 }
             }
-            HoverSample = null; HoverText = null;
-            if (_hoverX.HasValue && observed.Count > 0 && _hoverX.Value >= Plot.Left && _hoverX.Value <= Plot.Right)
-            {
-                int nearest = 0;
-                for (int i = 1; i < points.Count; i++)
-                    if (Math.Abs(points[i].X - _hoverX.Value) < Math.Abs(points[nearest].X - _hoverX.Value)) nearest = i;
-                HoverSample = observed[nearest].Key; HoverPoint = points[nearest];
-                HoverText = HoverSample.Time.ToLocalTime().ToString("HH:mm:ss", CultureInfo.InvariantCulture) + " · " + _metric.Label + " " + Format(observed[nearest].Value, _metric.Unit);
-            }
+            if (HoverSample != null)
+                HoverText = HoverSample.Time.ToLocalTime().ToString("HH:mm:ss", CultureInfo.InvariantCulture) + " · " + _metric.Label + " " + Format(hovered, _metric.Unit);
         }
         private void Cut(List<Point> segment)
         {
@@ -342,8 +353,7 @@ namespace CodexUsageMeter
         }
         private double? Value(SystemHistorySample sample)
         {
-            double? value;
-            return _metric != null && sample.Values.TryGetValue(_metric.Key, out value) ? value : null;
+            return _metric == null ? null : sample.Values[_metric.Key];
         }
         private FormattedText Label(string text, Brush brush, double size)
         {
@@ -352,7 +362,7 @@ namespace CodexUsageMeter
         private void Text(DrawingContext dc, string text, Point point) { dc.DrawText(Label(text, AxisText, 10.5), point); }
         protected override void OnRender(DrawingContext dc)
         {
-            base.OnRender(dc); BuildGeometry(RenderSize);
+            base.OnRender(dc); if (_built != RenderSize) BuildGeometry(RenderSize);
             // 1px border = the panel in the border color with the panel color inset by one pixel.
             dc.DrawRoundedRectangle(PanelBorder, null, new Rect(RenderSize), 8, 8);
             if (RenderSize.Width > 2 && RenderSize.Height > 2)
@@ -379,7 +389,7 @@ namespace CodexUsageMeter
             using (StreamGeometryContext fillContext = fill.Open())
                 foreach (var segment in Segments.Where(s => s.Count > 1))
                 {
-                    strokeContext.BeginFigure(segment[0], false, false); strokeContext.PolyLineTo(segment.Skip(1).ToList(), true, true);
+                    strokeContext.BeginFigure(segment[0], false, false); strokeContext.PolyLineTo(segment.GetRange(1, segment.Count - 1), true, true);
                     fillContext.BeginFigure(new Point(segment[0].X, Plot.Bottom), true, true);
                     fillContext.PolyLineTo(segment, false, false); fillContext.LineTo(new Point(segment[segment.Count - 1].X, Plot.Bottom), false, false);
                 }

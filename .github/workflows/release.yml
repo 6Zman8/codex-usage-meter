@@ -77,7 +77,8 @@ jobs:
         shell: pwsh
         run: |
           $test = Start-Process -FilePath '.\bin\CodexUsageMeter.exe' -ArgumentList '--usage-history-self-test usage-history-self-test.txt' -WindowStyle Hidden -PassThru
-          if (-not $test.WaitForExit(30000)) {
+          # It took 17 s here before v1.11.27 added its storage checks (21 s locally with them).
+          if (-not $test.WaitForExit(120000)) {
             throw 'Usage history verification timed out'
           }
           Get-Content -LiteralPath '.\usage-history-self-test.txt'
