@@ -162,6 +162,7 @@ $arguments += @(
     (Join-Path $sourceRoot 'ProcessLifetimeTests.cs'),
     (Join-Path $sourceRoot 'CodexClient.cs'),
     (Join-Path $sourceRoot 'SystemMonitor.cs'),
+    (Join-Path $sourceRoot 'SystemMonitorRegressionTests.cs'),
     (Join-Path $sourceRoot 'SystemHistory.cs'),
     (Join-Path $sourceRoot 'SystemHistoryView.cs'),
     (Join-Path $sourceRoot 'SystemHistoryRegressionTests.cs'),

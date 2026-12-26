@@ -115,6 +115,7 @@ namespace CodexUsageMeter
             VerifyEscapeAndTypography(now);
             VerifyMissingMetric();
             LayoutRegressionTests.VerifyReadingHistory(log, testRoot);
+            SystemMonitorRegressionTests.Run(log);
             log("PASS system history: graph coordinates, fixed axis, gaps, structured availability, all device metrics, Korean labels, return action, restart and bounds");
             log("PASS system history chart: semantic colors, gap-only dots, line/area/background pixels, hover snap with guide, highlight and live badge, Esc return, Segoe UI header");
         }

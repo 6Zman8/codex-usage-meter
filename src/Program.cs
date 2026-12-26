@@ -25,8 +25,8 @@ using Forms = System.Windows.Forms;
 
 [assembly: AssemblyTitle("Codex Usage Meter")]
 [assembly: AssemblyProduct("Codex Usage Meter")]
-[assembly: AssemblyVersion("1.11.25.0")]
-[assembly: AssemblyFileVersion("1.11.25.0")]
+[assembly: AssemblyVersion("1.11.26.0")]
+[assembly: AssemblyFileVersion("1.11.26.0")]
 
 namespace CodexUsageMeter
 {
@@ -5078,6 +5078,7 @@ namespace CodexUsageMeter
                 AccountSwitcherSelfTest.Run();
                 lines.Add("PASS account switcher: Codex-only targeting, stop-before-auth, and restart-after-auth checks enabled");
 
+                SystemMonitorRegressionTests.Run(lines.Add);
                 SystemMonitor monitor = new SystemMonitor();
                 monitor.SampleAsync().GetAwaiter().GetResult();
                 Thread.Sleep(1100);

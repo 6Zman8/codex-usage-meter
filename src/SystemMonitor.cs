@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Management;
 using System.Net.NetworkInformation;
 using System.Runtime.InteropServices;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace CodexUsageMeter
@@ -71,22 +72,156 @@ namespace CodexUsageMeter
         public string Warning { get; set; }
     }
 
+    // One instance of a performance counter object, with one value per requested counter; null could not be measured.
+    internal sealed class CounterRow
+    {
+        public string Name { get; set; }
+        public long?[] Values { get; set; }
+    }
+
+    internal delegate List<CounterRow> CounterReader(bool rates, string objectName, params string[] counterNames);
+
+    internal static class PerformanceCounters
+    {
+        private const uint NoData = 0x800007D5;
+        private const uint MoreData = 0x800007D2;
+        // PDH_FMT_LARGE | PDH_FMT_NOCAP100: whole numbers rounded down and not cut at 100, as WMI's formatted classes give them.
+        private const uint WholeUncapped = 0x8400;
+
+        internal static List<CounterRow> Read(bool rates, string objectName, params string[] counterNames)
+        {
+            List<CounterRow> rows = new List<CounterRow>();
+            IntPtr query;
+            Check(PdhOpenQuery(null, IntPtr.Zero, out query));
+            try
+            {
+                IntPtr[] counters = new IntPtr[counterNames.Length];
+                for (int index = 0; index < counters.Length; index++)
+                    Check(PdhAddEnglishCounter(query, "\\" + objectName + "(*)\\" + counterNames[index], IntPtr.Zero, out counters[index]));
+                if (!Collect(query)) return rows;
+                List<KeyValuePair<string, RawValue>>[] latest = Array.ConvertAll(counters, ReadRaw);
+                List<KeyValuePair<string, RawValue>>[] earlier = latest;
+                if (rates)
+                {
+                    // A rate needs two samples. WMI's formatted classes take theirs a quarter of a second apart too.
+                    Thread.Sleep(250);
+                    if (!Collect(query)) return rows;
+                    latest = Array.ConvertAll(counters, ReadRaw);
+                }
+                Dictionary<string, CounterRow> byName = new Dictionary<string, CounterRow>(StringComparer.OrdinalIgnoreCase);
+                foreach (KeyValuePair<string, RawValue> item in latest[0])
+                {
+                    CounterRow row = new CounterRow { Name = item.Key, Values = new long?[counters.Length] };
+                    rows.Add(row);
+                    byName[item.Key] = row;
+                }
+                for (int index = 0; index < counters.Length; index++) Calculate(counters[index], index, earlier[index], latest[index], byName);
+                return rows;
+            }
+            finally { PdhCloseQuery(query); }
+        }
+
+        // Each instance is calculated by itself: PdhGetFormattedCounterArray fails for the whole list when the instance it puts first is new.
+        private static void Calculate(IntPtr counter, int column, List<KeyValuePair<string, RawValue>> earlier, List<KeyValuePair<string, RawValue>> latest, Dictionary<string, CounterRow> rows)
+        {
+            Dictionary<string, RawValue> previous = new Dictionary<string, RawValue>(StringComparer.OrdinalIgnoreCase);
+            foreach (KeyValuePair<string, RawValue> item in earlier) previous[item.Key] = item.Value;
+            foreach (KeyValuePair<string, RawValue> item in latest)
+            {
+                CounterRow row;
+                RawValue before;
+                if (!rows.TryGetValue(item.Key, out row) || !previous.TryGetValue(item.Key, out before)) continue;
+                RawValue now = item.Value;
+                WholeValue result;
+                // Status 0 is valid data and 1 new data.
+                if (PdhCalculateCounterFromRawValue(counter, WholeUncapped, ref now, ref before, out result) == 0 && result.Status <= 1) row.Values[column] = result.Value;
+            }
+        }
+
+        private static List<KeyValuePair<string, RawValue>> ReadRaw(IntPtr counter)
+        {
+            List<KeyValuePair<string, RawValue>> values = new List<KeyValuePair<string, RawValue>>();
+            uint size = 0;
+            uint count;
+            uint status = PdhGetRawCounterArray(counter, ref size, out count, IntPtr.Zero);
+            if (status == 0 || status == NoData) return values;
+            if (status != MoreData) Check(status);
+            IntPtr buffer = Marshal.AllocHGlobal((int)size);
+            try
+            {
+                Check(PdhGetRawCounterArray(counter, ref size, out count, buffer));
+                int itemSize = Marshal.SizeOf(typeof(RawItem));
+                for (int index = 0; index < count; index++)
+                {
+                    RawItem item = (RawItem)Marshal.PtrToStructure(IntPtr.Add(buffer, index * itemSize), typeof(RawItem));
+                    values.Add(new KeyValuePair<string, RawValue>(Marshal.PtrToStringUni(item.Name), item.Value));
+                }
+            }
+            finally { Marshal.FreeHGlobal(buffer); }
+            return values;
+        }
+
+        // False when the object exists but has no instance now.
+        private static bool Collect(IntPtr query)
+        {
+            uint status = PdhCollectQueryData(query);
+            if (status == NoData) return false;
+            Check(status);
+            return true;
+        }
+
+        private static void Check(uint status)
+        {
+            if (status != 0) throw new InvalidOperationException("PDH 0x" + status.ToString("X8"));
+        }
+
+        // PDH_RAW_COUNTER, PDH_RAW_COUNTER_ITEM_W and the whole-number form of PDH_FMT_COUNTERVALUE.
+        [StructLayout(LayoutKind.Sequential)]
+        private struct RawValue { public uint Status; public uint TimeLow; public uint TimeHigh; public long First; public long Second; public uint MultiCount; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct RawItem { public IntPtr Name; public RawValue Value; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct WholeValue { public uint Status; public long Value; }
+
+        [DllImport("pdh.dll", CharSet = CharSet.Unicode)]
+        private static extern uint PdhOpenQuery(string dataSource, IntPtr userData, out IntPtr query);
+
+        // Counter names follow the Windows language; only this function takes the English ones everywhere.
+        [DllImport("pdh.dll", CharSet = CharSet.Unicode)]
+        private static extern uint PdhAddEnglishCounter(IntPtr query, string path, IntPtr userData, out IntPtr counter);
+
+        [DllImport("pdh.dll")]
+        private static extern uint PdhCollectQueryData(IntPtr query);
+
+        [DllImport("pdh.dll", CharSet = CharSet.Unicode)]
+        private static extern uint PdhGetRawCounterArray(IntPtr counter, ref uint size, out uint count, IntPtr buffer);
+
+        [DllImport("pdh.dll")]
+        private static extern uint PdhCalculateCounterFromRawValue(IntPtr counter, uint format, ref RawValue now, ref RawValue before, out WholeValue result);
+
+        [DllImport("pdh.dll")]
+        private static extern uint PdhCloseQuery(IntPtr query);
+    }
+
     internal sealed class SystemMonitor
     {
-        private sealed class DiskDescriptor
+        internal sealed class DiskDescriptor
         {
             public string Model;
             public string Media;
             public ulong Size;
         }
 
-        private sealed class GpuDescriptor
+        internal sealed class GpuDescriptor
         {
             public string DeviceId;
             public string Name;
         }
 
         private readonly object _sampleLock;
+        private readonly CounterReader _readCounters;
         private readonly Stopwatch _networkClock;
         private readonly Dictionary<string, long> _previousNetworkReceived;
         private readonly Dictionary<string, long> _previousNetworkSent;
@@ -97,14 +232,17 @@ namespace CodexUsageMeter
         private ulong _previousKernel;
         private ulong _previousUser;
 
-        public SystemMonitor()
+        public SystemMonitor() : this(PerformanceCounters.Read, LoadDiskDescriptors(), LoadGpuDescriptors()) { }
+
+        internal SystemMonitor(CounterReader readCounters, Dictionary<int, DiskDescriptor> diskDescriptors, List<GpuDescriptor> gpuDescriptors)
         {
             _sampleLock = new object();
+            _readCounters = readCounters;
             _networkClock = Stopwatch.StartNew();
             _previousNetworkReceived = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
             _previousNetworkSent = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
-            _diskDescriptors = LoadDiskDescriptors();
-            _gpuDescriptors = LoadGpuDescriptors();
+            _diskDescriptors = diskDescriptors;
+            _gpuDescriptors = gpuDescriptors;
             _physicalNetworkIds = LoadPhysicalNetworkIds();
         }
 
@@ -165,34 +303,26 @@ namespace CodexUsageMeter
 
         private void ReadDisk(SystemSnapshot snapshot)
         {
-            using (ManagementObjectSearcher searcher = new ManagementObjectSearcher(
-                "root\\CIMV2",
-                "SELECT Name,PercentDiskTime,DiskReadBytesPersec,DiskWriteBytesPersec FROM Win32_PerfFormattedData_PerfDisk_PhysicalDisk"))
+            foreach (CounterRow item in _readCounters(true, "PhysicalDisk", "% Disk Time", "Disk Read Bytes/sec", "Disk Write Bytes/sec"))
             {
-                foreach (ManagementObject item in searcher.Get())
-                {
-                    using (item)
-                    {
-                        string instanceName = Convert.ToString(item["Name"]);
-                        if (String.IsNullOrWhiteSpace(instanceName) || String.Equals(instanceName, "_Total", StringComparison.OrdinalIgnoreCase)) continue;
-                        int index = ParseLeadingInteger(instanceName);
-                        DiskDescriptor descriptor;
-                        _diskDescriptors.TryGetValue(index, out descriptor);
-                        DiskSnapshot disk = new DiskSnapshot();
-                        disk.Index = index;
-                        disk.Key = "disk:" + index.ToString();
-                        disk.Name = FormatDiskName(instanceName);
-                        disk.Detail = FormatDiskDetail(descriptor);
-                        disk.Percent = Clamp(SafeDouble(item["PercentDiskTime"]));
-                        disk.ReadBytesPerSecond = Math.Max(0.0, SafeDouble(item["DiskReadBytesPersec"]));
-                        disk.WriteBytesPerSecond = Math.Max(0.0, SafeDouble(item["DiskWriteBytesPersec"]));
-                        disk.Available = item["PercentDiskTime"] != null && item["DiskReadBytesPersec"] != null && item["DiskWriteBytesPersec"] != null;
-                        snapshot.Disks.Add(disk);
-                        snapshot.DiskPercent = Math.Max(snapshot.DiskPercent, disk.Percent);
-                        snapshot.DiskReadBytesPerSecond += disk.ReadBytesPerSecond;
-                        snapshot.DiskWriteBytesPerSecond += disk.WriteBytesPerSecond;
-                    }
-                }
+                string instanceName = item.Name;
+                if (String.IsNullOrWhiteSpace(instanceName) || String.Equals(instanceName, "_Total", StringComparison.OrdinalIgnoreCase)) continue;
+                int index = ParseLeadingInteger(instanceName);
+                DiskDescriptor descriptor;
+                _diskDescriptors.TryGetValue(index, out descriptor);
+                DiskSnapshot disk = new DiskSnapshot();
+                disk.Index = index;
+                disk.Key = "disk:" + index.ToString();
+                disk.Name = FormatDiskName(instanceName);
+                disk.Detail = FormatDiskDetail(descriptor);
+                disk.Percent = Clamp(item.Values[0] ?? 0L);
+                disk.ReadBytesPerSecond = Math.Max(0L, item.Values[1] ?? 0L);
+                disk.WriteBytesPerSecond = Math.Max(0L, item.Values[2] ?? 0L);
+                disk.Available = item.Values[0] != null && item.Values[1] != null && item.Values[2] != null;
+                snapshot.Disks.Add(disk);
+                snapshot.DiskPercent = Math.Max(snapshot.DiskPercent, disk.Percent);
+                snapshot.DiskReadBytesPerSecond += disk.ReadBytesPerSecond;
+                snapshot.DiskWriteBytesPerSecond += disk.WriteBytesPerSecond;
             }
             snapshot.Disks.Sort(delegate(DiskSnapshot left, DiskSnapshot right) { return left.Index.CompareTo(right.Index); });
             snapshot.DiskAvailable = snapshot.Disks.Count > 0;
@@ -202,49 +332,35 @@ namespace CodexUsageMeter
         {
             Dictionary<string, Dictionary<string, double>> adapterEngines = new Dictionary<string, Dictionary<string, double>>(StringComparer.OrdinalIgnoreCase);
             Dictionary<string, int> adapterInstanceCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-            HashSet<string> unavailableAdapters = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            using (ManagementObjectSearcher searcher = new ManagementObjectSearcher(
-                "root\\CIMV2", "SELECT Name,UtilizationPercentage FROM Win32_PerfFormattedData_GPUPerformanceCounters_GPUEngine"))
+            // A process that just started has no reading yet, so only an adapter without any reading is unavailable.
+            HashSet<string> measuredAdapters = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (CounterRow item in _readCounters(true, "GPU Engine", "Utilization Percentage"))
             {
-                foreach (ManagementObject item in searcher.Get())
+                string adapterKey = GetGpuAdapterKey(item.Name);
+                string engineKey = GetGpuEngineKey(item.Name);
+                if (String.IsNullOrWhiteSpace(adapterKey) || String.IsNullOrWhiteSpace(engineKey)) continue;
+                if (item.Values[0] != null) measuredAdapters.Add(adapterKey);
+                Dictionary<string, double> engines;
+                if (!adapterEngines.TryGetValue(adapterKey, out engines))
                 {
-                    using (item)
-                    {
-                        string instanceName = Convert.ToString(item["Name"]);
-                        string adapterKey = GetGpuAdapterKey(instanceName);
-                        string engineKey = GetGpuEngineKey(instanceName);
-                        if (String.IsNullOrWhiteSpace(adapterKey) || String.IsNullOrWhiteSpace(engineKey)) continue;
-                        if (item["UtilizationPercentage"] == null) unavailableAdapters.Add(adapterKey);
-                        Dictionary<string, double> engines;
-                        if (!adapterEngines.TryGetValue(adapterKey, out engines))
-                        {
-                            engines = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
-                            adapterEngines.Add(adapterKey, engines);
-                        }
-                        double current;
-                        engines.TryGetValue(engineKey, out current);
-                        engines[engineKey] = current + Math.Max(0.0, SafeDouble(item["UtilizationPercentage"]));
-                        int instanceCount;
-                        adapterInstanceCounts.TryGetValue(adapterKey, out instanceCount);
-                        adapterInstanceCounts[adapterKey] = instanceCount + 1;
-                    }
+                    engines = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+                    adapterEngines.Add(adapterKey, engines);
                 }
+                double current;
+                engines.TryGetValue(engineKey, out current);
+                engines[engineKey] = current + Math.Max(0L, item.Values[0] ?? 0L);
+                int instanceCount;
+                adapterInstanceCounts.TryGetValue(adapterKey, out instanceCount);
+                adapterInstanceCounts[adapterKey] = instanceCount + 1;
             }
 
-            Dictionary<string, ulong> committedMemory = new Dictionary<string, ulong>(StringComparer.OrdinalIgnoreCase);
+            Dictionary<string, long> committedMemory = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
             try
             {
-                using (ManagementObjectSearcher searcher = new ManagementObjectSearcher(
-                    "root\\CIMV2", "SELECT Name,TotalCommitted FROM Win32_PerfFormattedData_GPUPerformanceCounters_GPUAdapterMemory"))
+                foreach (CounterRow item in _readCounters(false, "GPU Adapter Memory", "Total Committed"))
                 {
-                    foreach (ManagementObject item in searcher.Get())
-                    {
-                        using (item)
-                        {
-                            string key = NormalizeGpuKey(Convert.ToString(item["Name"]));
-                            if (!String.IsNullOrWhiteSpace(key)) committedMemory[key] = SafeUInt64(item["TotalCommitted"]);
-                        }
-                    }
+                    string key = NormalizeGpuKey(item.Name);
+                    if (!String.IsNullOrWhiteSpace(key)) committedMemory[key] = item.Values[0] ?? 0L;
                 }
             }
             catch { }
@@ -252,8 +368,8 @@ namespace CodexUsageMeter
             List<string> adapterKeys = new List<string>(adapterEngines.Keys);
             adapterKeys.Sort(delegate(string left, string right)
             {
-                ulong leftMemory;
-                ulong rightMemory;
+                long leftMemory;
+                long rightMemory;
                 committedMemory.TryGetValue(left, out leftMemory);
                 committedMemory.TryGetValue(right, out rightMemory);
                 int memoryOrder = rightMemory.CompareTo(leftMemory);
@@ -280,7 +396,7 @@ namespace CodexUsageMeter
                 gpu.Key = "gpu:" + (engineAdapterKey ?? ("controller:" + index.ToString()));
                 gpu.Name = index < _gpuDescriptors.Count ? _gpuDescriptors[index].Name : "그래픽 어댑터";
                 gpu.Percent = Clamp(busiestEngine);
-                gpu.Available = engineAdapterKey != null && !unavailableAdapters.Contains(engineAdapterKey);
+                gpu.Available = engineAdapterKey != null && measuredAdapters.Contains(engineAdapterKey);
                 snapshot.Gpus.Add(gpu);
                 snapshot.GpuPercent = Math.Max(snapshot.GpuPercent, gpu.Percent);
             }
@@ -527,13 +643,6 @@ namespace CodexUsageMeter
         {
             try { return value == null ? 0UL : Convert.ToUInt64(value); }
             catch { return 0UL; }
-        }
-
-        private static double SafeDouble(object value)
-        {
-            if (value == null) return 0.0;
-            try { return Convert.ToDouble(value, System.Globalization.CultureInfo.InvariantCulture); }
-            catch { return 0.0; }
         }
 
         private static double Clamp(double value) { return Math.Max(0.0, Math.Min(100.0, value)); }
