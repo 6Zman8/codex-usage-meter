@@ -77,8 +77,7 @@ namespace CodexUsageMeter
     // Drives one PowerButton-styled button: hold to fill the gauge, release a full gauge to run the action.
     internal sealed class PowerHoldButton
     {
-        internal const double HoldMilliseconds = 600.0;
-        internal const string FiredHint = "잠시 후 실행됩니다";
+        internal const double HoldMilliseconds = 600.0, QuietMilliseconds = 1500.0;
         private const int VkLeftButton = 0x01, VkRightButton = 0x02, VkSpace = 0x20;
         private static readonly Brush IdleBorder = Solid(0xFF, 0x34, 0x34, 0x34), HoverBorder = Solid(0xFF, 0x5A, 0x5A, 0x5A),
             IdleBackground = Solid(0xFF, 0x1B, 0x1B, 0x1B), HoverBackground = Solid(0xFF, 0x22, 0x22, 0x24),
@@ -87,7 +86,8 @@ namespace CodexUsageMeter
         private readonly Button _button;
         private readonly TextBlock _label, _hint;
         private readonly bool _vertical;
-        private readonly string _idleLabel, _firedLabel, _armedHint;
+        private readonly string _idleLabel, _firedLabel, _armedHint, _firedHint;
+        private readonly bool _afterQuiet;
         private readonly Brush _tone, _softFill, _strongFill;
         private readonly Action _action;
         private readonly Border _frame, _fill;
@@ -99,21 +99,22 @@ namespace CodexUsageMeter
         internal Func<double> Now = () => Environment.TickCount;
         internal Func<int, bool> IsKeyDown = key => (GetAsyncKeyState(key) & 0x8000) != 0;
         internal Action<TimeSpan, Action> After = RunLater;
+        internal Func<double> IdleTime = PhoneRemoteKeepAwake.IdleMilliseconds;
 
         internal static PowerHoldButton ScreenOff(Button button, TextBlock label, TextBlock hint, bool vertical, Action action)
         {
-            return new PowerHoldButton(button, label, hint, vertical, Color.FromRgb(0x38, 0xBD, 0xF8), "화면 끄는 중…", "손을 떼면 꺼집니다", action);
+            return new PowerHoldButton(button, label, hint, vertical, Color.FromRgb(0x38, 0xBD, 0xF8), "화면 끄는 중…", "손을 떼면 꺼집니다", "움직임이 멈추면 꺼집니다", true, action);
         }
 
         internal static PowerHoldButton Sleep(Button button, TextBlock label, TextBlock hint, bool vertical, Action action)
         {
-            return new PowerHoldButton(button, label, hint, vertical, Color.FromRgb(0xFB, 0xBF, 0x24), "절전 진입 중…", "손을 떼면 절전합니다", action);
+            return new PowerHoldButton(button, label, hint, vertical, Color.FromRgb(0xFB, 0xBF, 0x24), "절전 진입 중…", "손을 떼면 절전합니다", "잠시 후 실행됩니다", false, action);
         }
 
-        private PowerHoldButton(Button button, TextBlock label, TextBlock hint, bool vertical, Color tone, string firedLabel, string armedHint, Action action)
+        private PowerHoldButton(Button button, TextBlock label, TextBlock hint, bool vertical, Color tone, string firedLabel, string armedHint, string firedHint, bool afterQuiet, Action action)
         {
             _button = button; _label = label; _hint = hint; _vertical = vertical; _action = action;
-            _idleLabel = label.Text; _firedLabel = firedLabel; _armedHint = armedHint;
+            _idleLabel = label.Text; _firedLabel = firedLabel; _armedHint = armedHint; _firedHint = firedHint; _afterQuiet = afterQuiet;
             _tone = Solid(0xFF, tone.R, tone.G, tone.B);
             _softFill = Solid(61, tone.R, tone.G, tone.B);
             _strongFill = Solid(87, tone.R, tone.G, tone.B);
@@ -166,8 +167,19 @@ namespace CodexUsageMeter
             bool run = _hold.Release(time);
             Update();
             if (!run) return;
+            if (_afterQuiet) { After(TimeSpan.FromMilliseconds(QuietMilliseconds), RunWhenQuiet); return; }
             After(TimeSpan.FromMilliseconds(600), _action);
             After(TimeSpan.FromMilliseconds(2000), delegate { _hold.Reset(); Update(); });
+        }
+
+        // Any input wakes a turned-off display, including the hand leaving the mouse after the release.
+        private void RunWhenQuiet()
+        {
+            double remaining = QuietMilliseconds - IdleTime();
+            if (remaining > 0.0) { After(TimeSpan.FromMilliseconds(remaining), RunWhenQuiet); return; }
+            _action();
+            _hold.Reset();
+            Update();
         }
 
         internal void Tick()
@@ -194,7 +206,7 @@ namespace CodexUsageMeter
             else _fill.Width = _hold.Progress * _surface.ActualWidth;
             _label.Text = phase == HoldPhase.Fired ? _firedLabel : _idleLabel;
             // After the release the action is already queued, so "release to run" would contradict what happens next.
-            _hint.Text = phase == HoldPhase.Fired ? FiredHint : committed ? _armedHint : phase == HoldPhase.Holding ? "계속 누르세요" : "꾹 누르기";
+            _hint.Text = phase == HoldPhase.Fired ? _firedHint : committed ? _armedHint : phase == HoldPhase.Holding ? "계속 누르세요" : "꾹 누르기";
             _hint.Foreground = committed ? TextBrush : MutedBrush;
         }
 

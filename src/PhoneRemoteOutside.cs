@@ -484,6 +484,13 @@ namespace CodexUsageMeter
             return GetLastInputInfo(ref info) ? info.Time : 0;
         }
 
+        // The input time is read first: input arriving in between would otherwise make the difference negative.
+        internal static double IdleMilliseconds()
+        {
+            uint last = LastInput();
+            return unchecked((uint)Environment.TickCount - last);
+        }
+
         // The active power plan's "Sleep after" for the current power source.
         internal static uint SleepTimeoutSeconds()
         {

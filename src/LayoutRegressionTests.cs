@@ -1150,10 +1150,12 @@ namespace CodexUsageMeter
                 fixture.Layout(LayoutSettings.Defaults(), false); fixture.Render(1280, 820);
                 TextBlock label = (TextBlock)fixture.Window.FindName("ScreenOffLabel"), hint = (TextBlock)fixture.Window.FindName("ScreenOffHint");
                 Border fill = (Border)off.Template.FindName("Fill", off);
-                int runs = 0; double now = 0; bool physicallyDown = false;
+                int runs = 0; double now = 0, idle = 0; bool physicallyDown = false;
                 List<Action> later = new List<Action>();
+                List<double> delays = new List<double>();
                 PowerHoldButton controller = PowerHoldButton.ScreenOff(off, label, hint, true, () => runs++);
-                controller.Now = () => now; controller.IsKeyDown = key => physicallyDown; controller.After = (delay, action) => later.Add(action);
+                controller.Now = () => now; controller.IsKeyDown = key => physicallyDown; controller.IdleTime = () => idle;
+                controller.After = (delay, action) => { later.Add(action); delays.Add(delay.TotalMilliseconds); };
                 // Drive the real event wiring: ButtonBase's pressed state, mouse/Space routed events and capture loss.
                 MethodInfo setPressed = typeof(ButtonBase).GetMethod("SetIsPressed", BindingFlags.Instance | BindingFlags.NonPublic);
                 Action<bool> pressed = value => setPressed.Invoke(off, new object[] { value });
@@ -1181,21 +1183,36 @@ namespace CodexUsageMeter
                 physicallyDown = true; pressed(false); mouse(Mouse.LostMouseCaptureEvent, 2650);
                 Require(controller.Phase == HoldPhase.Armed && later.Count == 0, "a lost capture ran the action while the button was still held");
                 physicallyDown = false; now = 2700; controller.Tick();
-                Require(label.Text == "화면 끄는 중…" && runs == 0 && later.Count == 2, "the physical release did not schedule the committed action");
+                Require(label.Text == "화면 끄는 중…" && hint.Text == "움직임이 멈추면 꺼집니다" && runs == 0 && later.Count == 1 && delays[0] == 1500, "the physical release did not schedule the committed action");
                 release(2700);
-                Require(later.Count == 2, "a second release scheduled the action again");
-                later[0](); later[1](); later.Clear(); fixture.Root.UpdateLayout();
+                Require(later.Count == 1, "a second release scheduled the action again");
+                idle = 400; later[0]();
+                Require(runs == 0 && later.Count == 2 && delays[1] == 1100, "the screen turned off while the hand was still leaving the mouse");
+                idle = 1499; later[1]();
+                Require(runs == 0 && later.Count == 3 && delays[2] == 1, "the screen turned off before the input was quiet for 1.5 s");
+                idle = 1500; later[2]();
+                Require(later.Count == 3, "the screen-off action was scheduled again after it ran");
+                later.Clear(); fixture.Root.UpdateLayout();
                 Require(runs == 1 && label.Text == "화면 끄기" && hint.Text == "꾹 누르기" && !fill.IsVisible, "the power action did not run once and reset");
 
                 now = 3500; space(Keyboard.PreviewKeyDownEvent, 3500); pressed(true); now = 4150; controller.Tick();
                 mouse(UIElement.PreviewMouseLeftButtonUpEvent, 4150);
                 Require(controller.Phase == HoldPhase.Armed && later.Count == 0, "a mouse release ended a Space press");
                 space(Keyboard.PreviewKeyUpEvent, 4200);
-                Require(later.Count == 2, "the Space release did not run the committed press");
+                Require(later.Count == 1, "the Space release did not run the committed press");
+                later[0]();
+                Require(runs == 2 && later.Count == 1, "the Space press did not run exactly once");
+
+                int sleeps = 0; later.Clear(); delays.Clear(); now = 5000; idle = 0;
+                PowerHoldButton sleeper = PowerHoldButton.Sleep(sleep, (TextBlock)fixture.Window.FindName("SleepLabel"), (TextBlock)fixture.Window.FindName("SleepHint"), true, () => sleeps++);
+                sleeper.Now = () => now; sleeper.IsKeyDown = key => false; sleeper.IdleTime = () => idle;
+                sleeper.After = (delay, action) => { later.Add(action); delays.Add(delay.TotalMilliseconds); };
+                sleeper.PressedChanged(true); now = 5650; sleeper.Tick(); sleeper.Released(5650);
+                Require(delays.SequenceEqual(new[] { 600.0, 2000.0 }), "the sleep button no longer runs 0.6 s after the release");
                 later[0](); later[1]();
-                Require(runs == 2, "the Space press did not run exactly once");
+                Require(sleeps == 1 && sleeper.Phase == HoldPhase.Idle, "the sleep button waited for quiet input or did not reset");
             }
-            report("PASS power buttons: 0.6 s hold gauge through real pressed/mouse/Space/capture events, early release and leave cancel, release judged by its own timestamp, full gauge runs once after its own physical release, 250x341 full-mode column, 224x124 widget strip, reachable in 320/460/900 windows");
+            report("PASS power buttons: 0.6 s hold gauge through real pressed/mouse/Space/capture events, early release and leave cancel, release judged by its own timestamp, full gauge runs once after its own physical release, screen off waits for 1.5 s without input while sleep still runs after 0.6 s, 250x341 full-mode column, 224x124 widget strip, reachable in 320/460/900 windows");
         }
 
         private static void VerifyContentLayout(Action<string> report, string previewDirectory)
