@@ -82,6 +82,8 @@ namespace CodexUsageMeter
         // Items whose content found no room at their saved size, with the factor they are drawn at.
         public readonly Dictionary<string, double> ShrunkItems = new Dictionary<string, double>();
         public LayoutCardSettings Settings;
+        // The card's own padding. In a landscape window the card adds the height its content does not need.
+        public Thickness Padding;
         public double MinimumHeight;
         public bool KeepNaturalHeight;
         public bool FitNaturalContent;
@@ -114,6 +116,9 @@ namespace CodexUsageMeter
         // this layout and are scaled to the narrower width instead of reflowing their contents.
         internal double LayoutWidth = Double.NaN;
         internal bool EmergencyScroll;
+        // A wide, short window: the window shape decides the columns, every row spans the full width,
+        // and the cards are zoomed as a whole. Saved columns and card spans belong to the upright window.
+        internal bool Landscape;
         private const double Gap = 10;
 
         internal LayoutTile Add(Border card)
@@ -148,9 +153,27 @@ namespace CodexUsageMeter
             card.Child = surfaceHost;
             Viewbox host = new Viewbox { Child = card, Stretch = Stretch.Uniform, StretchDirection = StretchDirection.DownOnly };
             LayoutTile tile = new LayoutTile { Card = card, Host = host, Content = content, Surface = surface,
-                Header = header, HeaderHost = headerHost, BodyHost = contentHost, SurfaceHost = surfaceHost };
+                Header = header, HeaderHost = headerHost, BodyHost = contentHost, SurfaceHost = surfaceHost, Padding = card.Padding };
             surface.LayoutUpdated += delegate { CardContentLayout.Apply(tile); };
             Tiles.Add(tile); Children.Add(host); return tile;
+        }
+        private static double NaturalHeight(LayoutTile tile)
+        { return tile.MinimumHeight * (tile.Settings.Size == 0 ? 1 : tile.Settings.Size == 2 ? 1.5 : 1.15); }
+
+        // The number of columns that lets complete cards be drawn largest.
+        private int LandscapeColumns(List<LayoutTile> visible, double width, double height, out double zoom)
+        {
+            int best = 1;
+            zoom = 0;
+            for (int columns = 1; columns <= visible.Count; columns++)
+            {
+                int rows = (visible.Count + columns - 1) / columns;
+                double natural = Enumerable.Range(0, rows).Sum(row => visible.Skip(row * columns).Take(columns).Max(tile => NaturalHeight(tile)));
+                double fit = Math.Min(width / (MinimumCardWidth * columns + Gap * (columns - 1)), height / (natural + Gap * (rows - 1)));
+                if (fit > zoom) { zoom = fit; best = columns; }
+            }
+            if (zoom == 0) zoom = 1;
+            return best;
         }
         protected override Size MeasureOverride(Size available)
         {
@@ -158,8 +181,15 @@ namespace CodexUsageMeter
             double shrink = LayoutWidth > width && !Double.IsInfinity(LayoutWidth) ? width / LayoutWidth : 1;
             width /= shrink;
             List<LayoutTile> visible = Tiles.Where(tile => tile.Settings != null && tile.Settings.Visible && tile.Card.Visibility == Visibility.Visible).ToList();
-            int columns = Math.Max(1, Columns);
-            columns = Math.Max(1, Math.Min(columns, visible.Sum(tile => Math.Min(columns, tile.Settings.Span))));
+            double zoom = 1;
+            int columns;
+            if (Landscape) columns = LandscapeColumns(visible, width, Math.Max(1, Math.Min(available.Height, ViewportHeight)), out zoom);
+            else
+            {
+                columns = Math.Max(1, Columns);
+                columns = Math.Max(1, Math.Min(columns, visible.Sum(tile => Math.Min(columns, tile.Settings.Span))));
+            }
+            width /= zoom;
             double horizontalGap = Math.Min(Gap, width / (columns * 4));
             double unit = (width - horizontalGap * (columns - 1)) / columns;
             List<List<LayoutTile>> rows = new List<List<LayoutTile>>();
@@ -167,18 +197,28 @@ namespace CodexUsageMeter
             int occupied = columns;
             foreach (LayoutTile tile in visible)
             {
-                int span = Math.Min(columns, tile.Settings.Span);
+                int span = Landscape ? 1 : Math.Min(columns, tile.Settings.Span);
                 if (occupied + span > columns) { row = new List<LayoutTile>(); rows.Add(row); occupied = 0; }
                 double cardWidth = unit * span + horizontalGap * (span - 1);
                 double logicalWidth = Math.Max(MinimumCardWidth, cardWidth);
                 double scale = cardWidth / logicalWidth;
-                double height = tile.MinimumHeight * (tile.Settings.Size == 0 ? 1 : tile.Settings.Size == 2 ? 1.5 : 1.15) * scale;
+                double height = NaturalHeight(tile) * scale;
                 tile.Bounds = new Rect(occupied * (unit + horizontalGap), 0, cardWidth, height);
                 tile.Card.Width = logicalWidth;
                 row.Add(tile); occupied += span;
             }
             foreach (List<LayoutTile> items in rows)
             {
+                if (Landscape)
+                {
+                    double rowUnit = (width - horizontalGap * (items.Count - 1)) / items.Count, rowHeight = items.Max(tile => tile.Bounds.Height);
+                    for (int index = 0; index < items.Count; index++)
+                    {
+                        items[index].Bounds = new Rect(index * (rowUnit + horizontalGap), 0, rowUnit, rowHeight);
+                        items[index].Card.Width = rowUnit;
+                    }
+                    continue;
+                }
                 foreach (IGrouping<int, LayoutTile> group in items.Where(tile => !tile.KeepNaturalHeight).GroupBy(tile => tile.Settings.Size))
                 {
                     double alignedHeight = group.Max(tile => tile.Bounds.Height);
@@ -186,11 +226,11 @@ namespace CodexUsageMeter
                 }
             }
             double naturalHeight = rows.Sum(items => items.Max(tile => tile.Bounds.Height));
-            double finiteHeight = Math.Min(available.Height, ViewportHeight);
+            double finiteHeight = Math.Min(available.Height, ViewportHeight) / zoom;
             double availableHeight = Double.IsInfinity(finiteHeight) ? naturalHeight + Gap * Math.Max(0, rows.Count - 1) : Math.Max(1, finiteHeight);
             double gap = rows.Count < 2 ? 0 : Math.Min(Gap, availableHeight / (rows.Count * 4));
             var minimums = visible.ToDictionary(tile => tile, tile => {
-                Thickness padding = tile.Card.Padding, border = tile.Card.BorderThickness;
+                Thickness padding = tile.Padding, border = tile.Card.BorderThickness;
                 double verticalInsets = padding.Top + padding.Bottom + border.Top + border.Bottom;
                 double innerWidth = tile.Card.Width - padding.Left - padding.Right - border.Left - border.Right;
                 LayoutItemSettings saved = tile.Settings.ItemLayouts.FirstOrDefault(item => item.Id == "header");
@@ -221,16 +261,26 @@ namespace CodexUsageMeter
                 naturalHeight = rows.Sum(items => items.Max(tile => tile.Bounds.Height));
                 availableHeight = naturalHeight + gap * Math.Max(0, rows.Count - 1);
             }
-            double fit = naturalHeight == 0 ? 1 : Math.Min(1, Math.Max(1, availableHeight - gap * Math.Max(0, rows.Count - 1)) / naturalHeight);
+            double fit = naturalHeight == 0 ? 1 : Math.Min(Landscape ? Double.PositiveInfinity : 1, Math.Max(1, availableHeight - gap * Math.Max(0, rows.Count - 1)) / naturalHeight);
             double top = 0;
             foreach (List<LayoutTile> items in rows)
             {
-                double height = items.Max(tile => tile.Bounds.Height) * fit;
+                double natural = items.Max(tile => tile.Bounds.Height), height = natural * fit;
                 foreach (LayoutTile tile in items)
                 {
                     tile.Bounds = new Rect(tile.Bounds.X, top, tile.Bounds.Width, tile.Bounds.Height * fit);
                     tile.Card.Height = tile.Bounds.Height * tile.Card.Width / tile.Bounds.Width;
-                    Thickness padding = tile.Card.Padding, border = tile.Card.BorderThickness;
+                    Thickness padding = tile.Padding, border = tile.Card.BorderThickness;
+                    if (Landscape && !tile.ShowingHistory)
+                    {
+                        // Saved positions are shares of the upright card's height, so the content keeps that height:
+                        // centered in a stretched row, with the headers of the row's cards on one line.
+                        double above = Math.Max(0, tile.Card.Height - natural) / 2;
+                        double content = Math.Min(natural, Math.Max(NaturalHeight(tile), minimums[tile]));
+                        padding.Top += above;
+                        padding.Bottom += Math.Max(0, tile.Card.Height - content - above);
+                    }
+                    tile.Card.Padding = padding;
                     double innerWidth = Math.Max(1, tile.Card.Width - padding.Left - padding.Right - border.Left - border.Right);
                     double innerHeight = Math.Max(1, tile.Card.Height - padding.Top - padding.Bottom - border.Top - border.Bottom);
                     tile.Content.Width = innerWidth;
@@ -254,13 +304,14 @@ namespace CodexUsageMeter
                     tile.Surface.Height = tile.ShowingHistory ? Math.Max(170, innerHeight) : tile.FitNaturalContent && !custom ? Math.Max(innerHeight, tile.Content.Height + headerHeight) : innerHeight;
                     tile.Surface.ClipToBounds = custom;
                     tile.Host.Visibility = Visibility.Visible;
-                    tile.Bounds.Scale(shrink, shrink);
+                    tile.Bounds.Scale(shrink * zoom, shrink * zoom);
+                    tile.Host.StretchDirection = Landscape ? StretchDirection.Both : StretchDirection.DownOnly;
                     tile.Host.Measure(tile.Bounds.Size);
                 }
                 top += height + gap;
             }
             foreach (LayoutTile tile in Tiles.Except(visible)) { tile.Host.Visibility = Visibility.Collapsed; tile.Host.Measure(new Size(0, 0)); }
-            return new Size(width * shrink, Math.Max(0, top - (rows.Count > 0 ? gap : 0)) * shrink);
+            return new Size(width * shrink * zoom, Math.Max(0, top - (rows.Count > 0 ? gap : 0)) * shrink * zoom);
         }
         protected override Size ArrangeOverride(Size finalSize)
         {
@@ -301,8 +352,48 @@ namespace CodexUsageMeter
         private readonly Viewbox[] _compactQuotaHosts = new Viewbox[2];
         private bool _editing;
         private readonly UniformGrid _compactPcItems;
+        private static readonly GridLength[] PowerCells = { new GridLength(1, GridUnitType.Star), new GridLength(8), new GridLength(1, GridUnitType.Star) };
+        private GridLength _portraitPowerRow;
 
         internal IEnumerable<LayoutTile> Tiles(bool compact) { return _panels[compact ? 1 : 0].Tiles; }
+
+        internal bool Landscape { get { return _panels[1].Landscape; } }
+
+        // The widget window on its side: cards next to each other, the power buttons in a column at the right edge.
+        internal void SetLandscape(bool landscape)
+        {
+            if (landscape == Landscape) return;
+            _panels[1].Landscape = landscape;
+            _panels[1].InvalidateMeasure();
+            Grid shell = (Grid)Find<Border>("CompactShell").Child;
+            Button screenOff = Find<Button>("CompactScreenOffButton"), sleep = Find<Button>("CompactSleepButton");
+            Grid power = (Grid)screenOff.Parent;
+            shell.ColumnDefinitions.Clear();
+            power.ColumnDefinitions.Clear(); power.RowDefinitions.Clear();
+            if (landscape)
+            {
+                _portraitPowerRow = shell.RowDefinitions[2].Height;
+                shell.ColumnDefinitions.Add(new ColumnDefinition());
+                shell.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(0.16, GridUnitType.Star), MaxWidth = 250 });
+                foreach (GridLength height in PowerCells) power.RowDefinitions.Add(new RowDefinition { Height = height });
+            }
+            else foreach (GridLength width in PowerCells) power.ColumnDefinitions.Add(new ColumnDefinition { Width = width });
+            shell.RowDefinitions[2].Height = landscape ? new GridLength(0) : _portraitPowerRow;
+            foreach (FrameworkElement child in shell.Children)
+                if (Grid.GetRow(child) == 0 || Grid.GetRow(child) == 3) Grid.SetColumnSpan(child, landscape ? 2 : 1);
+            Grid.SetRow(power, landscape ? 1 : 2); Grid.SetColumn(power, landscape ? 1 : 0);
+            power.Margin = landscape ? new Thickness(0, 10, 10, 10) : new Thickness(10, 0, 10, 10);
+            Grid.SetRow(sleep, landscape ? 2 : 0); Grid.SetColumn(sleep, landscape ? 0 : 2);
+            foreach (Button button in new[] { screenOff, sleep })
+            {
+                StackPanel content = (StackPanel)button.Content, texts = content.Children.OfType<StackPanel>().Single();
+                content.Orientation = landscape ? Orientation.Vertical : Orientation.Horizontal;
+                // The tall buttons take the label size of the full window's power column (20 instead of 14).
+                content.LayoutTransform = landscape ? new ScaleTransform(20.0 / 14, 20.0 / 14) : Transform.Identity;
+                texts.Margin = landscape ? new Thickness(0, 8, 0, 0) : new Thickness(12, 0, 0, 0);
+                foreach (TextBlock text in texts.Children) text.HorizontalAlignment = landscape ? HorizontalAlignment.Center : HorizontalAlignment.Stretch;
+            }
+        }
 
         internal void ShowHistory(int slot, bool compact, HistoryView history)
         {

@@ -547,7 +547,7 @@ namespace CodexUsageMeter
 
         private static void PressEnter(TextBox box)
         {
-            using (HwndSource source = new HwndSource(new HwndSourceParameters("CodexUsageMeter.PhoneRemoteKeyTest")))
+            using (HwndSource source = new HwndSource(new HwndSourceParameters("CodexUsageMeter.PhoneRemoteKeyTest") { WindowStyle = unchecked((int)0x80000000), ExtendedWindowStyle = 0x08000080 }))
                 box.RaiseEvent(new System.Windows.Input.KeyEventArgs(System.Windows.Input.Keyboard.PrimaryDevice, source, 0, System.Windows.Input.Key.Enter) { RoutedEvent = UIElement.KeyDownEvent });
         }
 

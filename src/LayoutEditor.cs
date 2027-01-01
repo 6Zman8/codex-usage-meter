@@ -63,6 +63,24 @@ namespace CodexUsageMeter
         internal bool Compact { get { return _compact; } }
         internal double PreviewZoom { get { return _zoomScale; } }
         private LayoutModeSettings Mode { get { return _draft.Mode(_compact); } }
+        // The sideways widget takes its columns and card widths from the window; the rest is shared with the upright widget.
+        private bool Landscape { get { return _compact && _layoutView.Landscape; } }
+        // Whole-layout changes made sideways leave the upright columns and card widths, which are not shown there.
+        private void KeepUprightWidths(Action change)
+        {
+            bool keep = Landscape;
+            int columns = Mode.Columns;
+            Dictionary<string, int> spans = Mode.Cards.ToDictionary(card => card.Id, card => card.Span);
+            change();
+            if (!keep) return;
+            Mode.Columns = columns;
+            foreach (LayoutCardSettings card in Mode.Cards) card.Span = spans[card.Id];
+        }
+        internal void CenterSelectedAccount()
+        {
+            int number = _selected.StartsWith("account") ? Int32.Parse(_selected.Substring(7)) : 1;
+            KeepUprightWidths(() => Mode.UseSingleAccount(number, _compact)); RefreshInspector(); Preview();
+        }
 
         internal LayoutEditor(LayoutSettings settings, bool compact, int accountCount, Window dashboard,
             DashboardLayoutView layoutView, Action<LayoutSettings, bool, string> preview, Action<LayoutSettings> save)
@@ -191,8 +209,8 @@ namespace CodexUsageMeter
         { Mode.Move(id, target); _selected = id; RefreshInspector(); Preview(); }
         internal void ResizeCard(string id, int span, int size)
         {
-            LayoutCardSettings card = Mode.Card(id); card.Span = Math.Max(1, Math.Min(3, span)); card.Size = Math.Max(0, Math.Min(2, size));
-            if (card.Span > Mode.Columns) { Mode.Columns = card.Span; SetViewport(2); }
+            LayoutCardSettings card = Mode.Card(id); if (!Landscape) card.Span = Math.Max(1, Math.Min(3, span)); card.Size = Math.Max(0, Math.Min(2, size));
+            if (!Landscape && card.Span > Mode.Columns) { Mode.Columns = card.Span; SetViewport(2); }
             _selected = id; RefreshInspector(); Preview();
         }
 
@@ -252,8 +270,10 @@ namespace CodexUsageMeter
         private void SetViewport(int preset)
         {
             bool actual = preset == 0 && _compact == _originalCompact && _actualPreviewSize.Width > 0 && _actualPreviewSize.Height > 0;
-            _dashboardRoot.Width = actual ? _actualPreviewSize.Width : preset == 1 ? (_compact ? 320 : 900) : preset == 2 ? (_compact ? 900 : 1600) : (_compact ? 460 : 1280);
-            _dashboardRoot.Height = actual ? _actualPreviewSize.Height : preset == 1 ? (_compact ? 480 : 620) : (_compact ? 780 : 820);
+            _dashboardRoot.Width = actual ? _actualPreviewSize.Width : Landscape ? (preset == 1 ? 1032 : DashboardController.DefaultLandscapeWidth) :
+                preset == 1 ? (_compact ? 320 : 900) : preset == 2 ? (_compact ? 900 : 1600) : (_compact ? 460 : 1280);
+            _dashboardRoot.Height = actual ? _actualPreviewSize.Height : Landscape ? (preset == 2 ? 1032 : DashboardController.DefaultLandscapeHeight) :
+                preset == 1 ? (_compact ? 480 : 620) : (_compact ? 780 : 820);
             _previewSize.Text = "미리보기  ·  " + _dashboardRoot.Width + " × " + _dashboardRoot.Height;
             if (_fitZoom) FitPreview(); else UpdatePreviewZoom();
         }
@@ -319,7 +339,7 @@ namespace CodexUsageMeter
             _layoutBadgeText.Foreground = Brush(manual ? "#FCD34D" : "#8DE0C4");
             _layoutBadge.Background = Brush(manual ? "#342B18" : "#203B33");
         }
-        private void RequestDefaultLayout()
+        internal void RequestDefaultLayout()
         {
             if (!_resetArmed)
             {
@@ -334,7 +354,7 @@ namespace CodexUsageMeter
                 return;
             }
             DisarmReset();
-            if (_compact) _draft.Widget = LayoutSettings.Initial().Widget; else _draft.Expanded = LayoutSettings.Initial().Expanded;
+            KeepUprightWidths(() => { if (_compact) _draft.Widget = LayoutSettings.Initial().Widget; else _draft.Expanded = LayoutSettings.Initial().Expanded; });
             RefreshInspector(); Preview();
         }
         private void DisarmReset()
@@ -366,8 +386,13 @@ namespace CodexUsageMeter
                 select.Padding = new Thickness(5, 5, 5, 5);
                 select.HorizontalContentAlignment = HorizontalAlignment.Left; select.Background = Brush(card.Id == _selected ? "#255B4C" : "#292929"); row.Children.Add(select); cards.Children.Add(row);
             }
-            Label("열 수", 13);
-            Segments(new[] { "1열", "2열", "3열" }, Mode.Columns - 1, n => { Mode.Columns = n + 1; if (n > 0) SetViewport(2); RefreshInspector(); Preview(); });
+            if (Landscape) _inspector.Children.Add(new TextBlock { Name = "LayoutLandscapeNote", Text = "가로 배치의 열 수와 카드 폭은 창 크기에 맞춰 정해집니다. 카드 순서·높이·표시 항목은 세로 배치와 같이 쓰므로 여기서 바꾸면 세로 배치도 바뀝니다.",
+                TextWrapping = TextWrapping.Wrap, Foreground = Brush("#B5B5BF"), FontSize = 11, Margin = new Thickness(0, 8, 0, 4) });
+            else
+            {
+                Label("열 수", 13);
+                Segments(new[] { "1열", "2열", "3열" }, Mode.Columns - 1, n => { Mode.Columns = n + 1; if (n > 0) SetViewport(2); RefreshInspector(); Preview(); });
+            }
             LayoutCardSettings selected = Mode.Card(_selected);
             DockPanel nameRow = new DockPanel { Margin = new Thickness(0, 6, 0, 4) };
             _layoutBadgeText = new TextBlock { FontSize = 11, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center };
@@ -377,7 +402,7 @@ namespace CodexUsageMeter
             nameRow.Children.Add(new TextBlock { Text = CardName(_selected) + " 조절", FontSize = 15, FontWeight = FontWeights.SemiBold, Foreground = Brush("#DADAE0"),
                 TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center });
             _inspector.Children.Add(nameRow); UpdateLayoutBadge();
-            Label("폭", 12); Segments(new[] { "1칸", "2칸", "3칸" }, selected.Span - 1, n => ResizeCard(selected.Id, n + 1, selected.Size));
+            if (!Landscape) { Label("폭", 12); Segments(new[] { "1칸", "2칸", "3칸" }, selected.Span - 1, n => ResizeCard(selected.Id, n + 1, selected.Size)); }
             Label("높이", 12); Segments(new[] { "짧게", "보통", "길게" }, selected.Size, n => ResizeCard(selected.Id, selected.Span, n));
             Button editItems = MakeButton(_editingItems ? "카드 편집으로" : "항목 편집", delegate { SetItemEditing(!_editingItems); });
             editItems.Background = Brush(_editingItems ? "#255B4C" : "#292929"); _inspector.Children.Add(editItems);
@@ -419,7 +444,7 @@ namespace CodexUsageMeter
                 section.Click += delegate { selected.SetSection(key, section.IsChecked == true); Preview(); }; sections.Children.Add(section);
             }
             Label("빠른 배치", 13);
-            Button single = MakeButton("선택 계정 중심", delegate { int number = _selected.StartsWith("account") ? Int32.Parse(_selected.Substring(7)) : 1; Mode.UseSingleAccount(number, _compact); RefreshInspector(); Preview(); });
+            Button single = MakeButton("선택 계정 중심", CenterSelectedAccount);
             single.FontSize = 12; single.Padding = new Thickness(4, 7, 4, 7); _inspector.Children.Add(single);
         }
         private void Label(string text, double size, Panel host = null)

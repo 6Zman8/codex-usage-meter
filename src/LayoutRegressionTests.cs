@@ -40,6 +40,7 @@ namespace CodexUsageMeter
             VerifySavedLowHeader(report);
             VerifyCardEdges(report);
             VerifyPowerButtons(report, previewDirectory);
+            VerifyLandscape(report, previewDirectory);
             Require(itemLayout.Copy().ToJson().Contains("\"X\":0.2"), "individual item positions and sizes did not survive save/reload");
             VerifyEditorZoom(report, previewDirectory);
             using (Fixture fixture = new Fixture())
@@ -1051,6 +1052,183 @@ namespace CodexUsageMeter
                 }
             }
             report("PASS card edges: widget cards span the power strip with equal margins at 320/460 widths and 100-200% fonts, overflow scrolls with the scrollbar taking width only while shown, full-mode cards keep the outer margin before the power column");
+        }
+
+        // The widget window on its side: same controls and texts as the upright widget, nothing moved for anyone who never turns it on.
+        internal static void VerifyLandscape(Action<string> report, string previewDirectory)
+        {
+            using (Fixture fixture = new Fixture())
+            {
+                DashboardLayoutView view = View(fixture);
+                FrameworkElement compact = (FrameworkElement)fixture.Window.FindName("CompactLayout");
+                FrameworkElement off = (FrameworkElement)fixture.Window.FindName("CompactScreenOffButton"), sleep = (FrameworkElement)fixture.Window.FindName("CompactSleepButton");
+                Func<double, double, bool> near = (actual, expected) => Math.Abs(actual - expected) < .6;
+                // Lines choose their wording by room, so a named text is the same text whatever it says.
+                Func<string> content = () => String.Join("|", Descendants<FrameworkElement>(compact).Where(item => item.IsVisible && (item is TextBlock || item is Button))
+                    .Select(item => item.Name != "" ? item.Name : item is TextBlock ? ((TextBlock)item).Text : "button").OrderBy(name => name, StringComparer.Ordinal));
+                Func<string> places = () => String.Join("|", Descendants<FrameworkElement>(compact).Where(item => item.IsVisible)
+                    .Select(item => { Rect bounds = Drawn(item, fixture.Root); return item.GetType().Name + item.Name + String.Join(",", new[] { bounds.X, bounds.Y, bounds.Width, bounds.Height }.Select(value => value.ToString("0.##"))); }));
+                DashboardController.RenderCompactSystem(fixture.Window, PcReadings());
+                fixture.Accounts[1].LastSnapshot.Primary.RemainingPercent = 62; fixture.Accounts[1].LastSnapshot.Primary.UsedPercent = 38;
+                TextStates[2].Apply(fixture);
+                int[] order = { 2, 3, 1, 4 };
+                foreach (AccountState account in fixture.Accounts) { account.Position = AccountOrder.Position(order, account.Number); account.Label = "계정 " + account.Position; }
+                var layouts = new Dictionary<string, Func<LayoutSettings>> { { "automatic", LayoutSettings.Defaults }, { "initial", LayoutSettings.Initial }, { "user", UserWidgetLayout } };
+                foreach (string layout in layouts.Keys)
+                    foreach (double font in new[] { 1.0, 1.5, 2.0 })
+                        for (int page = 0; page < 2; page++)
+                        {
+                            LayoutSettings settings = layouts[layout]();
+                            // Columns and spans of the upright widget must not reach the sideways one.
+                            settings.Widget.Columns = layout == "automatic" ? 2 : 1; settings.Widget.Card("pc").Span = settings.Widget.Columns;
+                            string saved = settings.ToJson();
+                            fixture.FontScale(font); fixture.Layout(settings, true); fixture.Page(page); fixture.Render(476, 1032); Pump();
+                            string uprightContent = content(), uprightPlaces = places();
+                            Dictionary<TextBlock, double> upright = view.Tiles(true).Where(tile => tile.Card.IsVisible).SelectMany(tile => Descendants<TextBlock>(tile.Card))
+                                .Where(text => text.IsVisible && text.ActualWidth > 0).ToDictionary(text => text, text => DrawnFont(text, fixture.Root).Height);
+                            if (previewDirectory != null && layout == "user" && font == 1.5 && page == 0) fixture.Capture(Path.Combine(previewDirectory, "current-476x1032.png"));
+                            view.SetLandscape(true);
+                            foreach (int[] size in new[] { new[] { 1920, 1032 }, new[] { 1920, 420 }, new[] { 2560, 1392 }, new[] { 1032, 476 }, new[] { 900, 320 } })
+                            {
+                                fixture.Render(size[0], size[1]); Pump();
+                                string where = layout + " page " + (page + 1) + " " + size[0] + "x" + size[1] + " font=" + font;
+                                if (previewDirectory != null && layout == "user" && font == 1.5) fixture.Capture(Path.Combine(previewDirectory, "landscape-" + size[0] + "x" + size[1] + (page == 0 ? "" : "-page2") + ".png"));
+                                Require(content() == uprightContent, "the sideways widget shows other controls or texts than the upright one: " + where + "\n" + uprightContent + "\n" + content());
+                                LayoutTile[] tiles = view.Tiles(true).Where(tile => tile.Card.IsVisible).ToArray();
+                                Rect[] cards = tiles.Select(tile => Drawn(tile.Card, fixture.Root)).ToArray();
+                                Rect offBounds = Drawn(off, fixture.Root), sleepBounds = Drawn(sleep, fixture.Root), all = cards.Aggregate(Rect.Union);
+                                string drawn = where + " cards=" + String.Join(" / ", cards) + " power=" + offBounds + " / " + sleepBounds;
+                                Require(!Descendants<CardPanelScrollViewer>(compact).Single().ComputedVerticalScrollBarVisibility.Equals(Visibility.Visible), "the sideways widget scrolls: " + drawn);
+                                Require(near(all.Left, 10) && near(all.Top, 60) && near(all.Right + 10, offBounds.Left) && near(all.Bottom, size[1] - 42), "sideways cards do not fill the area beside the power column: " + drawn);
+                                Require(near(offBounds.Top, all.Top) && near(sleepBounds.Bottom, all.Bottom) && near(sleepBounds.Top, offBounds.Bottom + 8) && near(offBounds.Right, size[0] - 10) &&
+                                    near(offBounds.Width, sleepBounds.Width) && near(offBounds.Height, sleepBounds.Height) && offBounds.Width > 100 && offBounds.Height > 80, "the sideways power column is misplaced: " + drawn);
+                                for (int a = 0; a < cards.Length; a++)
+                                    for (int b = a + 1; b < cards.Length; b++)
+                                    {
+                                        Rect overlap = Rect.Intersect(cards[a], cards[b]);
+                                        Require(overlap.IsEmpty || overlap.Width < .6 || overlap.Height < .6, "sideways cards overlap: " + drawn);
+                                    }
+                                foreach (LayoutTile tile in tiles)
+                                    foreach (TextBlock text in Descendants<TextBlock>(tile.Card).Where(item => item.IsVisible && item.ActualWidth > 0))
+                                    {
+                                        Rect card = Drawn(tile.Card, fixture.Root), bounds = Drawn(text, fixture.Root);
+                                        card.Inflate(.6, .6);
+                                        Require(card.Contains(bounds), "sideways text leaves its card: " + where + " " + tile.Settings.Id + " " + text.Name + " '" + text.Text + "' " + bounds + " / " + card);
+                                        double height = DrawnFont(text, fixture.Root).Height;
+                                        // At the default strip and on a whole monitor nothing is harder to read than in the upright widget.
+                                        if (size[0] >= 1920) Require(height >= upright[text] - .05, "sideways text is smaller than upright: " + where + " " + tile.Settings.Id + " " + text.Name + " '" + text.Text + "' " + height + " < " + upright[text]);
+                                    }
+                                // Stretched cards must not blow up the lines whose saved boxes are shares of the card height.
+                                if (layout == "user" && font == 1.5)
+                                    foreach (LayoutTile tile in tiles.Where(tile => tile.Settings.Id != "pc"))
+                                    {
+                                        List<TextBlock> lines = tile.ContentItems().Where(item => item.Line).Select(item => (TextBlock)item.Element).ToList();
+                                        TextBlock title = Descendants<TextBlock>(tile.Header).First(text => text.Name.EndsWith("TitleText"));
+                                        foreach (TextBlock line in lines)
+                                        {
+                                            double share = DrawnFont(line, fixture.Root).Height / DrawnFont(title, fixture.Root).Height, expected = upright[line] / upright[title];
+                                            Require(share < expected * 1.02 && share > expected * .98, "a sideways line lost its size beside the title: " + where + " " + line.Name + " " + share + " / " + expected);
+                                        }
+                                    }
+                                foreach (Button button in Descendants<Button>(compact).Where(item => item.IsVisible && item.IsEnabled))
+                                {
+                                    Point center = button.TransformToAncestor(fixture.Root).Transform(new Point(button.ActualWidth / 2, button.ActualHeight / 2));
+                                    DependencyObject hit = fixture.Root.InputHitTest(center) as DependencyObject;
+                                    while (hit != null && hit != button) hit = VisualTreeHelper.GetParent(hit);
+                                    Require(hit == button, "sideways button cannot be clicked: " + where + " " + button.Name);
+                                }
+                            }
+                            view.SetLandscape(false); fixture.Render(476, 1032); Pump();
+                            Require(places() == uprightPlaces, "turning the widget back upright did not restore its layout: " + layout + " font=" + font);
+                            Require(settings.ToJson() == saved, "the sideways widget rewrote the saved layout: " + layout);
+                        }
+                report("PASS sideways widget: same controls and texts as the upright widget, cards fill 900x320 to 2560x1392 beside the power column without overlap, clipping or scrolling at 100-200% text, text no smaller than upright from 1920 wide, upright layout and saved settings unchanged");
+
+                fixture.FontScale(1.5);
+                LayoutSettings edited = UserWidgetLayout();
+                fixture.Layout(edited, true); view.SetLandscape(true); fixture.Render(1920, 420);
+                LayoutEditor editor = fixture.Editor(edited, true, state => { }, state => { });
+                RenderEditor(editor, root => {
+                    Require(Descendants<TextBlock>(root).Any(text => text.Name == "LayoutLandscapeNote") && !Descendants<TextBlock>(root).Any(text => text.Text == "열 수" || text.Text == "폭"),
+                        "the editor offers column or width controls the sideways widget ignores");
+                    editor.ResizeCard("pc", 3, 2);
+                    Require(editor.Draft.Widget.Columns == 1 && editor.Draft.Widget.Card("pc").Span == 1 && editor.Draft.Widget.Card("pc").Size == 2,
+                        "dragging a sideways card changed the upright widget's columns or card width");
+                    editor.ResizeCard("pc", 1, 0); root.UpdateLayout(); CheckAdornerAlignment(root);
+                }, previewDirectory == null ? null : Path.Combine(previewDirectory, "landscape-editor.png"));
+                editor.Close();
+                LayoutSettings wide = UserWidgetLayout();
+                wide.Widget.Columns = 2; wide.Widget.Card("pc").Span = 2;
+                fixture.Layout(wide, true); fixture.Render(1920, 420);
+                editor = fixture.Editor(wide, true, state => { }, state => { });
+                RenderEditor(editor, root => {
+                    Func<bool> kept = () => editor.Draft.Widget.Columns == 2 && editor.Draft.Widget.Card("pc").Span == 2 && editor.Draft.Widget.Card("account2").Span == 1;
+                    editor.CenterSelectedAccount();
+                    Require(kept() && !editor.Draft.Widget.Card("account3").Visible, "centering one account sideways changed the upright widget's columns or card widths");
+                    editor.RequestDefaultLayout(); editor.RequestDefaultLayout();
+                    Require(kept() && editor.Draft.Widget.Card("account4").Visible, "resetting sideways changed the upright widget's columns or card widths");
+                }, null);
+                editor.Close();
+                fixture.Layout(edited, true);
+                Grid overlay = (Grid)fixture.Window.FindName("SettingsOverlay");
+                overlay.Visibility = Visibility.Visible; fixture.Render(1920, 420);
+                CheckBox toggle = (CheckBox)fixture.Window.FindName("WidgetLandscapeCheckBox");
+                Require(toggle.IsChecked == false, "the sideways widget is not off by default");
+                toggle.BringIntoView(); fixture.Root.UpdateLayout(); Pump();
+                Rect switchBounds = Drawn(toggle, fixture.Root), done = Drawn((Button)fixture.Window.FindName("SettingsDoneButton"), fixture.Root);
+                Require(switchBounds.Top > 0 && switchBounds.Bottom < done.Top && done.Bottom < 420, "the landscape switch or the close button cannot be reached in the sideways window: " + switchBounds + " / " + done);
+                if (previewDirectory != null) fixture.Capture(Path.Combine(previewDirectory, "landscape-settings.png"));
+                overlay.Visibility = Visibility.Collapsed;
+                report("PASS sideways widget: the editor keeps upright columns and card widths, and the settings switch is off by default and reachable");
+            }
+            VerifyLandscapeSwitch(report);
+        }
+
+        private static void VerifyLandscapeSwitch(Action<string> report)
+        {
+            IntPtr currentUser = new IntPtr(unchecked((int)0x80000001));
+            string path = "Software\\CodexUsageMeter-LandscapeTests-" + Guid.NewGuid().ToString("N");
+            using (Fixture fixture = new Fixture())
+            {
+                Window window = fixture.Window;
+                DashboardLayoutView view = View(fixture);
+                new WindowInteropHelper(window).EnsureHandle();
+                fixture.Layout(LayoutSettings.Defaults(), true);
+                fixture.Set("_displayModeInitialized", true);
+                fixture.Set("_compactBounds", (Rect?)new Rect(60, 40, 476, 700));
+                window.Left = 60; window.Top = 40; window.Width = 476; window.Height = 700; window.UpdateLayout();
+                Func<Rect> place = () => new Rect(window.Left, window.Top, window.Width, window.Height);
+                Rect upright = place(), area = (Rect)fixture.Call("CurrentWorkArea");
+                try
+                {
+                    using (Microsoft.Win32.RegistryKey empty = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(path))
+                    {
+                        // The switch writes its setting, so it must not see this PC's own settings.
+                        Require(RegOverridePredefKey(currentUser, empty.Handle.DangerousGetHandle()) == 0, "HKCU could not be mapped to an empty key");
+                        try
+                        {
+                            Require(!UserSettings.LoadWidgetLandscape() && !UserSettings.LoadWindowBounds(true, true).HasValue, "a meter without the setting starts sideways");
+                            fixture.Call("SetWidgetLandscape", true);
+                            Rect sideways = place();
+                            Require(view.Landscape && UserSettings.LoadWidgetLandscape() && sideways == new Rect(area.Left, area.Top, Math.Min(1920, area.Width), Math.Min(420, area.Height)),
+                                "switching on did not open a wide strip on the meter's monitor: " + sideways + " / " + area);
+                            window.Width = 900; window.Height = 330; window.UpdateLayout();
+                            fixture.Call("SetWidgetLandscape", false);
+                            Require(!view.Landscape && !UserSettings.LoadWidgetLandscape() && place() == upright, "switching off did not bring back the upright window: " + place() + " / " + upright);
+                            fixture.Call("SetWidgetLandscape", true);
+                            Require(place().Size == new Size(900, 330), "the sideways window lost its own size: " + place());
+                            fixture.Call("SetWidgetLandscape", false);
+                            UserSettings.SaveWindowBounds(true, new Rect(1, 2, 476, 1032)); UserSettings.SaveWindowBounds(true, new Rect(3, 4, 1920, 420), true); UserSettings.SaveWindowBounds(false, new Rect(5, 6, 1280, 820), true);
+                            Require(UserSettings.LoadWindowBounds(true) == new Rect(1, 2, 476, 1032) && UserSettings.LoadWindowBounds(true, true) == new Rect(3, 4, 1920, 420) &&
+                                UserSettings.LoadWindowBounds(false) == new Rect(5, 6, 1280, 820), "upright, sideways and full window bounds are not stored apart");
+                        }
+                        finally { RegOverridePredefKey(currentUser, IntPtr.Zero); }
+                    }
+                }
+                finally { Microsoft.Win32.Registry.CurrentUser.DeleteSubKeyTree(path, false); }
+                window.Close();
+            }
+            report("PASS sideways widget switch: off without a setting, opens on the meter's monitor, each orientation keeps its own window size and place, and switching off restores the upright window");
         }
 
         // JavaScriptSerializer follows reflection property order, which .NET does not guarantee between runs.

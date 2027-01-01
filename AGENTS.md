@@ -13,6 +13,7 @@
 - `build.cmd`는 더블클릭용 빌드입니다. 실행 중인 앱을 보존해야 하는 검증에서는 `build.ps1 -OutputName CodexUsageMeter-check.exe`처럼 다른 출력 이름을 사용합니다.
 - 화면 조작보다 파일·CLI·API와 숨김 검증을 우선합니다. 화면 조작이 꼭 필요하면 백그라운드로 확인할 수 없는 항목과 조작 범위를 먼저 설명합니다. 사용자가 직접 요청한 화면 조작은 해당 범위에서 진행하며, 이번 작업에서 연 창만 정리하고 기존 화면을 복구합니다.
 - 기존 `--update-ui-self-test`, `--rate-limit-self-test`, `--account-switch-self-test`는 숨김 프로세스로 실행하고 결과 파일과 종료 코드를 확인합니다. `--self-test`는 Codex 설치가 필요하며 격리 프로필을 사용합니다. 실제 사용자 계정 전환이나 Codex 종료로 검증하지 않습니다.
+- 이 PC에서 자체 검사는 `Start-Process -WindowStyle Hidden`이 아니라 `& .\run-hidden-check.ps1 -Executable bin\CodexUsageMeter-check.exe -Arguments '--layout-self-test "결과파일"'`로 실행합니다. 숨김 옵션은 콘솔만 숨기고 검사가 만든 창은 막지 못해, 폰 리모컨 키 시험의 작은 창이 사용자 화면에 잠깐씩 뜬 적이 있습니다(v1.11.29에서 수정). 검사용 `HwndSource`에는 보이지 않는 창 스타일을 지정합니다.
 - 미터기는 Codex 실행 수명과 독립적으로 유지합니다. 기본 항상 위는 꺼짐이고, 자유 크기 조절·Shift 비율 고정 등 기존 동작을 보존합니다.
 
 ## 보존과 전달
@@ -36,6 +37,7 @@
 - 구독 연결은 내장 브라우저 로그인이 아니라 사용자의 평소 Chrome 로그인을 씁니다. WebView 세션은 보존하고 연결은 PC별로 따로 진행합니다.
 - 사용자 스크립트(`browser/codex-meter-subscription.user.js`)는 고정 HTTPS `.user.js` 설치·업데이트 링크(`raw.githubusercontent.com/6Zman8/codex-usage-meter/main/browser/…`)로 전달합니다. HTML 코드 복사·붙여넣기는 대체 수단입니다. 이름·namespace·GM 저장값을 유지하고 중복 항목을 만들지 않으며, 업데이트 적용 시각을 약속하지 않습니다. 업데이트 감지에는 `@version` 상승이 필요합니다.
 - 화면 끄기·절전 버튼은 폰 원격 접속에서도 누를 수 있게 큽니다(전체 모드 오른쪽 기둥 약 250px, 위젯 모드 아래쪽 띠 약 124px). 확인창 없이 꾹 눌러 게이지가 다 차면 확정되고, 손을 떼는 순간 실행합니다. 누른 채로 끄면 손 떼는 입력에 화면이 다시 켜지기 때문입니다.
+- 위젯 가로 배치(v1.11.29, 레지스트리 `WidgetLandscape`, 창 자리 `WindowLandscapeBounds`)는 기본 꺼짐이며 사용자가 직접 켭니다. 열 수·카드 폭·확대는 창 크기로 정하고(`CardLayoutPanel.Landscape`), 카드 순서·높이·항목 위치는 세로 배치의 `LayoutV1.Widget`을 같이 씁니다. 저장된 항목 위치는 카드 높이에 대한 비율이므로, 카드가 세로로 늘어나도 내용 높이는 그대로 두고 여백(`LayoutTile.Padding`에 더함)만 늘립니다. Windows 위젯 보드에는 적용하지 않습니다. 그림은 `design/landscape/`에 있습니다.
 - 폰 리모컨은 원격 접속 없이 같은 와이파이에서 쓰는 Android 앱(`android/`, 규격 `docs/PHONE_APP.md`)입니다. 최신 Android Chrome은 '근처 기기' 권한 없이 같은 와이파이 주소를 막아(`ERR_TOO_MANY_RETRIES`) 사용자가 Chrome 페이지 대신 앱을 골랐습니다. PC 여러 대 등록, 'PC를 고른 뒤 큰 버튼' 화면, 화면 끄기·절전과 연결 상태만 넣고 사용량 표시는 빼기로 했습니다. APK는 같은 GitHub Release에 올리고 앱이 업데이트를 알립니다. 서명 키는 GitHub 비밀값과 Git 제외 폴더에 있으며, 잃으면 앱을 지우고 다시 설치해야 합니다. 미터기 쪽은 기본 꺼짐, 포트 43130, 비밀 경로 `/r/<토큰>/`(레지스트리 `PhoneRemoteToken`·`PhoneRemoteId`·`PhoneRemoteName`). 외부 접속과 절전된 PC 깨우기(Wake-on-LAN)는 사용자가 빼기로 했습니다. 이 PC는 방화벽 '수신 대기 알림'이 꺼져 있어 허용 창이 뜨지 않으므로, 앱이 규칙을 직접 확인하고 관리자 승인으로 규칙을 추가합니다. 숨김 검사는 루프백에만 바인딩해 방화벽 창을 띄우지 않습니다.
 
 - Antigravity 공급자(`src/AntigravityClient.cs`)는 소비자용 OAuth 클라이언트(프로젝트 `1071006060591`)를 씁니다. GitHub 푸시 보호가 클라이언트 ID·secret을 막아 사용자가 'Codex처럼 설치된 앱에서 읽기'를 골랐습니다. 로그인할 때 설치된 Antigravity 앱 파일(`resources\bin\language_server.exe`, `app.asar`)에서 읽고, 후보 secret은 가짜 갱신 토큰 요청이 `invalid_grant`(클라이언트 인증 통과)가 되는 것으로 고르며, 고른 값은 칸별 `credentials.json`에 보관합니다. 저장소에 실제 값이나 그 형태의 문자열을 넣지 않습니다. 호스트는 `daily-cloudcode-pa` 호스트, UA `antigravity/hub/2.19.1 windows/amd64`를 씁니다. `884354919052` 클라이언트는 가짜 100% 응답을 주므로 쓰지 않습니다. 사용자가 계정 전환은 빼고, 한도 칸 기본값은 Gemini, 카드 안 화살표로 모델군을 넘기기로 했습니다. 구독 갱신일은 Google이 주지 않아 직접 입력(`subscription-manual.json`, 계정별)합니다. Mixdog 캐시 연동은 하지 않았습니다.

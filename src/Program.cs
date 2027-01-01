@@ -25,8 +25,8 @@ using Forms = System.Windows.Forms;
 
 [assembly: AssemblyTitle("Codex Usage Meter")]
 [assembly: AssemblyProduct("Codex Usage Meter")]
-[assembly: AssemblyVersion("1.11.28.0")]
-[assembly: AssemblyFileVersion("1.11.28.0")]
+[assembly: AssemblyVersion("1.11.29.0")]
+[assembly: AssemblyFileVersion("1.11.29.0")]
 
 namespace CodexUsageMeter
 {
@@ -647,6 +647,11 @@ namespace CodexUsageMeter
         internal const double DefaultCompactWidth = 476.0, DefaultCompactHeight = 1032.0;
         private double _compactWidth = DefaultCompactWidth;
         private double _compactHeight = DefaultCompactHeight;
+        // The widget on its side. Its window takes the monitor's width up to this default.
+        internal const double DefaultLandscapeWidth = 1920.0, DefaultLandscapeHeight = 420.0;
+        private bool _widgetLandscape;
+        private double _landscapeWidth, _landscapeHeight;
+        private Rect? _landscapeBounds;
         private double _expandedWidth;
         private double _expandedHeight;
         private Rect? _compactBounds, _expandedBounds;
@@ -866,6 +871,10 @@ namespace CodexUsageMeter
 
             _layouts = LayoutSettingsStore.Load();
             _layoutView = new DashboardLayoutView(_window);
+            _widgetLandscape = UserSettings.LoadWidgetLandscape();
+            CheckBox landscapeCheckBox = Find<CheckBox>("WidgetLandscapeCheckBox");
+            landscapeCheckBox.IsChecked = _widgetLandscape;
+            landscapeCheckBox.Click += delegate { SetWidgetLandscape(landscapeCheckBox.IsChecked == true); };
             Find<Button>("LayoutEditButton").Click += delegate { EditLayout(); };
             foreach (Border bar in new[] { _titleBar, _compactTitleBar })
             {
@@ -1098,7 +1107,17 @@ namespace CodexUsageMeter
 
         internal void InitializeInTray() { WindowLoaded(null, null); }
 
-        private void SetDisplayMode(bool compact)
+        private void SetWidgetLandscape(bool landscape)
+        {
+            if (_compactMode) SetDisplayMode(true, landscape);
+            else { _widgetLandscape = landscape; _layoutView.SetLandscape(landscape); }
+            try { UserSettings.SaveWidgetLandscape(landscape); }
+            catch (Exception ex) { SetFooterText("위젯 가로 배치 저장 실패: " + ex.Message); }
+        }
+
+        private void SetDisplayMode(bool compact) { SetDisplayMode(compact, _widgetLandscape); }
+
+        private void SetDisplayMode(bool compact, bool landscape)
         {
             SaveVisibleCalendarOffsets();
             bool restoreMaximized = _customMaximized;
@@ -1110,7 +1129,12 @@ namespace CodexUsageMeter
 
             if (_displayModeInitialized)
             {
-                if (_compactMode)
+                if (_compactMode && _widgetLandscape)
+                {
+                    _landscapeWidth = _window.ActualWidth > 0.0 ? _window.ActualWidth : _window.Width;
+                    _landscapeHeight = _window.ActualHeight > 0.0 ? _window.ActualHeight : _window.Height;
+                }
+                else if (_compactMode)
                 {
                     _compactWidth = _window.ActualWidth > 0.0 ? _window.ActualWidth : _window.Width;
                     _compactHeight = _window.ActualHeight > 0.0 ? _window.ActualHeight : _window.Height;
@@ -1124,6 +1148,8 @@ namespace CodexUsageMeter
             }
 
             _compactMode = compact;
+            _widgetLandscape = landscape;
+            _layoutView.SetLandscape(landscape);
             _accountPage = 0;
             BindAccountPage();
             _displayModeInitialized = true;
@@ -1131,7 +1157,18 @@ namespace CodexUsageMeter
             _expandedLayout.Visibility = compact ? Visibility.Collapsed : Visibility.Visible;
 
             Rect workArea = SystemParameters.WorkArea;
-            if (compact)
+            if (compact && landscape)
+            {
+                // The monitor the meter is on, which need not be the primary one.
+                Rect area = CurrentWorkArea();
+                _window.MinWidth = 0.0;
+                _window.MinHeight = 0.0;
+                _window.Width = Math.Max(1.0, _landscapeWidth > 0.0 ? _landscapeWidth : Math.Min(DefaultLandscapeWidth, area.Width));
+                _window.Height = Math.Max(1.0, _landscapeHeight > 0.0 ? _landscapeHeight : Math.Min(DefaultLandscapeHeight, area.Height));
+                _window.Left = area.Left;
+                _window.Top = area.Top;
+            }
+            else if (compact)
             {
                 _window.MinWidth = 0.0;
                 _window.MinHeight = 0.0;
@@ -1154,7 +1191,7 @@ namespace CodexUsageMeter
                 _window.Left = workArea.Left + Math.Max(0.0, (workArea.Width - _window.Width) / 2.0);
                 _window.Top = workArea.Top + Math.Max(0.0, (workArea.Height - _window.Height) / 2.0);
             }
-            Rect? saved = compact ? _compactBounds : _expandedBounds;
+            Rect? saved = !compact ? _expandedBounds : landscape ? _landscapeBounds : _compactBounds;
             // A saved spot on a monitor that is no longer attached falls back to the default placement.
             Rect screens = new Rect(SystemParameters.VirtualScreenLeft, SystemParameters.VirtualScreenTop,
                 SystemParameters.VirtualScreenWidth, SystemParameters.VirtualScreenHeight);
@@ -1168,6 +1205,13 @@ namespace CodexUsageMeter
             {
                 ApplyCustomMaximize();
             }
+        }
+
+        private Rect CurrentWorkArea()
+        {
+            Rect pixels = WindowPlacement.WorkArea(_window);
+            Matrix units = HwndSource.FromHwnd(new WindowInteropHelper(_window).Handle).CompositionTarget.TransformFromDevice;
+            return new Rect(units.Transform(pixels.TopLeft), units.Transform(pixels.BottomRight));
         }
 
         private void WindowSourceInitialized(object sender, EventArgs e)
@@ -1202,7 +1246,7 @@ namespace CodexUsageMeter
                 if ((Keyboard.IsKeyDown(Key.LeftShift) || Keyboard.IsKeyDown(Key.RightShift)) && lParam != IntPtr.Zero)
                 {
                     NativeRect rectangle = (NativeRect)Marshal.PtrToStructure(lParam, typeof(NativeRect));
-                    double ratio = _compactMode ? 460.0 / 780.0 : 1280.0 / 820.0;
+                    double ratio = !_compactMode ? 1280.0 / 820.0 : _widgetLandscape ? DefaultLandscapeWidth / DefaultLandscapeHeight : 460.0 / 780.0;
                     ConstrainResizeToAspect(ref rectangle, wParam.ToInt32(), ratio);
                     Marshal.StructureToPtr(rectangle, lParam, false);
                     handled = true;
@@ -1375,6 +1419,8 @@ namespace CodexUsageMeter
         {
             _compactBounds = UserSettings.LoadWindowBounds(true);
             _expandedBounds = UserSettings.LoadWindowBounds(false);
+            _landscapeBounds = UserSettings.LoadWindowBounds(true, true);
+            if (_landscapeBounds.HasValue) { _landscapeWidth = _landscapeBounds.Value.Width; _landscapeHeight = _landscapeBounds.Value.Height; }
             if (_compactBounds.HasValue) { _compactWidth = _compactBounds.Value.Width; _compactHeight = _compactBounds.Value.Height; }
             if (_expandedBounds.HasValue) { _expandedWidth = _expandedBounds.Value.Width; _expandedHeight = _expandedBounds.Value.Height; }
             _boundsSaveTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(700) };
@@ -1395,8 +1441,8 @@ namespace CodexUsageMeter
             if (_boundsSaveTimer == null || !_displayModeInitialized || _customMaximized || _editingLayout ||
                 _window.WindowState != WindowState.Normal || _window.ActualWidth <= 0.0 || _window.ActualHeight <= 0.0) return;
             Rect bounds = new Rect(_window.Left, _window.Top, _window.ActualWidth, _window.ActualHeight);
-            if (_compactMode) _compactBounds = bounds; else _expandedBounds = bounds;
-            try { UserSettings.SaveWindowBounds(_compactMode, bounds); }
+            if (!_compactMode) _expandedBounds = bounds; else if (_widgetLandscape) _landscapeBounds = bounds; else _compactBounds = bounds;
+            try { UserSettings.SaveWindowBounds(_compactMode, bounds, _widgetLandscape); }
             catch (Exception) { }
         }
 
@@ -4869,10 +4915,25 @@ namespace CodexUsageMeter
             }
         }
 
-        internal static Rect? LoadWindowBounds(bool compact)
+        internal static bool LoadWidgetLandscape()
         {
             using (RegistryKey key = Registry.CurrentUser.OpenSubKey(SettingsKey, false))
-                return key == null ? null : ParseWindowBounds(Convert.ToString(key.GetValue(compact ? "WindowCompactBounds" : "WindowExpandedBounds")));
+                return key != null && Convert.ToString(key.GetValue("WidgetLandscape")) == "1";
+        }
+
+        internal static void SaveWidgetLandscape(bool enabled)
+        {
+            using (RegistryKey key = Registry.CurrentUser.CreateSubKey(SettingsKey))
+                key.SetValue("WidgetLandscape", enabled ? 1 : 0, RegistryValueKind.DWord);
+        }
+
+        private static string WindowBoundsValue(bool compact, bool landscape)
+        { return !compact ? "WindowExpandedBounds" : landscape ? "WindowLandscapeBounds" : "WindowCompactBounds"; }
+
+        internal static Rect? LoadWindowBounds(bool compact, bool landscape = false)
+        {
+            using (RegistryKey key = Registry.CurrentUser.OpenSubKey(SettingsKey, false))
+                return key == null ? null : ParseWindowBounds(Convert.ToString(key.GetValue(WindowBoundsValue(compact, landscape))));
         }
 
         internal static Rect? ParseWindowBounds(string text)
@@ -4888,10 +4949,10 @@ namespace CodexUsageMeter
             }
         }
 
-        internal static void SaveWindowBounds(bool compact, Rect bounds)
+        internal static void SaveWindowBounds(bool compact, Rect bounds, bool landscape = false)
         {
             using (RegistryKey key = Registry.CurrentUser.CreateSubKey(SettingsKey))
-                key.SetValue(compact ? "WindowCompactBounds" : "WindowExpandedBounds", String.Join(",",
+                key.SetValue(WindowBoundsValue(compact, landscape), String.Join(",",
                     new[] { bounds.Left, bounds.Top, bounds.Width, bounds.Height }.Select(value => Math.Round(value, 1).ToString(CultureInfo.InvariantCulture))), RegistryValueKind.String);
         }
 
