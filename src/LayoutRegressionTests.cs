@@ -1063,9 +1063,9 @@ namespace CodexUsageMeter
                 FrameworkElement compact = (FrameworkElement)fixture.Window.FindName("CompactLayout");
                 FrameworkElement off = (FrameworkElement)fixture.Window.FindName("CompactScreenOffButton"), sleep = (FrameworkElement)fixture.Window.FindName("CompactSleepButton");
                 Func<double, double, bool> near = (actual, expected) => Math.Abs(actual - expected) < .6;
-                // Lines choose their wording by room, so a named text is the same text whatever it says.
+                // Lines choose their wording by room, so a named text is the same text whatever it says. The orientation button names the other view.
                 Func<string> content = () => String.Join("|", Descendants<FrameworkElement>(compact).Where(item => item.IsVisible && (item is TextBlock || item is Button))
-                    .Select(item => item.Name != "" ? item.Name : item is TextBlock ? ((TextBlock)item).Text : "button").OrderBy(name => name, StringComparer.Ordinal));
+                    .Select(item => item.Name != "" ? item.Name : item is TextBlock ? ((TextBlock)item).Text.Replace("세로", "가로") : "button").OrderBy(name => name, StringComparer.Ordinal));
                 Func<string> places = () => String.Join("|", Descendants<FrameworkElement>(compact).Where(item => item.IsVisible)
                     .Select(item => { Rect bounds = Drawn(item, fixture.Root); return item.GetType().Name + item.Name + String.Join(",", new[] { bounds.X, bounds.Y, bounds.Width, bounds.Height }.Select(value => value.ToString("0.##"))); }));
                 DashboardController.RenderCompactSystem(fixture.Window, PcReadings());
@@ -1170,18 +1170,60 @@ namespace CodexUsageMeter
                 }, null);
                 editor.Close();
                 fixture.Layout(edited, true);
-                Grid overlay = (Grid)fixture.Window.FindName("SettingsOverlay");
-                overlay.Visibility = Visibility.Visible; fixture.Render(1920, 420);
-                CheckBox toggle = (CheckBox)fixture.Window.FindName("WidgetLandscapeCheckBox");
-                Require(toggle.IsChecked == false, "the sideways widget is not off by default");
-                toggle.BringIntoView(); fixture.Root.UpdateLayout(); Pump();
-                Rect switchBounds = Drawn(toggle, fixture.Root), done = Drawn((Button)fixture.Window.FindName("SettingsDoneButton"), fixture.Root);
-                Require(switchBounds.Top > 0 && switchBounds.Bottom < done.Top && done.Bottom < 420, "the landscape switch or the close button cannot be reached in the sideways window: " + switchBounds + " / " + done);
-                if (previewDirectory != null) fixture.Capture(Path.Combine(previewDirectory, "landscape-settings.png"));
-                overlay.Visibility = Visibility.Collapsed;
-                report("PASS sideways widget: the editor keeps upright columns and card widths, and the settings switch is off by default and reachable");
+                report("PASS sideways widget: the editor keeps upright columns and card widths");
             }
+            VerifyOrientationButton(report, previewDirectory);
             VerifyLandscapeSwitch(report);
+        }
+
+        // The switch sits beside 전체 in the widget's title bar, looks like it and names the view it leads to.
+        private static void VerifyOrientationButton(Action<string> report, string previewDirectory)
+        {
+            using (Fixture fixture = new Fixture())
+            {
+                DashboardLayoutView view = View(fixture);
+                Button turn = (Button)fixture.Window.FindName("WidgetOrientationButton"), full = (Button)fixture.Window.FindName("ExpandedModeButton"), update = (Button)fixture.Window.FindName("CompactUpdateAvailableButton");
+                FrameworkElement bar = (FrameworkElement)fixture.Window.FindName("CompactTitleBar"), title = (FrameworkElement)fixture.Window.FindName("CompactTitle");
+                Require(fixture.Window.FindName("WidgetLandscapeCheckBox") == null, "the settings window still has a landscape switch");
+                foreach (double font in new[] { 1.0, 1.5, 2.0 })
+                    foreach (bool landscape in new[] { false, true })
+                        foreach (bool newer in new[] { false, true })
+                            foreach (int width in landscape ? new[] { 1920, 900, 476, 320 } : new[] { 476, 400, 320 })
+                            {
+                                fixture.FontScale(font); fixture.Layout(UserWidgetLayout(), true); view.SetLandscape(landscape);
+                                update.Visibility = newer ? Visibility.Visible : Visibility.Collapsed;
+                                fixture.Render(width, landscape ? 420 : 1032); Pump();
+                                string where = width + " font=" + font + (landscape ? " sideways" : " upright") + (newer ? " with an update" : "");
+                                Require((string)turn.Content == (landscape ? "세로" : "가로") && (string)turn.ToolTip == "위젯을 " + turn.Content + " 배치로 전환", "the orientation button does not name the other view: " + where);
+                                TextBlock label = Descendants<TextBlock>(turn).Single(), other = Descendants<TextBlock>(full).Single();
+                                Require(turn.Style == full.Style && turn.Padding == full.Padding && turn.Background == full.Background && Math.Abs(turn.ActualHeight - full.ActualHeight) < .01 &&
+                                    label.FontSize == other.FontSize && label.FontWeight == other.FontWeight, "the orientation button looks unlike the full/widget button: " + where);
+                                Button[] buttons = Descendants<Button>(bar).Where(item => item.IsVisible).ToArray();
+                                Require(buttons.Length == (newer ? 9 : 8), "title buttons are missing: " + where);
+                                Rect inside = Drawn(bar, fixture.Root), name = Drawn(title, fixture.Root), last = name;
+                                inside.Inflate(-12.9, 0);
+                                string drawn = where + " title=" + name + " buttons=" + String.Join(" / ", buttons.Select(item => Drawn(item, fixture.Root)));
+                                Require(inside.Contains(name) && name.Width > Math.Min(title.DesiredSize.Width - 9, 71), "the title is cut or squeezed away: " + drawn);
+                                foreach (Button button in buttons)
+                                {
+                                    Rect bounds = Drawn(button, fixture.Root), text = Drawn(Descendants<TextBlock>(button).First(), fixture.Root);
+                                    Require(inside.Contains(bounds) && bounds.Left > last.Right && ((button != turn && button != full) || bounds.Contains(text)), "title bar parts overlap or are cut: " + drawn);
+                                    Require(bounds.Width >= 15, "a title button is too small to hit: " + drawn);
+                                    Point center = new Point(bounds.X + bounds.Width / 2, bounds.Y + bounds.Height / 2);
+                                    DependencyObject hit = fixture.Root.InputHitTest(center) as DependencyObject;
+                                    while (hit != null && hit != button) hit = VisualTreeHelper.GetParent(hit);
+                                    Require(hit == button, "a title button cannot be clicked: " + button.Name + " " + drawn);
+                                    last = bounds;
+                                }
+                                // From the default widget width on, nothing in the bar is scaled down for the extra button.
+                                if (width >= 476 && font <= 1.5) Require(Math.Abs(Drawn(turn, fixture.Root).Height - turn.ActualHeight) < .01, "title buttons are scaled down in a normal window: " + drawn);
+                                if (previewDirectory != null && !newer && !landscape && font <= 1.5) fixture.Capture(Path.Combine(previewDirectory, "title-" + width + "-" + font * 100 + ".png"));
+                                if (previewDirectory != null && newer && width == 320) fixture.Capture(Path.Combine(previewDirectory, "title-update-320-" + font * 100 + (landscape ? "-sideways" : "") + ".png"));
+                            }
+                fixture.Layout(LayoutSettings.Defaults(), false); fixture.Render(1280, 820);
+                Require(!turn.IsVisible, "the full window offers a widget orientation");
+            }
+            report("PASS orientation button: beside the full/widget button in the same look, names the other view, title and every button apart and clickable at 320-1920 widths, 100-200% text, with and without an update; absent from the full window and the settings");
         }
 
         private static void VerifyLandscapeSwitch(Action<string> report)
@@ -1207,9 +1249,12 @@ namespace CodexUsageMeter
                         Require(RegOverridePredefKey(currentUser, empty.Handle.DangerousGetHandle()) == 0, "HKCU could not be mapped to an empty key");
                         try
                         {
-                            Require(!UserSettings.LoadWidgetLandscape() && !UserSettings.LoadWindowBounds(true, true).HasValue, "a meter without the setting starts sideways");
+                            Button turn = (Button)window.FindName("WidgetOrientationButton");
+                            Require(!UserSettings.LoadWidgetLandscape() && !UserSettings.LoadWindowBounds(true, true).HasValue && (string)turn.Content == "가로", "a meter without the setting starts sideways");
                             fixture.Call("SetWidgetLandscape", true);
                             Rect sideways = place();
+                            using (Microsoft.Win32.RegistryKey saved = empty.OpenSubKey("Software\\CodexUsageMeter"))
+                                Require((string)turn.Content == "세로" && saved.GetValueNames().SequenceEqual(new[] { "WidgetLandscape" }), "the switch touched other settings: " + String.Join(", ", saved.GetValueNames()));
                             Require(view.Landscape && UserSettings.LoadWidgetLandscape() && sideways == new Rect(area.Left, area.Top, Math.Min(1920, area.Width), Math.Min(420, area.Height)),
                                 "switching on did not open a wide strip on the meter's monitor: " + sideways + " / " + area);
                             window.Width = 900; window.Height = 330; window.UpdateLayout();

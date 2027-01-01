@@ -321,26 +321,28 @@
         <Grid.RowDefinitions><RowDefinition Height="50"/><RowDefinition Height="*"/><RowDefinition Height="0.36*" MaxHeight="134"/><RowDefinition Height="32"/></Grid.RowDefinitions>
 
         <Border x:Name="CompactTitleBar" Grid.Row="0" Background="#1A1A1A" BorderBrush="#333333" BorderThickness="0,0,0,1" Padding="13,0">
-          <Grid>
-            <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-            <Viewbox Stretch="Uniform" StretchDirection="DownOnly" HorizontalAlignment="Left" VerticalAlignment="Center" Margin="0,3,8,3"><StackPanel>
+          <!-- In a narrow window the buttons shrink and leave the title its 80 DIPs, which the negative margin hands back to it. -->
+          <DockPanel>
+            <FrameworkElement Width="80"/>
+            <Viewbox DockPanel.Dock="Right" Stretch="Uniform" StretchDirection="DownOnly" VerticalAlignment="Center"><StackPanel Orientation="Horizontal">
+              <Button x:Name="CompactUpdateAvailableButton" Content="⬆" Style="{StaticResource AccentButton}" Visibility="Collapsed" Width="26" Height="28" Padding="0" Margin="0,0,3,0" VerticalAlignment="Center"/>
+              <Button x:Name="WidgetOrientationButton" Content="가로" ToolTip="위젯을 가로 배치로 전환" Padding="7,5" Margin="0,0,3,0" VerticalAlignment="Center"/>
+              <Button x:Name="ExpandedModeButton" Content="전체" ToolTip="전체 대시보드로 전환" Padding="7,5" Margin="0,0,3,0" VerticalAlignment="Center"/>
+              <Button x:Name="CompactTopmostButton" Content="TOP" ToolTip="항상 위 켜기" Style="{StaticResource IconButton}" FontSize="7" Width="26" Height="28" Margin="0,0,3,0" VerticalAlignment="Center"/>
+              <Button x:Name="CompactSettingsButton" Content="⚙" ToolTip="설정" Style="{StaticResource IconButton}" Width="26" Height="28" Margin="0,0,3,0" VerticalAlignment="Center"/>
+              <Button x:Name="CompactRefreshButton" Content="↻" ToolTip="사용량 지금 새로고침" Style="{StaticResource IconButton}" Width="26" Height="28" Margin="0,0,3,0" VerticalAlignment="Center"/>
+              <Button x:Name="CompactHideButton" Content="▁" ToolTip="트레이로 숨기기" Style="{StaticResource IconButton}" Width="26" Height="28" Margin="0,0,3,0" VerticalAlignment="Center"/>
+              <Button x:Name="CompactMaximizeButton" Content="□" ToolTip="최대화" Style="{StaticResource IconButton}" Width="26" Height="28" Margin="0,0,3,0" VerticalAlignment="Center"/>
+              <Button x:Name="CompactCloseButton" Content="×" ToolTip="프로그램 종료" Style="{StaticResource IconButton}" Width="26" Height="28" VerticalAlignment="Center"/>
+            </StackPanel></Viewbox>
+            <Viewbox x:Name="CompactTitle" Stretch="Uniform" StretchDirection="DownOnly" HorizontalAlignment="Left" VerticalAlignment="Center" Margin="-80,3,8,3"><StackPanel>
               <StackPanel Orientation="Horizontal">
                 <Border Width="8" Height="8" CornerRadius="4" Background="#2F9E7E" Margin="0,0,7,0" VerticalAlignment="Center"/>
                 <TextBlock Text="CODEX METER" FontWeight="Bold" FontSize="14"/>
               </StackPanel>
               <TextBlock x:Name="CompactAccountSummaryText" Text="계정 2개 · PC 상태" Style="{StaticResource Muted}" FontSize="9" Margin="15,1,0,0"/>
             </StackPanel></Viewbox>
-            <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
-              <Button x:Name="CompactUpdateAvailableButton" Content="⬆" Style="{StaticResource AccentButton}" Visibility="Collapsed" Width="26" Height="28" Padding="0" Margin="0,0,3,0" VerticalAlignment="Center"/>
-              <Button x:Name="ExpandedModeButton" Content="전체" ToolTip="전체 대시보드로 전환" Padding="7,5" Margin="0,0,3,0" VerticalAlignment="Center"/>
-            </StackPanel>
-            <Button x:Name="CompactTopmostButton" Grid.Column="2" Content="TOP" ToolTip="항상 위 켜기" Style="{StaticResource IconButton}" FontSize="7" Width="26" Height="28" Margin="0,0,3,0" VerticalAlignment="Center"/>
-            <Button x:Name="CompactSettingsButton" Grid.Column="3" Content="⚙" ToolTip="설정" Style="{StaticResource IconButton}" Width="26" Height="28" Margin="0,0,3,0" VerticalAlignment="Center"/>
-            <Button x:Name="CompactRefreshButton" Grid.Column="4" Content="↻" ToolTip="사용량 지금 새로고침" Style="{StaticResource IconButton}" Width="26" Height="28" Margin="0,0,3,0" VerticalAlignment="Center"/>
-            <Button x:Name="CompactHideButton" Grid.Column="5" Content="▁" ToolTip="트레이로 숨기기" Style="{StaticResource IconButton}" Width="26" Height="28" Margin="0,0,3,0" VerticalAlignment="Center"/>
-            <Button x:Name="CompactMaximizeButton" Grid.Column="6" Content="□" ToolTip="최대화" Style="{StaticResource IconButton}" Width="26" Height="28" Margin="0,0,3,0" VerticalAlignment="Center"/>
-            <Button x:Name="CompactCloseButton" Grid.Column="7" Content="×" ToolTip="프로그램 종료" Style="{StaticResource IconButton}" Width="26" Height="28" VerticalAlignment="Center"/>
-          </Grid>
+          </DockPanel>
         </Border>
 
         <Grid Grid.Row="1" Margin="10">
@@ -613,12 +615,6 @@
           <Grid><Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
             <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions><StackPanel><TextBlock Text="글자 크기" FontWeight="SemiBold"/><TextBlock Text="기본 150% · 100~200% · 10% 단위" Style="{StaticResource Muted}" Margin="0,3,12,0"/></StackPanel><TextBlock x:Name="FontScaleValue" Grid.Column="1" Text="150%" Foreground="#8DE0C4" FontWeight="Bold" VerticalAlignment="Center"/></Grid>
             <Grid Grid.Row="1" Margin="0,10,0,0"><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="8"/><ColumnDefinition Width="*"/><ColumnDefinition Width="8"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions><Button x:Name="FontDecreaseButton" Grid.Column="0" Content="A−"/><Button x:Name="FontResetButton" Grid.Column="2" Content="기본값"/><Button x:Name="FontIncreaseButton" Grid.Column="4" Content="A+" Style="{StaticResource AccentButton}"/></Grid>
-          </Grid>
-        </Border>
-        <Border Style="{StaticResource SubCard}" Margin="0,8,0,0">
-          <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-            <StackPanel><TextBlock Text="위젯 가로 배치" FontWeight="SemiBold" TextWrapping="Wrap"/><TextBlock Text="넓고 낮은 창에 맞춰 위젯 화면의 카드를 옆으로 놓고 화면 끄기·절전 버튼을 오른쪽에 둡니다. 창 위치와 크기는 세로 배치와 따로 기억합니다." Style="{StaticResource Muted}" Margin="0,3,12,0" TextWrapping="Wrap"/></StackPanel>
-            <CheckBox x:Name="WidgetLandscapeCheckBox" Grid.Column="1" Style="{StaticResource ToggleSwitch}" VerticalAlignment="Center" AutomationProperties.Name="위젯 가로 배치"/>
           </Grid>
         </Border>
         <TextBlock Text="정보 · 업데이트" Style="{StaticResource SettingsSection}" Margin="2,18,0,0"/>

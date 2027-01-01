@@ -25,8 +25,8 @@ using Forms = System.Windows.Forms;
 
 [assembly: AssemblyTitle("Codex Usage Meter")]
 [assembly: AssemblyProduct("Codex Usage Meter")]
-[assembly: AssemblyVersion("1.11.30.0")]
-[assembly: AssemblyFileVersion("1.11.30.0")]
+[assembly: AssemblyVersion("1.11.31.0")]
+[assembly: AssemblyFileVersion("1.11.31.0")]
 
 namespace CodexUsageMeter
 {
@@ -872,9 +872,7 @@ namespace CodexUsageMeter
             _layouts = LayoutSettingsStore.Load();
             _layoutView = new DashboardLayoutView(_window);
             _widgetLandscape = UserSettings.LoadWidgetLandscape();
-            CheckBox landscapeCheckBox = Find<CheckBox>("WidgetLandscapeCheckBox");
-            landscapeCheckBox.IsChecked = _widgetLandscape;
-            landscapeCheckBox.Click += delegate { SetWidgetLandscape(landscapeCheckBox.IsChecked == true); };
+            Find<Button>("WidgetOrientationButton").Click += delegate { SetWidgetLandscape(!_widgetLandscape); };
             Find<Button>("LayoutEditButton").Click += delegate { EditLayout(); };
             foreach (Border bar in new[] { _titleBar, _compactTitleBar })
             {
@@ -1109,8 +1107,7 @@ namespace CodexUsageMeter
 
         private void SetWidgetLandscape(bool landscape)
         {
-            if (_compactMode) SetDisplayMode(true, landscape);
-            else { _widgetLandscape = landscape; _layoutView.SetLandscape(landscape); }
+            SetDisplayMode(true, landscape);
             try { UserSettings.SaveWidgetLandscape(landscape); }
             catch (Exception ex) { SetFooterText("위젯 가로 배치 저장 실패: " + ex.Message); }
         }

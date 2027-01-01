@@ -365,6 +365,10 @@ namespace CodexUsageMeter
             if (landscape == Landscape) return;
             _panels[1].Landscape = landscape;
             _panels[1].InvalidateMeasure();
+            // Like 전체/위젯, the button names the view it switches to.
+            Button orientation = Find<Button>("WidgetOrientationButton");
+            orientation.Content = landscape ? "세로" : "가로";
+            orientation.ToolTip = "위젯을 " + orientation.Content + " 배치로 전환";
             Grid shell = (Grid)Find<Border>("CompactShell").Child;
             Button screenOff = Find<Button>("CompactScreenOffButton"), sleep = Find<Button>("CompactSleepButton");
             Grid power = (Grid)screenOff.Parent;
