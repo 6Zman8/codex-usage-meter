@@ -286,7 +286,10 @@ namespace CodexUsageMeter
                 }
                 while (!FitRow(row))
                 {
-                    Placement widest = row.Where(line => line.Wording + 1 < line.Wordings.Length).OrderByDescending(line => line.Width).FirstOrDefault();
+                    // Lines of equal width differ by rounding noise only. Each pass must then pick the same one, or the wordings swap forever.
+                    Placement widest = null;
+                    foreach (Placement line in row.Where(line => line.Wording + 1 < line.Wordings.Length))
+                        if (widest == null || line.Width > widest.Width - 0.01) widest = line;
                     if (widest != null) { Reword(widest, widest.Wording + 1); continue; }
                     // Even the shortest wordings do not fit at the size this row was given.
                     double shrink = Math.Min(row.Min(line => (line.High - line.Low) / line.Width),

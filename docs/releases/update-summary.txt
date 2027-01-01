@@ -1,1 +1,1 @@
-Adds an optional landscape layout for the widget window (Settings, off by default): cards side by side and the power buttons on the right.
+Adds an optional landscape layout for the widget window (Settings, off by default) and fixes card text that could keep re-laying out at 100% display scale.

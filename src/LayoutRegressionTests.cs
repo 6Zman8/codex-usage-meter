@@ -2483,7 +2483,8 @@ namespace CodexUsageMeter
                                 var sizes = new Dictionary<string, double>(); var cards = new Dictionary<string, Rect>();
                                 foreach (CardState state in TextStates.Take(layout == "user" ? TextStates.Length : 6))
                                 {
-                                    state.Apply(fixture); fixture.Layout(settings, compact); fixture.Page(page); fixture.Render(width, height);
+                                    // Moving a line queues one more arrange. The window runs it before the next frame, so only the settled state is ever seen.
+                                    state.Apply(fixture); fixture.Layout(settings, compact); fixture.Page(page); fixture.Render(width, height); Pump();
                                     string where = layout + " " + width + " " + scale * 100 + "% " + state.Name;
                                     foreach (LayoutTile tile in View(fixture).Tiles(compact).Where(item => item.Card.IsVisible && item.Settings.Id != "pc" && item.Settings.Id != "account4"))
                                     {
@@ -2519,12 +2520,41 @@ namespace CodexUsageMeter
                         }
                 VerifyDrawnBlockSize(fixture, failures);
             }
+            VerifyEqualLines(report);
             VerifyWindowsWidgetTextSize(failures);
             if (previewDirectory != null) File.WriteAllLines(Path.Combine(previewDirectory, "text-size-user-476-150.txt"), measured);
             Require(failures.Count == 0, failures.Count + " card texts are drawn at a size their content decides:\n" + String.Join("\n", failures.Take(60)));
             VerifyLineEditing(report);
             report("PASS drawn text size: resets and subscription of Claude, Antigravity and Codex keep the size of their saved boxes in every state at 476/320 widths and 100/150% text, complete, inside the card and without overlap; full cards at 1280/900 and the Windows widget too");
             report("PASS drawn block size: weekly ring, calendar, status and PC readings keep their text size when a model limit line, an error or a device comes and goes");
+        }
+
+        // Two lines of the same width without room for both took turns being shortened: the layout never came to rest.
+        private static void VerifyEqualLines(Action<string> report)
+        {
+            using (Fixture fixture = new Fixture())
+                foreach (double scale in new[] { 1.0, 1.5 })
+                    foreach (int width in new[] { 476, 440, 400 })
+                    {
+                        fixture.FontScale(scale); TextStates[0].Apply(fixture);
+                        fixture.Layout(EnlargedWidgetLayout(), true); fixture.Render(width, 1031); Pump();
+                        LayoutTile tile = View(fixture).Tiles(true).First(item => item.Settings.Id == "account2");
+                        List<TextBlock> lines = tile.ContentItems().Where(item => item.Line).Select(item => (TextBlock)item.Element).ToList();
+                        int changes = 0;
+                        EventHandler changed = delegate { if (++changes > 60) throw new InvalidOperationException("equally wide lines keep swapping their wordings at " + width + " " + scale * 100 + "%"); };
+                        var text = System.ComponentModel.DependencyPropertyDescriptor.FromProperty(TextBlock.TextProperty, typeof(TextBlock));
+                        foreach (TextBlock line in lines) text.AddValueChanged(line, changed);
+                        try
+                        {
+                            foreach (TextBlock line in lines) CardLine.Show(line, new[] { 30, 26, 22, 18, 14, 10, 6 }.Select(length => new string('0', length)).ToArray());
+                            fixture.Root.UpdateLayout(); Pump();
+                        }
+                        finally { foreach (TextBlock line in lines) text.RemoveValueChanged(line, changed); }
+                        string rest = String.Join("/", lines.Select(line => line.Text));
+                        fixture.Root.UpdateLayout(); Pump();
+                        Require(lines.Count == 2 && lines.Any(line => line.Text.Length < 30) && rest == String.Join("/", lines.Select(line => line.Text)), "equally wide lines did not settle: " + rest);
+                    }
+            report("PASS equal lines: two equally wide lines without room for both settle on one wording each");
         }
 
         // Items whose height, not width, follows the content.
